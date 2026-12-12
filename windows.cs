@@ -145,6 +145,7 @@ public sealed class Detached {
 public sealed class Project {
     public int FrameRate,Bitrate,Edge;
     public bool OriginalTier;
+    public int AdaptiveTier; // 0: legacy/custom, 1–4: preset
     public long Target;
     public List<Detached> Tracks=new List<Detached>();
     [XmlIgnore] public int Frequency{get{
@@ -177,7 +178,7 @@ public sealed class Project {
         return (long)Math.Max(10000,Math.Round(((Math.Max(110000,(double)edge*edge*Aspect*bpp*fps)+AudioRate+fps*48)*Duration*Repeat/8+4096+(Poster?.Length??0))/.965/1000)*1000);
     }
     public void Plan(long bytes,int tier=4){
-        OriginalTier=tier==3;Target=bytes;
+        OriginalTier=tier==3;AdaptiveTier=tier<4?tier+1:0;Target=bytes;
         double seconds=Duration*Repeat;
         int fps=tier==4?Frequency:Math.Min(Frequency,tier==0?24:tier==3?120:30);
         if(AsGif)fps=Math.Min(50,fps);
@@ -207,7 +208,7 @@ public sealed class Project {
             double a=Math.Max(0,start-t.At)*t.Rate,b=Math.Max(0,t.At+t.Length/t.Rate-start-duration)*t.Rate;
             t.From+=t.Reverse?b:a;t.Length-=a+b;t.At=Math.Max(0,t.At-start);
         }
-        if(p.Target>0&&index>0)p.Plan(p.Target);
+        if(p.Target>0){int tier=p.AdaptiveTier>0?p.AdaptiveTier-1:4;p.Plan(tier<4?p.Suggest(tier):p.Target,tier);}
         return p;
     }
 
@@ -1569,11 +1570,11 @@ sealed class Studio {
       <DockPanel><TextBlock Style='{StaticResource hint}'>格式</TextBlock><ComboBox x:Name='format'/></DockPanel>
 
       <StackPanel x:Name='parameters'>
-      <Button x:Name='plan' Padding='6,5'>按大小自适应</Button>
+      <Button x:Name='plan' Padding='6,5'>按文件大小自适应</Button>
       <UniformGrid Columns='2'><ComboBox x:Name='size' ToolTip='分辨率（按首段比例设置短边）'/><ComboBox x:Name='fps'/></UniformGrid>
-      <TextBox x:Name='customFps' Text='30' Visibility='Collapsed' ToolTip='1–120 FPS'/>
+      <TextBox x:Name='customSize' Visibility='Collapsed' ToolTip='短边像素 16–8192'/><TextBox x:Name='customFps' Visibility='Collapsed' ToolTip='1–120 FPS'/>
       <ComboBox x:Name='quality'/>
-      <DockPanel x:Name='ratePanel'><TextBlock Style='{StaticResource hint}'>码率 Mbps</TextBlock><TextBox x:Name='mbps' ToolTip='留空自动选择'/></DockPanel>
+      <StackPanel x:Name='ratePanel'><DockPanel><TextBlock Style='{StaticResource hint}'>码率</TextBlock><ComboBox x:Name='rateMode' ToolTip='视频码率'/></DockPanel><TextBox x:Name='mbps' ToolTip='Mbps' Visibility='Collapsed'/></StackPanel>
       <StackPanel x:Name='loops'><DockPanel><TextBlock Style='{StaticResource hint}'>内容重复</TextBlock><ComboBox x:Name='times' IsEditable='True'/></DockPanel>
        <CheckBox x:Name='forever' IsChecked='True' Visibility='Collapsed'>循环播放</CheckBox></StackPanel></StackPanel>
      </StackPanel>
@@ -1671,31 +1672,45 @@ sealed class Studio {
         scroll=Get<ScrollViewer>("scroll");items=Get<ListBox>("library");
         Choices("format","MP4  视频|GIF  动图|原格式（逐个导出）");
         Choices("quality","H.264  ·  高画质|H.264  ·  精细|H.264  ·  快速|H.265  ·  高压缩|H.264  ·  硬件优先");
-        Choices("size","原始尺寸|720p|1080p|1440p|2160p");
+        Choices("size",SizeChoices+"|自定义");
         Choices("fps","12 FPS|24 FPS|30 FPS|60 FPS|90 FPS|120 FPS|自定义",2);
+        Choices("rateMode","自动|自定义");
         Choices("times","1|2");C("times").Text="1";C("times").ToolTip="输入自定义次数 1–100";
         C("rate").ItemsSource=Rates.Select(x=>Short(x)+" ×").ToArray();
         C("format").SelectionChanged+=(s,e)=>{bool gif=C("format").SelectedIndex==1;
-            C("quality").Visibility=gif?Visibility.Collapsed:Visibility.Visible;Check("forever").Visibility=gif?Visibility.Visible:Visibility.Collapsed;};
+            C("quality").Visibility=gif?Visibility.Collapsed:Visibility.Visible;Check("forever").Visibility=gif?Visibility.Visible:Visibility.Collapsed;
+            if(!updating&&project.Target>0&&Active!=null&&C("format").SelectedIndex<2&&gif!=project.AsGif){
+                updating=true;try{project.AsGif=gif;project.Plan(project.Target,project.AdaptiveTier>0?project.AdaptiveTier-1:4);SetAdaptiveOptions();}finally{updating=false;}
+            }};
         C("rate").SelectionChanged+=(s,e)=>{if(!updating&&Active!=null&&C("rate").SelectedIndex>=0){
             double next=Rates[C("rate").SelectedIndex],at=position*Active.Rate/next;Remember();
             if(Check("all").IsChecked==true)foreach(var c in project.Clips)c.Rate=next;else Active.Rate=next;
             Refresh(current,at);
         }};
-        C("size").SelectionChanged+=(s,e)=>{
-            if(updating||project.Target<=0||C("size").SelectedIndex<0)return;
-            if(MessageBox.Show(win,"修改分辨率将影响自适应已计算好的分配。是否继续？","调整分辨率",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes){
+        foreach(var parameter in new[]{new[]{"size","分辨率"},new[]{"fps","帧率"},new[]{"rateMode","码率"}}){
+            string name=parameter[0],label=parameter[1];
+            C(name).SelectionChanged+=(s,e)=>{
+                if(updating||project.Target<=0||C(name).SelectedIndex<0||Equals(C(name).SelectedItem,"自适应"))return;
+                string selected=C(name).SelectedItem.ToString();
                 updating=true;
-                try{if(e.RemovedItems.Count>0)C("size").SelectedItem=e.RemovedItems[0];}
-                finally{updating=false;}
-                return;
-            }
-            project.Target=0;project.OriginalTier=false;
-        };
-        foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>{if(!updating)dirty=true;};
+                try{
+                    C(name).SelectedItem="自适应";
+                    var form=Form();form.Children.Add(new TextBlock{Text="修改"+label+"将影响自适应已计算好的分配。是否继续？",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,6)});
+                    if(Dialog("调整"+label,form,()=>{},null,"应用").ShowDialog()!=true)return;
+                    project.Target=0;project.OriginalTier=false;project.AdaptiveTier=0;
+                    SetManualOptions();
+                    C(name).SelectedItem=selected;
+                    if(name=="size"&&selected=="自定义")Get<TextBox>("customSize").Text="";
+                    if(name=="fps"&&selected=="自定义")Get<TextBox>("customFps").Text="";
+                    if(name=="rateMode"&&selected=="自定义")Get<TextBox>("mbps").Text="";
+                }finally{updating=false;}
+                dirty=true;UpdateEstimate();
+            };
+        }
+        foreach(string n in new[]{"size","fps","quality","format","times","rateMode"})C(n).SelectionChanged+=(s,e)=>{if(!updating)dirty=true;};
         Bind("plan",PickPlan);
-        foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>UpdateEstimate();
-        foreach(string n in new[]{"mbps","customFps"})Get<TextBox>(n).TextChanged+=(s,e)=>{if(!updating){dirty=true;UpdateEstimate();}};
+        foreach(string n in new[]{"size","fps","quality","format","times","rateMode"})C(n).SelectionChanged+=(s,e)=>UpdateEstimate();
+        foreach(string n in new[]{"mbps","customFps","customSize"})Get<TextBox>(n).TextChanged+=(s,e)=>{if(!updating){dirty=true;UpdateEstimate();}};
         Check("separate").Click+=(s,e)=>UpdateEstimate();
         C("times").AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((s,e)=>UpdateEstimate()));
         Check("forever").Click+=(s,e)=>dirty=true;
@@ -1783,7 +1798,7 @@ sealed class Studio {
         Action update=()=>t.Text=label+"   "+Math.Round(bar.Value)+"%";
         bar.ValueChanged+=(s,e)=>update();update();panel.Children.Add(t);panel.Children.Add(bar);return bar;
     }
-    Window Dialog(string title,StackPanel form,Action save,Action remove=null){
+    Window Dialog(string title,StackPanel form,Action save,Action remove=null,string applyLabel=null){
         var w=new Window{Title=title,Owner=win,Width=430,MaxHeight=Math.Max(340,SystemParameters.WorkArea.Height-60),
             SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.WhiteSmoke,
             Content=new ScrollViewer{Content=form,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}};
@@ -1794,7 +1809,7 @@ sealed class Studio {
             row.Children.Add(b);
         };
         if(remove!=null)button("删除",remove);
-        button("取消",null);button(title=="字幕"?"保存":"确认",save);form.Children.Add(row);return w;
+        button("取消",null);button(applyLabel??(title=="字幕"?"保存":"确认"),save);form.Children.Add(row);return w;
     }
     static double Number(TextBox field){
         double d;if(!double.TryParse(field.Text,NumberStyles.Float,Engine.Inv,out d)||double.IsNaN(d)||double.IsInfinity(d))throw new IOException("请填写有效秒数");
@@ -2278,20 +2293,23 @@ sealed class Studio {
         project.AsGif=C("format").SelectedIndex==1;
         int size=C("size").SelectedIndex;
         if(size<0)return;
-        if(size<5){project.Edge=0;project.Size=size;}
+        if(Equals(C("size").SelectedItem,"自适应")){}
+        else if(size<5){project.Edge=0;project.Size=size;}
         else{
             int custom;
-            if(!int.TryParse(C("size").SelectedItem.ToString().TrimEnd('p'),out custom)||custom<16||custom>8192)
+            if(!int.TryParse(Get<TextBox>("customSize").Text,out custom)||custom<16||custom>8192)
                 throw new IOException("分辨率无效");
             project.Edge=custom;project.Size=0;
         }
         int f=C("fps").SelectedIndex;int frames;
         if(f<0)return;
-        if(f<Frames.Length)frames=Frames[f];
+        if(Equals(C("fps").SelectedItem,"自适应"))frames=project.Frequency;
+        else if(f<Frames.Length)frames=Frames[f];
         else if(!int.TryParse(Get<TextBox>("customFps").Text,out frames)||frames<1||frames>120)throw new IOException("帧率为 1–120");
         project.Fps=0;project.FrameRate=frames;
         var bitrate=Get<TextBox>("mbps");
-        double rate=project.AsGif||string.IsNullOrWhiteSpace(bitrate.Text)?0:Number(bitrate);
+        double rate=project.AsGif?0:Equals(C("rateMode").SelectedItem,"自适应")?project.Bitrate/1e6:
+            C("rateMode").SelectedIndex==0?0:Number(bitrate);
         if(rate!=0&&(rate<.1||rate>120))throw new IOException("码率为 0.1–120 Mbps");
         project.Bitrate=(int)Math.Round(rate*1e6);project.Quality=C("quality").SelectedIndex;
         project.Forever=Check("forever").IsChecked==true;
@@ -2324,9 +2342,8 @@ sealed class Studio {
         if(p.Pip!=null)LibraryAdd(p.Pip.Source.Clone());
         updating=true;
         C("format").SelectedIndex=p.AsGif?1:0;
-        Choices("size","原始尺寸|720p|1080p|1440p|2160p"+(p.Edge>0?"|"+p.Edge+"p":""),p.Edge>0?5:p.Size);
-        SetFrame(p.FrameRate==0&&p.Fps==0?30:p.Frequency);C("quality").SelectedIndex=p.Quality;
-        Get<TextBox>("mbps").Text=p.Bitrate==0?"":Short(p.Bitrate/1e6);
+        if(p.Target>0)SetAdaptiveOptions();else SetManualOptions();
+        C("quality").SelectedIndex=p.Quality;
         C("times").Text=p.Repeat.ToString();Check("forever").IsChecked=p.Forever;
         updating=false;dirty=false;Refresh(p.Clips.Count>0?0:-1,0);T("status").Text=path??"就绪";
     }
@@ -2433,7 +2450,7 @@ sealed class Studio {
         if(!raw&&(ext==".mp4"||ext==".gif")){
             try{ReadOptions();}catch(Exception ex){Error(ex);return;}
             options=new Project{AsGif=ext==".gif",Edge=project.Edge,FrameRate=project.FrameRate,Bitrate=project.Bitrate,
-                Quality=project.Quality,Repeat=project.Repeat,Size=project.Size,Forever=project.Forever,Target=project.Target};
+                Quality=project.Quality,Repeat=project.Repeat,Size=project.Size,Forever=project.Forever,Target=project.Target,AdaptiveTier=project.AdaptiveTier,OriginalTier=project.OriginalTier};
         }
         string work=pack?Path.Combine(Path.GetTempPath(),"fc-files-"+Guid.NewGuid().ToString("N")):Path.GetDirectoryName(o.FileName);
         var outputs=new List<string>();var paths=new HashSet<string>(d.FileNames,StringComparer.OrdinalIgnoreCase);
@@ -2454,7 +2471,7 @@ sealed class Studio {
                         else if(options!=null){
                             var data=options.Clone();
                             data.Clips.Add(Engine.Probe(inputs[i],ct));
-                            if(data.Target>0)data.Plan(data.Target);
+                            if(data.Target>0){int t=data.AdaptiveTier>0?data.AdaptiveTier-1:4;data.Plan(t<4?data.Suggest(t):data.Target,t);}
                             Engine.Deliver(data,outputs[i],false,ct,x=>pr((i+x)/inputs.Length*(pack?.92:1)));
                         }else Engine.ConvertOne(inputs[i],outputs[i],ct);
                     }catch(Exception ex){ct.ThrowIfCancellationRequested();lock(errors)errors.Add(Path.GetFileName(inputs[i])+"  "+ex.Message);}
@@ -2475,27 +2492,66 @@ sealed class Studio {
     bool Flag(string name){return Check(name).IsChecked==true;}
     void SetFrame(int fps){
         int index=Array.IndexOf(Frames,fps);
-        Get<TextBox>("customFps").Text=fps.ToString();
+        Get<TextBox>("customFps").Text=index<0?fps.ToString():"";
         C("fps").SelectedIndex=index<0?6:index;
     }
+    const string SizeChoices="原始尺寸|720p|1080p|1440p|2160p";
+    const string FrameChoices="12 FPS|24 FPS|30 FPS|60 FPS|90 FPS|120 FPS|自定义";
+    void SetManualOptions(){
+        Choices("size",SizeChoices+"|自定义",project.Edge>0?5:project.Size);
+        Get<TextBox>("customSize").Text=project.Edge>0?project.Edge.ToString():"";
+        Choices("fps",FrameChoices,2);SetFrame(project.FrameRate==0&&project.Fps==0?30:project.Frequency);
+        Choices("rateMode","自动|自定义",project.Bitrate>0?1:0);
+        Get<TextBox>("mbps").Text=project.Bitrate>0?Short(project.Bitrate/1e6):"";
+    }
+    void SetAdaptiveOptions(){
+        Choices("size",SizeChoices+"|自定义|自适应",6);
+        Get<TextBox>("customSize").Text="";
+        Choices("fps",FrameChoices+"|自适应",7);
+        Choices("rateMode","自动|自定义|自适应",2);
+        Get<TextBox>("customFps").Text="";Get<TextBox>("mbps").Text="";
+    }
+    static ComboBox PlanChoice(Panel panel,string label,string[] entries,int selected){
+        panel.Children.Add(new TextBlock{Text=label,Margin=new Thickness(0,6,0,2)});
+        var c=new ComboBox{SelectedIndex=-1,Padding=new Thickness(6),HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        foreach(string entry in entries){
+            var stack=new StackPanel{Margin=new Thickness(0,3,0,3)};
+            var parts=entry.Split(new[]{'\n'},2);
+            stack.Children.Add(new TextBlock{Text=parts[0]});
+            if(parts.Length>1)stack.Children.Add(new TextBlock{Text=parts[1],Foreground=Brushes.Gray,FontSize=11,Margin=new Thickness(0,2,0,0)});
+            c.Items.Add(new ComboBoxItem{Content=stack});
+        }
+        c.SelectedIndex=selected;panel.Children.Add(c);return c;
+    }
+    static string RatioRange(IEnumerable<double> percentages){
+        var vals=percentages.Where(x=>!double.IsNaN(x)&&!double.IsInfinity(x)&&x>=0).ToArray();
+        if(vals.Length==0)return "预计 —";
+        Func<double,string> fmt=x=>x>0&&x<1?x.ToString("0.00",Engine.Inv):x.ToString("0",Engine.Inv);
+        return "约原体积的 "+fmt(vals.Min())+"%～"+fmt(vals.Max())+"%";
+    }
+    static long SourceBytes(Clip clip){return new FileInfo(clip.FileName).Length;}
     void UpdateEstimate(){
         if(updating)return;
         bool movie=C("format").SelectedIndex==0,original=C("format").SelectedIndex==2;
+        Get<TextBox>("customSize").Visibility=Equals(C("size").SelectedItem,"自定义")&&!original?Visibility.Visible:Visibility.Collapsed;
         Get<TextBox>("customFps").Visibility=C("fps").SelectedIndex==6&&!original?Visibility.Visible:Visibility.Collapsed;
         Get<StackPanel>("parameters").Visibility=original?Visibility.Collapsed:Visibility.Visible;
-        Get<DockPanel>("ratePanel").Visibility=movie?Visibility.Visible:Visibility.Collapsed;
+        Get<StackPanel>("ratePanel").Visibility=movie?Visibility.Visible:Visibility.Collapsed;
+        Get<TextBox>("mbps").Visibility=movie&&C("rateMode").SelectedIndex==1?Visibility.Visible:Visibility.Collapsed;
         B("plan").IsEnabled=Active!=null;
-        B("plan").Content=project.Target>0?"目标 "+Mb(project.Target)+(Flag("separate")?" / 个":""):"按大小自适应";
+        B("plan").Content=project.Target>0?(Flag("separate")&&project.Clips.Count>1&&project.AdaptiveTier>0?"逐个自适应 · "+new[]{"精简","一般","清晰","极致"}[project.AdaptiveTier-1]:"目标 "+Mb(project.Target)+(Flag("separate")?" / 个":"")):"按文件大小自适应";
         var hint=T("estimate");hint.Text="";hint.Foreground=ColorOf("#A4ABC1");
         if(Active==null)return;
         try{
             if(!original)ReadOptions();
             bool separate=Flag("separate")||original;
             int count=separate?project.Clips.Count:1;
-            var sizes=Enumerable.Range(0,Math.Min(3,count)).Select(i=>original?new FileInfo(project.Clips[i].FileName).Length:
-                separate?project.Part(i).Estimate:project.Estimate).ToArray();
-            hint.Text="预计 "+string.Join("、",sizes.Select(Mb))+(count>sizes.Length?"……":"");
-            if(!original&&project.Target>0&&sizes.Any(n=>n>project.Target)){
+            var parts=original?new Project[0]:separate?Enumerable.Range(0,count).Select(i=>project.Part(i)).ToArray():new[]{project};
+            var sizes=original?project.Clips.Select(SourceBytes).ToArray():parts.Select(x=>x.Estimate).ToArray();
+            bool adaptiveBatch=!original&&project.Target>0&&separate&&count>1;
+            hint.Text=adaptiveBatch?RatioRange(sizes.Select((n,i)=>100.0*n/Math.Max(1,SourceBytes(project.Clips[i])))):
+                "预计 "+string.Join("、",sizes.Take(3).Select(Mb))+(count>3?"……":"");
+            if(!original&&project.Target>0&&parts.Any(x=>x.Estimate>x.Target)){
                 hint.Inlines.Add(new System.Windows.Documents.Run("（部分超过目标）"){Foreground=ColorOf("#FF7886")});
             }
         }catch(Exception){hint.Text="请检查导出参数";}
@@ -2508,31 +2564,36 @@ sealed class Studio {
     void PickPlan(){
         if(Active==null)return;ReadOptions();
         var p=Flag("separate")?project.Part(0):project.Clone();
-        string[] names={"精简","一般","清晰","极致","自定义","解除限制"};
+        string[] names=project.Target>0?new[]{"精简","一般","清晰","极致","自定义","不使用自适应"}:new[]{"精简","一般","清晰","极致","自定义"};
         for(int i=0;i<4;i++){
+            if(Flag("separate")&&project.Clips.Count>1){
+                var ratios=new List<double>();
+                for(int j=0;j<project.Clips.Count;j++){var part=project.Part(j);long cap=part.Suggest(i);part.Plan(cap,i);ratios.Add(100.0*part.Estimate/Math.Max(1,SourceBytes(project.Clips[j])));}
+                names[i]+="   "+RatioRange(ratios);continue;
+            }
             long bytes=p.Suggest(i);var model=p.Clone();model.Plan(bytes,i);
             var clip=model.Clips[0];double k=model.Bound/(double)Math.Min(clip.OutW,clip.OutH);
             int w=(int)Math.Round(clip.OutW*k),h=(int)Math.Round(clip.OutH*k);
             if(!model.AsGif){w&=~1;h&=~1;}
-            names[i]+="   "+w+"×"+h+"（预计 "+Mb((long)(bytes*.9))+"～"+Mb(bytes)+"）";
+            names[i]+="   预计 "+Mb((long)(bytes*.9))+"～"+Mb(bytes)+"\n（"+w+"×"+h+"）";
         }
-        var form=Form();var type=Choice(form,Flag("separate")?"每个文件":"成片大小",names,project.Target==0?1:4);
-        var value=new TextBox{Text=project.Target>0?Short(project.Target/1e6):"2.5",Margin=new Thickness(0,8,0,0),Padding=new Thickness(6),ToolTip="目标大小（M）"};
-        Action toggle=()=>value.Visibility=type.SelectedIndex==4?Visibility.Visible:Visibility.Collapsed;
-        type.SelectionChanged+=(s,e)=>toggle();toggle();form.Children.Add(value);
-        Dialog("按大小自适应",form,()=>{
+        var form=Form();var type=PlanChoice(form,Flag("separate")?"每个文件":"成片大小",names,1);
+        var value=new TextBox{Text="",Margin=new Thickness(0,8,0,0),Padding=new Thickness(6),ToolTip="目标大小（M）"};
+        var unit=new TextBlock{Text="大小上限（M）",Foreground=Brushes.Gray,Margin=new Thickness(0,7,0,0)};
+        Action toggle=()=>unit.Visibility=value.Visibility=type.SelectedIndex==4?Visibility.Visible:Visibility.Collapsed;
+        type.SelectionChanged+=(s,e)=>toggle();toggle();form.Children.Add(unit);form.Children.Add(value);
+        Dialog("按文件大小自适应",form,()=>{
             int i=type.SelectedIndex;
-            if(i==5){project.Target=0;project.OriginalTier=false;Get<TextBox>("mbps").Text="";C("size").SelectedIndex=0;UpdateEstimate();return;}
+            if(i==5){updating=true;try{project.Target=0;project.OriginalTier=false;project.AdaptiveTier=0;project.Edge=0;project.Size=0;project.Bitrate=0;project.FrameRate=30;SetManualOptions();}finally{updating=false;}dirty=true;UpdateEstimate();return;}
             p.Plan(i==4?ParseMb(value):p.Suggest(i),i);
             updating=true;
             try{
-                project.Target=p.Target;project.Edge=p.Edge;project.OriginalTier=p.OriginalTier;
-                C("size").ItemsSource=new[]{"原始尺寸","720p","1080p","1440p","2160p",p.Edge+"p"};
-                C("size").SelectedIndex=5;SetFrame(p.Frequency);
-                Get<TextBox>("mbps").Text=p.AsGif?"":Short(p.Bitrate/1e6);
+                project.Target=p.Target;project.Edge=p.Edge;project.OriginalTier=p.OriginalTier;project.AdaptiveTier=p.AdaptiveTier;project.Size=p.Size;
+                project.FrameRate=p.FrameRate;project.Fps=p.Fps;project.Bitrate=p.Bitrate;
+                SetAdaptiveOptions();
             }finally{updating=false;}
             dirty=true;UpdateEstimate();
-        }).ShowDialog();
+        },null,"应用").ShowDialog();
     }
     static string Unused(string folder,string stem,string extension){
         string file=Path.Combine(folder,stem+extension);int n=1;
@@ -2549,20 +2610,35 @@ sealed class Studio {
     }
     async void PdfFiles(string[] paths){
         try{
-            var first=await Task.Run(()=>Documents.PdfInfo(paths[0]));
+            var profiles=await Task.Run(()=>paths.Select(Documents.PdfInfo).ToArray());
+            var first=profiles[0];
             if(closing)return;
             var form=Form();var list=new[]{"精简","一般","清晰","极致","自定义"};
             for(int i=0;i<4;i++){
+                if(paths.Length>1){list[i]+="   "+RatioRange(profiles.Select(profile=>100.0*profile.Preset(i)/Math.Max(1,profile.Bytes)));continue;}
                 long size=first.Preset(i);double k=first.Scale(size);
-                list[i]+="   "+Math.Round(first.W*k)+"×"+Math.Round(first.H*k)+"（预计 "+Mb((long)(size*(first.Vector?1:.9)))+"～"+Mb(size)+"）";
+                list[i]+="   预计 "+Mb((long)(size*(first.Vector?1:.9)))+"～"+Mb(size)+"\n（"+Math.Round(first.W*k)+"×"+Math.Round(first.H*k)+"）";
             }
-            var tier=Choice(form,"按大小自适应  ·  "+paths.Length+" 个 PDF",list,1);
-            var amount=new TextBox{Visibility=Visibility.Collapsed,Text="2.5",Padding=new Thickness(6),ToolTip="每份 PDF 的大小上限（M）；原文件较小时直接保留"};
-            tier.SelectionChanged+=(s,e)=>amount.Visibility=tier.SelectedIndex==4?Visibility.Visible:Visibility.Collapsed;
-            form.Children.Add(amount);
+            var tier=PlanChoice(form,"按文件大小自适应  ·  "+paths.Length+" 个 PDF",list,1);
+            var amount=new TextBox{Visibility=Visibility.Collapsed,Text="",Padding=new Thickness(6),ToolTip="每份 PDF 的大小上限（M）；原文件较小时直接保留"};
+            var unit=new TextBlock{Text="大小上限（M）",Foreground=Brushes.Gray,Visibility=Visibility.Collapsed,Margin=new Thickness(0,7,0,0)};
+            var preview=new TextBlock{Foreground=Brushes.Gray,TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,0)};
+            Action update=()=>{
+                int idx=tier.SelectedIndex;unit.Visibility=amount.Visibility=idx==4?Visibility.Visible:Visibility.Collapsed;
+                long custom=0;if(idx==4){try{custom=ParseMb(amount);}catch{preview.Text="";return;}}
+                if(idx<0)return;
+                var targets=profiles.Select(profile=>idx==4?custom:profile.Preset(idx)).ToArray();
+                var sizes=profiles.Select((profile,j)=>targets[j]>=profile.Bytes||profile.Vector?profile.Bytes:
+                    (long)Math.Round(profile.Bytes*Math.Pow(profile.Scale(targets[j]),profile.Scan?1:1.67))).ToArray();
+                preview.Text=profiles.Length>1?RatioRange(sizes.Select((n,j)=>100.0*n/Math.Max(1,profiles[j].Bytes))):"预计 "+Mb(sizes[0]);
+                preview.Foreground=Brushes.Gray;
+                if(sizes.Where((n,j)=>n>targets[j]).Any())preview.Inlines.Add(new System.Windows.Documents.Run("（部分超过目标）"){Foreground=Brushes.Red});
+            };
+            tier.SelectionChanged+=(s,e)=>update();amount.TextChanged+=(s,e)=>update();
+            form.Children.Add(unit);form.Children.Add(amount);form.Children.Add(preview);update();
             var pack=new CheckBox{Content="ZIP 压缩",IsChecked=Flag("zip"),Margin=new Thickness(0,10,0,0)};form.Children.Add(pack);
             int grade=0;long budget=0;
-            if(Dialog("压缩 PDF",form,()=>{grade=tier.SelectedIndex;if(grade==4)budget=ParseMb(amount);}).ShowDialog()!=true)return;
+            if(Dialog("压缩 PDF",form,()=>{grade=tier.SelectedIndex;if(grade==4)budget=ParseMb(amount);},null,"应用").ShowDialog()!=true)return;
             bool zip=pack.IsChecked==true;
             var d=new SaveFileDialog{Title="保存压缩结果",Filter=zip?"ZIP|*.zip":"PDF|*.pdf",FileName=Path.GetFileNameWithoutExtension(paths[0])+"_压缩"};
             if(d.ShowDialog(win)!=true)return;
@@ -2576,7 +2652,7 @@ sealed class Studio {
                     for(int i=0;i<paths.Length;i++){
                         string output=!zip&&paths.Length==1?dest:Unused(zip?work:folder,Path.GetFileNameWithoutExtension(paths[i])+"_压缩",".pdf");
                         ct.ThrowIfCancellationRequested();
-                        var profile=i==0?first:Documents.PdfInfo(paths[i]);
+                        var profile=profiles[i];
                         long n=grade==4?budget:profile.Preset(grade);
                         Documents.CompressPdf(paths[i],output,profile.Edge(n),new[]{13,8,5,3,6}[grade],n,ct,profile.Scan);
                         files.Add(output);total+=new FileInfo(output).Length;pr((i+1d)/paths.Length);
