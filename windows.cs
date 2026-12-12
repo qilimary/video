@@ -162,8 +162,9 @@ public sealed class Project {
     [XmlIgnore] public long Estimate{get{
         if(Clips.Count==0)return 0;
         double pixels=Bound*(double)Bound*Aspect;
-        double rate=AsGif?pixels*Frequency*.39*8:Bitrate>0?Bitrate:Math.Max(100000,pixels*Frequency*new[]{.14,.21,.10,.09,.14}[Quality]);
-        return (long)((rate+AudioRate+48*Frequency)*Duration*Repeat/8+4096+(Poster?.Length??0));
+        int fps=AsGif?Math.Min(50,Frequency):Frequency;
+        double rate=AsGif?pixels*fps*.39*8:Bitrate>0?Bitrate:Math.Max(100000,pixels*fps*new[]{.14,.21,.10,.09,.14}[Quality]);
+        return (long)((rate+AudioRate+48*fps)*Duration*Repeat/8+4096+(Poster?.Length??0));
     }}
     public long Suggest(int i){
         if(!AsGif&&Repeat==1&&Clips.Count>0&&Clips.All(c=>!c.Photo&&!c.Gif&&File.Exists(c.FileName))){
@@ -172,13 +173,14 @@ public sealed class Project {
         }
         int edge=Math.Min(Math.Min(Clips[0].OutW,Clips[0].OutH),new[]{480,720,1080,2160}[i]);
         double bpp=AsGif?3.2:new[]{.075,.10,.14,.19}[i]*(Quality==3?.66:1);
-        int fps=Math.Min(Frequency,i==0?24:i==3?120:30);
+        int fps=Math.Min(AsGif?Math.Min(50,Frequency):Frequency,i==0?24:i==3?120:30);
         return (long)Math.Max(10000,Math.Round(((Math.Max(110000,(double)edge*edge*Aspect*bpp*fps)+AudioRate+fps*48)*Duration*Repeat/8+4096+(Poster?.Length??0))/.965/1000)*1000);
     }
     public void Plan(long bytes,int tier=4){
         OriginalTier=tier==3;Target=bytes;
         double seconds=Duration*Repeat;
         int fps=tier==4?Frequency:Math.Min(Frequency,tier==0?24:tier==3?120:30);
+        if(AsGif)fps=Math.Min(50,fps);
         Bitrate=AsGif?0:(int)Math.Max(100000,Math.Min(120000000,((bytes*.965-4096-(Poster?.Length??0))*8/seconds-AudioRate-48*fps)));
         if(tier==4&&!AsGif&&Bitrate<500000)fps=Math.Min(fps,Bitrate<200000?12:24);
         double pixels=AsGif?bytes*.95/(seconds*fps*.39):Bitrate/((Quality==3?.66:1)*.083*fps);
@@ -251,7 +253,13 @@ public sealed class Project {
 // Stream sub-blocks instead of decoding indexed pixels or scanning inside LZW data.
 static class GifBlocks {
     static int Table(int flags){return (flags&128)==0?0:6<<(flags&7);}
-    public static double ProcessFile(string path,string output,int repeats,bool loop,CancellationToken ct){
+    // Only newly rendered GIFs receive a fixed-rate clock. Imported GIFs keep their original delays.
+    static int FrameDelay(int frame,int fps){
+        return (int)Math.Round((frame+1)*100.0/fps,MidpointRounding.AwayFromZero)-
+               (int)Math.Round(frame*100.0/fps,MidpointRounding.AwayFromZero);
+    }
+    public static double ProcessFile(string path,string output,int repeats,bool loop,CancellationToken ct,int renderedFps=0,int expectedFrames=0){
+        if(renderedFps<0||renderedFps>50||renderedFps>0&&(output==null||expectedFrames<=0))throw new ArgumentException("GIF 时间参数无效");
         var buf=new byte[131072];
         using(var input=new BufferedStream(File.OpenRead(path),131072))
         using(var dest=output==null?Stream.Null:new FileStream(output,FileMode.Create,FileAccess.ReadWrite,FileShare.None,131072)){
@@ -270,6 +278,15 @@ static class GifBlocks {
                 ct.ThrowIfCancellationRequested();
                 int tag=one();if(tag==59)break;if(tag==0)continue;
                 if(tag==44){
+                    if(renderedFps>0){
+                        delay=FrameDelay(frames,renderedFps);
+                        if(control<0){
+                            // A generated frame without a GCE still needs its own delay.
+                            dest.Write(new byte[]{33,249,4},0,3);control=dest.Position;
+                            dest.Write(new byte[]{0,(byte)delay,(byte)(delay>>8),0,0},0,5);
+                            flags=0;
+                        }
+                    }
                     dest.WriteByte(44);copy(9);copy(Table(buf[8]));copy(1);blocks(true);
                     if(frames++==0)transparent=(flags&1)!=0;
                     seconds+=(delay<2?10:delay)/100.0;delay=10;
@@ -285,13 +302,19 @@ static class GifBlocks {
                         dest.WriteByte(33);dest.WriteByte((byte)label);
                         if(label==249){
                             if(one()!=4)throw new InvalidDataException("GIF 帧信息损坏");
-                            dest.WriteByte(4);control=dest.Position;copy(4);flags=buf[0];delay=buf[1]+256*buf[2];
+                            dest.WriteByte(4);control=dest.Position;read(4);flags=buf[0];delay=buf[1]+256*buf[2];
+                            if(renderedFps>0){
+                                delay=FrameDelay(frames,renderedFps);
+                                buf[1]=(byte)delay;buf[2]=(byte)(delay>>8);
+                            }
+                            dest.Write(buf,0,4);
                             if(one()!=0)throw new InvalidDataException("GIF 帧信息损坏");dest.WriteByte(0);
                         }else blocks(true);
                     }
                 }else throw new InvalidDataException("GIF 数据损坏");
             }
             if(frames==0)throw new InvalidDataException("GIF 没有画面");
+            if(renderedFps>0&&frames!=expectedFrames)throw new IOException("GIF 帧数异常：预期 "+expectedFrames+" 帧，实际 "+frames+" 帧（"+renderedFps+" fps）");
             if(output!=null){
                 long end=dest.Position;
                 if(repeats>1&&transparent&&last>=0&&(lastFlags&1)!=0&&(lastFlags&28)<8){
@@ -497,6 +520,7 @@ static class Engine {
     }
     // Palette/framesync filters may negotiate a different time base on different FFmpeg builds.
     // Rebuild the GIF timestamps in centiseconds after paletteuse, not before it.
+    static int GifFrameRate(Project p){return Math.Min(50,p.Frequency);}
     static int GifFrames(double seconds,int fps){return Math.Max(1,(int)Math.Round(seconds*fps,MidpointRounding.AwayFromZero));}
     static string GifClock(int fps){return ",settb=1/100,setpts=round(N*100/"+fps+")";}
     static string GifMux(double seconds,int fps){
@@ -687,7 +711,7 @@ static class Engine {
         if(bound>0){double k=(double)bound/Math.Min(w,h);w=(int)Math.Round(w*k);h=(int)Math.Round(h*k);}
         if(!gif){w=Math.Max(2,w&~1);h=Math.Max(2,h&~1);}
         if((long)w*h>40000000)throw new IOException("画布过大，请降低输出尺寸");
-        int fps=gif?Math.Min(100,p.Frequency):p.Frequency;
+        int fps=gif?GifFrameRate(p):p.Frequency;
         bool sound=!gif&&(p.Clips.Any(c=>c.Audio&&c.Volume>0)||!string.IsNullOrEmpty(p.Music));
         string codec=gif?"":p.Quality==4?Hardware(ct):Encoder(p.Quality);
         if(!gif&&p.Bitrate>0){
@@ -713,7 +737,7 @@ static class Engine {
         }
         // Bound concurrent decoders and command-line length. Keep compressed video packets
         // for MP4 and join uncompressed audio before the single AAC encode.
-        var manifest=new StringBuilder();double done=0,total=p.Duration;
+        var manifest=new StringBuilder();double done=0,total=gif?p.VideoDuration:p.Duration;
         for(int i=0;i<parts.Count;){
             int n=1;
             while(n<6&&i+n<parts.Count&&!parts[i].Reverse&&!parts[i+n].Reverse&&parts.GetRange(i,n+1).Sum(c=>c.FileName.Length)<22000)n++;
@@ -933,7 +957,10 @@ static class Engine {
                 catch(IOException) when(!gif&&p.Quality==4&&hardware!=Encoder(0)){
                     var safe=p.Clone();safe.Quality=0;Render(safe,target,work,false,ct,progress);
                 }
-                if(gif)GifBlocks.ProcessFile(target,tmp,p.Repeat,p.Forever,ct);
+                if(gif){
+                    int fps=GifFrameRate(p);
+                    GifBlocks.ProcessFile(target,tmp,p.Repeat,p.Forever,ct,fps,GifFrames(p.VideoDuration,fps));
+                }
                 ct.ThrowIfCancellationRequested();
             }finally{try{Directory.Delete(work,true);}catch(IOException){}}
         });progress(1);
@@ -951,7 +978,15 @@ static class Engine {
             Export(movie,mp4,ct,x=>{});var result=Probe(mp4,ct);
             if(!result.Audio||Math.Abs(result.Length-1.5)>.06)throw new IOException("混剪时长或音轨异常");
             Export(movie,gif,ct,x=>{});
-            if(Math.Abs(Probe(gif,ct).Length-1.5)>.06)throw new IOException("GIF 时长异常");
+            double cutGifLength=Probe(gif,ct).Length;
+            if(Math.Abs(cutGifLength-1.5)>.06)throw new IOException("GIF 时长异常：预期 1.5 秒，实际 "+N(cutGifLength)+" 秒");
+            foreach(int fps in new[]{20,24,50,60}){
+                var gifTest=movie.Clone();gifTest.AsGif=true;gifTest.FrameRate=fps;gifTest.Repeat=2;
+                string repeated=Path.Combine(root,"repeat-"+fps+".gif");
+                Export(gifTest,repeated,ct,x=>{});
+                double measured=Probe(repeated,ct).Length;
+                if(Math.Abs(measured-3)>.06)throw new IOException("GIF 循环时长异常（"+fps+" fps）：预期 3 秒，实际 "+N(measured)+" 秒");
+            }
             movie.Sharpness=60;movie.Clips[0].Transition=2;movie.Clips[0].TransitionSeconds=.6;
             string effect=Path.Combine(root,"effect.mp4"),effectGif=Path.Combine(root,"effect.gif");
             Export(movie,effect,ct,x=>{});var checkedEffect=Probe(effect,ct);
