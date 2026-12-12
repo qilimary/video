@@ -1,0 +1,39 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [windows.cs, 转换.png, .github/workflows/windows.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - shell: pwsh
+        run: |
+          mkdir dist
+          python -m pip install pillow imageio-ffmpeg==0.6.0
+          python -c "from PIL import Image; import imageio_ffmpeg as f, shutil; Image.open('转换.png').resize((256,256)).save('app.ico'); shutil.copyfile(f.get_ffmpeg_exe(),'dist/ffmpeg.exe')"
+          if ($LASTEXITCODE) { exit 1 }
+
+          $csc = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe" | Select-Object -First 1
+          $ref = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
+          $libs = 'mscorlib,System,System.Core,System.Xml,System.Xaml,WindowsBase,PresentationCore,PresentationFramework,System.IO.Compression'.Split(',') | ForEach-Object { "/r:$ref\$_.dll" }
+
+          & $csc.FullName /noconfig /nostdlib /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:app.ico /out:dist\FormatConverter.exe @libs windows.cs
+          if ($LASTEXITCODE) { exit 1 }
+
+          $p = Start-Process dist\FormatConverter.exe -ArgumentList '--check' -Wait -PassThru
+          if ($p.ExitCode) { Get-Content check-error.txt; exit 1 }
+
+          Invoke-WebRequest https://www.gnu.org/licenses/gpl-3.0.txt -OutFile dist\COPYING.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FormatConverter-Windows-x64
+          path: dist/
