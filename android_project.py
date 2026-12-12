@@ -686,6 +686,14 @@ final class AnimationEdits {
         this.reversedRanges = normalizeRanges(reversedRanges);
     }
 
+    AnimationEdits withGeometry(AnimationEdits source){
+        return new AnimationEdits(source.cropMode,source.rotationDegrees,source.flipHorizontal,source.flipVertical,
+                brightness,contrast,saturation,source.customCrop,sharpness,temperature);
+    }
+    AnimationEdits withColor(AnimationEdits source){
+        return new AnimationEdits(cropMode,rotationDegrees,flipHorizontal,flipVertical,
+                source.brightness,source.contrast,source.saturation,customCrop,source.sharpness,source.temperature);
+    }
     boolean sameVisual(AnimationEdits other){
         return cropMode==other.cropMode&&rotationDegrees==other.rotationDegrees
                 &&flipHorizontal==other.flipHorizontal&&flipVertical==other.flipVertical
@@ -1411,6 +1419,8 @@ final class AudioPipeline {
         final Uri uri;final long startUs,endUs;final boolean reverse;final double speed;
         double pitch=1; float gain=Float.NaN;
         float volumeOr(float fallback){return Float.isNaN(gain)?fallback:gain;}
+        AnimationEdits visual;
+        AnimationEdits visualOr(AnimationEdits fallback){return visual==null?fallback:visual;}
         final boolean gif, still, muted;
         int transition; double transitionSeconds=.5;
         final VideoFrameDecoder.Info info;
@@ -5380,7 +5390,7 @@ public class MainActivity extends Activity {
                     seconds*=loops;
                     if(format>=4&&format<=6){
                         if(!split)seconds=Math.max(seconds,musicUs/1e6);
-                        if(resolution==0&&smartScale(first,parts.size(),edits,layers))target=new int[]{1920,1920};
+                        if(resolution==0&&smartScale(first,parts.size(),first.visualOr(edits),layers))target=new int[]{1920,1920};
                         if(music)audio=192000;
                         for(SelectedItem item:parts){
                             if(audio!=0||Thread.currentThread().isInterrupted())break;
@@ -5425,7 +5435,7 @@ public class MainActivity extends Activity {
                     int[] imageSize=fitSize(width,height,bounds[0],bounds[1],true);
                     if(resolution==0&&(format==0||format==7))q=qualityForProfile(first,analyzeImage(sample),format,(long)imageSize[0]*imageSize[1]);
                 }
-                if(format>=3&&format<=6){int[] edited=FrameEditor.editedSize(width,height,edits);width=edited[0];height=edited[1];}
+                if(format>=3&&format<=6){int[] edited=FrameEditor.editedSize(width,height,first.visualOr(edits));width=edited[0];height=edited[1];}
                 int[] size=fitSize(width,height,target[0],target[1],true);
                 if(limit>0)audio=SizePlan.audioRate(limit,seconds,audio);
                 SizePlan model=new SizePlan(format,width,height,fps,seconds,audio,art,pages);
@@ -5445,7 +5455,7 @@ public class MainActivity extends Activity {
                     int rate=bitrate>0?bitrate:Mp4Encoder.autoBitrate(videoCodecSpec(format).mime,size[0],size[1],fps);
                     predicted=model.movie(rate,fps);
                     if(items.size()==1&&first.isVideo()&&first.window==null&&first.size>0&&bitrate==0&&loops==1&&
-                            !layers&&!first.detached&&first.speed==1&&!first.reversed&&musicUs==0&&resolution<=1&&!edits.hasVisualEdits()){
+                            !layers&&!first.detached&&first.speed==1&&!first.reversed&&musicUs==0&&resolution<=1&&!first.visualOr(edits).hasVisualEdits()){
                         VideoFrameDecoder.Info info=firstInfo;
                         if(info!=null&&info.frameRate==fps&&info.mime.equals(videoCodecSpec(format).mime))predicted=first.size+art;
                     }
@@ -6574,12 +6584,14 @@ public class MainActivity extends Activity {
             mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(42),1));
             mirrors.addView(resetCrop,new LinearLayout.LayoutParams(dp(48),dp(40)));
             pages[1].addView(mirrors,matchWrap());
+            pages[1].addView(tool("应用画面设置到全片",()->applyVisualAll(false)),new LinearLayout.LayoutParams(-1,dp(36)));
             colorBar(brightness,"亮度",100,initial.brightness+50,-50);
             colorBar(contrast,"对比度",100,initial.contrast-50,50);
             colorBar(saturation,"饱和度",200,initial.saturation,0);
             colorBar(temperature,"色温",200,initial.temperature+100,-100);
-            colorBar(sharpness,"锐度",100,initial.sharpness,0);
+            colorBar(sharpness,"锐化",100,initial.sharpness,0);
             pages[2].addView(tool("恢复原色",this::neutral),new LinearLayout.LayoutParams(-1,dp(36)));
+            pages[2].addView(tool("应用调色到全片",()->applyVisualAll(true)),new LinearLayout.LayoutParams(-1,dp(36)));
             AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){
                 @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){visual(false);}
                 @Override public void onNothingSelected(AdapterView<?> parent){}
@@ -6598,12 +6610,18 @@ public class MainActivity extends Activity {
         void visual(boolean continuous){
             if(updating)return;
             AnimationEdits next=settings();
-            boolean custom=next.cropMode==AnimationEdits.CROP_CUSTOM;
             if(index>=0&&!lastVisual.sameVisual(next)&&(!continuous||!visualGesture)){
                 checkpoint(panel==2?"调色调整":"画面调整");visualGesture=continuous;
             }
             if(!continuous)visualGesture=false;
+            if(index>=0&&!lastVisual.sameVisual(next)){
+                SelectedItem changed=clips.get(index).duplicate();changed.visual=next;clips.set(index,changed);
+            }
             lastVisual=next;
+            previewVisual(next);
+        }
+        void previewVisual(AnimationEdits next){
+            boolean custom=next.cropMode==AnimationEdits.CROP_CUSTOM;
             resetCrop.setVisibility(custom?View.VISIBLE:View.GONE);
             player.applyVisualEdits(next,custom&&panel==1&&!expanded);
             updateAspect();
@@ -6614,12 +6632,24 @@ public class MainActivity extends Activity {
             }
             subtitles.setVisibility(custom&&panel==1&&!expanded?View.INVISIBLE:View.VISIBLE);
         }
+        void applyVisualAll(boolean colors){
+            if(index<0||clips.isEmpty())return;
+            AnimationEdits chosen=lastVisual;
+            checkpoint(colors?"全片调色":"全片画面调整");
+            for(int i=0;i<clips.size();i++){
+                SelectedItem c=clips.get(i).duplicate();AnimationEdits old=c.visualOr(initial);
+                c.visual=colors?old.withColor(chosen):old.withGeometry(chosen);
+                clips.set(i,c);
+            }
+            restoreVisual(clips.get(index).visual);updateAspect();
+            toast(colors?"已应用调色到全片":"已应用画面设置到全片");
+        }
         void restoreVisual(AnimationEdits e){
             updating=true;
             manualCrop=e.customCrop;crop.setSelection(e.cropMode);rotation.setSelection(e.rotationDegrees/90);
             mirrorX.setChecked(e.flipHorizontal);mirrorY.setChecked(e.flipVertical);
             brightness.setProgress(e.brightness+50);contrast.setProgress(e.contrast-50);saturation.setProgress(e.saturation);sharpness.setProgress(e.sharpness);temperature.setProgress(e.temperature+100);
-            lastVisual=e;updating=false;visual(false);
+            lastVisual=e;updating=false;previewVisual(e);
         }
         void neutral(){
             updating=true;brightness.setProgress(50);contrast.setProgress(50);saturation.setProgress(100);sharpness.setProgress(0);temperature.setProgress(100);updating=false;visual(false);
@@ -6643,7 +6673,7 @@ public class MainActivity extends Activity {
         void updateAspect(){
             if(clips.isEmpty())return;
             VideoFrameDecoder.Info first=clips.get(0).info;
-            int[] size=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),lastVisual);
+            int[] size=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),clips.get(0).visualOr(initial));
             outputRatio=size[0]/(float)size[1];
             player.setProjectRatio(outputRatio);
         }
@@ -6991,7 +7021,7 @@ public class MainActivity extends Activity {
                 Math.max(clip.info.width,clip.info.height),at,visual,0,dims);
         }
         void prepareEdge(EditorVideoPlayer view,SelectedItem clip){
-            final AnimationEdits visual=lastVisual;
+            final AnimationEdits visual=clip==null?AnimationEdits.NONE:clip.visualOr(initial);
             if(view.hasEdge(clip,visual))return;
             final int[] size={Math.max(1,Math.round(540*Math.min(1,outputRatio))),Math.max(1,Math.round(540/Math.max(1,outputRatio)))};
             view.transitionEdge(clip,visual,thumbnailExecutor,()->readEdge(clip,visual,size));
@@ -7009,7 +7039,7 @@ public class MainActivity extends Activity {
             final Inset overlay=inset;
             final CaptionTrack track=titles;final long time=Math.min(total()-1,cursor());
             VideoFrameDecoder.Info first=clips.get(0).info;
-            final int[] size=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),visual);
+            final int[] size=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),clips.get(0).visualOr(initial));
             final boolean external=album!=null;
             coverJob=executor.submit(()->{
                 try{
@@ -7019,7 +7049,7 @@ public class MainActivity extends Activity {
                                 external?AnimationEdits.NONE:visual,external?0:tint,size);
                     if(frame==null)throw new IOException("无法读取所选图片");
                     if(!previous&&!external&&prior!=null){
-                        Bitmap edge=readEdge(prior,visual,size);
+                        Bitmap edge=readEdge(prior,prior.visualOr(initial),size);
                         try{new BoundaryEffect.Mask().draw(new Canvas(frame),tint,frame.getWidth(),frame.getHeight(),edge);}
                         finally{edge.recycle();}
                     }
@@ -7154,6 +7184,7 @@ public class MainActivity extends Activity {
                 for(SelectedItem source:library)if(source.uri.equals(item.uri)){known=true;break;}
                 if(!known)library.add(item.fullSource());
                 SelectedItem next=item.duplicate();
+                if(next.visual==null)next.visual=first?initial:AnimationEdits.NONE;
                 if(!first){next.origin=new Object();next.transition=0;next.transitionSeconds=.5;}
                 inserted.add(next);
             }
@@ -7307,13 +7338,14 @@ public class MainActivity extends Activity {
             SelectedItem item=clips.get(next);
             if(next!=index){
                 index=next;
+                visualGesture=false;
                 timeline.setContentDescription("剪辑时间轴，"+item.name+(item.reversed?"，倒放":""));
                 flip.setText(item.still()?"时长":"倒放");
                 icon(flip,item.still()?Kind.DURATION:Kind.REVERSE,item.reversed);
                 flip.setSelected(item.reversed);
                 player.setClip(item.uri,item.window,item.info,item.sourceFormat==SourceFormat.GIF,item.still(),
                         item.reversed,item.speed,playing);
-                player.setPitch(item.pitch);syncSpeed();
+                player.setPitch(item.pitch);restoreVisual(item.visualOr(initial));syncSpeed();
             }
             player.seekToUs(ClipTime.source(us-starts[index],item.window.length(),item.speed),timeline.isScrubbing());
             showPosition(us);
@@ -7459,7 +7491,7 @@ public class MainActivity extends Activity {
                     playing=clip.slice(from,to);
                     p.setClip(playing.uri,playing.window,playing.info,playing.sourceFormat==SourceFormat.GIF,
                             playing.still(),playing.reversed,playing.speed,false);
-                    p.setPitch(playing.pitch);
+                    p.setPitch(playing.pitch);p.applyVisualEdits(playing.visualOr(initial),false);
                     p.seekToUs(0,false);paint();p.start();
                     preview.removeCallbacks(tick);preview.postOnAnimation(tick);
                 }
@@ -7595,9 +7627,9 @@ public class MainActivity extends Activity {
                 for(int index=0;index<previewCount;index++){
                 SelectedItem first=each?groups.get(index):clips.get(0);
                 if(first.info==null){predictions.add(-1L);continue;}
-                int[] raw=FrameEditor.editedSize(first.info.orientedWidth(),first.info.orientedHeight(),lastVisual);
+                int[] raw=FrameEditor.editedSize(first.info.orientedWidth(),first.info.orientedHeight(),first.visualOr(initial));
                 int[] bounds=outputBounds(raw[0],raw[1],gif,res,parseInt(width.getText().toString(),1280),parseInt(height.getText().toString(),720));
-                if(res==0&&!gif&&smartScale(first,each?1:clips.size(),lastVisual,inset!=null||!titles.empty()))bounds=new int[]{1920,1920};
+                if(res==0&&!gif&&smartScale(first,each?1:clips.size(),first.visualOr(initial),inset!=null||!titles.empty()))bounds=new int[]{1920,1920};
                 int[] dims=fitSize(raw[0],raw[1],bounds[0],bounds[1],true);
                 int freq=frameRate(fps,custom),rate=bitrateValue(bitrate,customRate);
                 int count=Math.max(1,gif?repeatCount(gifTimes,repeats):repeatCount(movieTimes,movieRepeats));
@@ -7721,7 +7753,7 @@ public class MainActivity extends Activity {
         }
         void commit(int format){
             if(index<0||loading||closed||busy)return;
-            pause();animationEdits=settings();projectCover=cover;projectTitles=titles;projectInset=inset;
+            pause();animationEdits=AnimationEdits.NONE;projectCover=cover;projectTitles=titles;projectInset=inset;
             List<SelectedItem> output=grouped(clips);
             int n=0;
             for(int i=0;i<selectedItems.size();){
@@ -7942,7 +7974,7 @@ public class MainActivity extends Activity {
             VideoTimeline timeline=buildVideoTimeline(items);
             AudioPipeline.Segment seg=new AudioPipeline.Segment(only.uri,timeline.startsUs.get(0),timeline.endsUs.get(0),
                 only.reversed,only.speed,timeline.infos.get(0),only.detached);
-            if(PacketExport.eligible(seg,initial.edits,videoCodecSpec(f).mime,initial.customWidth,initial.customHeight,fps,loops,0)){
+            if(PacketExport.eligible(seg,only.visualOr(initial.edits),videoCodecSpec(f).mime,initial.customWidth,initial.customHeight,fps,loops,0)){
                 ConversionResult original=render(items,ORIGINAL,quality,touched,fps,bitrate,loops,repeats,reverse,null);
                 if(!zip)return original;
                 ConversionResult packed=zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(original.file,original.mime,original.fileName)),
@@ -8122,14 +8154,14 @@ public class MainActivity extends Activity {
     }
 
     private ConversionResult videosToMp4(List<SelectedItem> items,int fps,int bitrate,int loops,int format) throws Exception {
-        AnimationEdits edits=currentAnimationEdits();
+        AnimationEdits edits=items.get(0).visualOr(currentAnimationEdits());
         VideoTimeline timeline=buildVideoTimeline(items);
         List<AudioPipeline.Segment> segments=new ArrayList<>();
         for(int i=0;i<items.size();i++){
             SelectedItem item=items.get(i);
             AudioPipeline.Segment segment=new AudioPipeline.Segment(item.uri,timeline.startsUs.get(i),timeline.endsUs.get(i),
                     item.reversed,item.speed,timeline.infos.get(i),item.detached);
-            segment.pitch=item.pitch;segment.gain=item.gain;segment.transition=item.transition;segment.transitionSeconds=item.transitionSeconds;segments.add(segment);
+            segment.visual=item.visualOr(currentAnimationEdits());segment.pitch=item.pitch;segment.gain=item.gain;segment.transition=item.transition;segment.transitionSeconds=item.transitionSeconds;segments.add(segment);
         }
         VideoFrameDecoder.Info first=timeline.infos.get(0);
         int[] edited=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),edits);
@@ -8416,14 +8448,14 @@ public class MainActivity extends Activity {
 
     private ConversionResult videosToGif(List<SelectedItem> items,int requestedFps,
                                          int repeats,int reverseMode)throws Exception {
-        AnimationEdits edits=currentAnimationEdits();
+        AnimationEdits edits=items.get(0).visualOr(currentAnimationEdits());
         SelectedItem first=items.get(0);
         ConversionSettings options=runningSettings;
         if(exportInset==null && exportTitles.empty() && options!=null && repeats*items.size()<=100 && originalGif(first,edits,
                 options.resolutionPosition,reverseMode,options.automaticTiming)){
             boolean same=true;
             for(SelectedItem item:items)if(item.transition!=0||!item.uri.equals(first.uri) ||
-                    !originalGif(item,edits,options.resolutionPosition,reverseMode,true)){same=false;break;}
+                    !originalGif(item,item.visualOr(currentAnimationEdits()),options.resolutionPosition,reverseMode,true)){same=false;break;}
             if(same&&TimedMedia.probe(this,first.uri,true,false).frameRate==requestedFps){
                 File output=cacheFile(".gif");
                 updateProgress(30,"正在保留 GIF 原帧");
@@ -8463,7 +8495,6 @@ public class MainActivity extends Activity {
         File output=cacheFile(".gif");
         Bitmap frame=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
         Canvas canvas=new Canvas(frame);
-        Paint paint=FrameEditor.createPaint(edits);
         int[] pixels=new int[w*h];
         byte[] indexed=new byte[bytes];
         try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),262144);
@@ -8476,7 +8507,9 @@ public class MainActivity extends Activity {
                 checkCancelled();
                 SelectedItem item=items.get(i);
                 VideoFrameDecoder.Info src=timeline.infos.get(i);
-                int[] decode=FrameEditor.decodeBounds(src.orientedWidth(),src.orientedHeight(),w,h,edits);
+                final AnimationEdits localEdits=item.visualOr(currentAnimationEdits());
+                final Paint localPaint=FrameEditor.createPaint(localEdits);
+                int[] decode=FrameEditor.decodeBounds(src.orientedWidth(),src.orientedHeight(),w,h,localEdits);
                 long start=timeline.startsUs.get(i),end=timeline.endsUs.get(i);
                 int planned=counts[i],base=offsets[i];
                 int[] produced={0};
@@ -8491,7 +8524,7 @@ public class MainActivity extends Activity {
                 TimedMedia.decode(this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still(),start,end,hz,planned,decode[0],decode[1],
                         this::isCancellationRequested,(bitmap,index,expected,pts)->{
                             checkCancelled();
-                            try{FrameEditor.drawBitmap(canvas,bitmap,Color.TRANSPARENT,edits,paint);FrameEditor.sharpen(frame,edits.sharpness);}
+                            try{FrameEditor.drawBitmap(canvas,bitmap,Color.TRANSPARENT,localEdits,localPaint);FrameEditor.sharpen(frame,localEdits.sharpness);}
                             finally{bitmap.recycle();}
                             if(item.reversed&&outgoing>=6&&index==0)effects.remember(frame,true);
                             if(!fx){frame.getPixels(pixels,0,w,0,0,w,h);encoder.indexPixels(pixels,indexed);}
@@ -11334,7 +11367,7 @@ public class MainActivity extends Activity {
                 SelectedItem copy = new SelectedItem(item.uri, item.name, item.mime,
                         item.size, item.sourceFormat, item.reversed, true);
                 copy.detached=item.detached;copy.window=item.window;copy.info=item.info;copy.speed=item.speed;copy.pitch=item.pitch;copy.gain=item.gain;
-                copy.transition=item.transition;copy.transitionSeconds=item.transitionSeconds;item.transition=0;
+                copy.transition=item.transition;copy.transitionSeconds=item.transitionSeconds;copy.visual=item.visual;item.transition=0;
                 int insertAt = Math.min(selectedItems.size(), position + 1);
                 selectedItems.add(insertAt, copy);
                 selectedAdapter.notifyItemInserted(insertAt);
@@ -11418,6 +11451,8 @@ public class MainActivity extends Activity {
         final String mime;
         final long size;
         final SourceFormat sourceFormat;
+        AnimationEdits visual;
+        AnimationEdits visualOr(AnimationEdits fallback){return visual==null?fallback:visual;}
         volatile int[] pdfMeta;
         Object origin=new Object();
         List<SelectedItem> parts;
@@ -11460,13 +11495,13 @@ public class MainActivity extends Activity {
         SelectedItem duplicate(){
             SelectedItem next=new SelectedItem(uri,name,mime,size,sourceFormat,reversed,copied);
             next.origin=origin;next.detached=detached;next.window=window;next.info=info;next.speed=speed;next.pitch=pitch;next.gain=gain;
-            next.transition=transition;next.transitionSeconds=transitionSeconds;
+            next.transition=transition;next.transitionSeconds=transitionSeconds;next.visual=visual;
             return next;
         }
         SelectedItem fullSource(){
             SelectedItem next=duplicate();
             next.window=new ClipWindow(0,info.durationUs);
-            next.detached=false;next.reversed=false;next.speed=1;next.pitch=1;next.gain=Float.NaN;next.transition=0;
+            next.visual=AnimationEdits.NONE;next.detached=false;next.reversed=false;next.speed=1;next.pitch=1;next.gain=Float.NaN;next.transition=0;
             return next;
         }
         SelectedItem slice(long start,long end){
@@ -14999,7 +15034,7 @@ final class VideoExporter {
                        File output,int width,int height,int requestedFps,int loops,
                        int bitrate,String mime,String label,AudioPipeline.Check check,
                        AudioPipeline.Progress progress,CaptionTrack titles,Inset inset,long endUs)throws Exception {
-        boolean accelerated=edits.sharpness==0&&inset==null&&segments.stream().anyMatch(s->!s.still&&!s.gif&&!s.reverse);
+        boolean accelerated=inset==null&&segments.stream().anyMatch(s->!s.still&&!s.gif&&!s.reverse&&s.visualOr(edits).sharpness==0);
         if(accelerated)try{
             render(context,segments,edits,output,width,height,requestedFps,loops,bitrate,mime,label,check,progress,titles,inset,endUs,true);
             return;
@@ -15028,14 +15063,16 @@ final class VideoExporter {
         long safePixels=Math.max(65536,Math.min(r.maxMemory()/32,Math.max(65536,available/32)));
         if((long)width*height>safePixels){double scale=Math.sqrt(safePixels/((double)width*height));width=(int)(width*scale);height=(int)(height*scale);}
         try(Mp4Encoder encoder=new Mp4Encoder(output,width,height,requestedFps,bitrate,mime,label)) {
-            boolean needsBitmap=!accelerated||total>videoFrames||segments.stream().anyMatch(s->s.gif||s.still||s.reverse||s.transition>=6);
+            boolean needsBitmap=!accelerated||total>videoFrames||segments.stream().anyMatch(s->s.gif||s.still||s.reverse||s.transition>=6||s.visualOr(edits).sharpness!=0);
             Bitmap frame=needsBitmap?Bitmap.createBitmap(encoder.width,encoder.height,Bitmap.Config.ARGB_8888):null;
-            Canvas canvas=needsBitmap?new Canvas(frame):null;Paint paint=FrameEditor.createPaint(edits);
+            Canvas canvas=needsBitmap?new Canvas(frame):null;
             long emitted=0;double elapsed=0;
             progress.update(0,"实际导出："+encoder.width+"×"+encoder.height+" · "+String.format(Locale.ROOT,"%.2f FPS · %.2f Mbps",clockFps,encoder.bitrate/1e6));
             try (BoundaryEffect.Buffer effects=new BoundaryEffect.Buffer(context,inset,requestedFps)) {
                 for(int pass=0;pass<loops;pass++)for(int i=0;i<segments.size();i++) {
                     check.check();AudioPipeline.Segment s=segments.get(i);
+                    final AnimationEdits localEdits=s.visualOr(edits);
+                    final Paint localPaint=FrameEditor.createPaint(localEdits);
                     double segmentDuration=(s.endUs-s.startUs)/1e6/s.speed;
                     AudioPipeline.Segment prev=i>0?segments.get(i-1):null,next=i+1<segments.size()?segments.get(i+1):null;
                     final int incoming=prev==null?0:prev.transition,outgoing=next==null?0:s.transition;
@@ -15048,10 +15085,10 @@ final class VideoExporter {
                     final long cueBase=Math.round((elapsed-pass*passDuration)*1e6);
                     elapsed+=segmentDuration;
                     VideoFrameDecoder.Info info=s.info!=null?s.info:TimedMedia.probe(context,s.uri,s.gif,s.still);
-                    int[] bounds=FrameEditor.decodeBounds(info.orientedWidth(),info.orientedHeight(),encoder.width,encoder.height,edits);
+                    int[] bounds=FrameEditor.decodeBounds(info.orientedWidth(),info.orientedHeight(),encoder.width,encoder.height,localEdits);
                     final long startFrame=emitted;final int[] produced={0};final boolean[] seen={false};
-                    if(accelerated&&!s.gif&&!s.still&&!s.reverse&&incoming<6&&outgoing<6){
-                        try(SurfaceFrames surface=new SurfaceFrames(encoder.width,encoder.height,info,edits)){
+                    if(accelerated&&localEdits.sharpness==0&&!s.gif&&!s.still&&!s.reverse&&incoming<6&&outgoing<6){
+                        try(SurfaceFrames surface=new SurfaceFrames(encoder.width,encoder.height,info,localEdits)){
                             surface.render(context,s,encoder,segmentDuration,clockFps,count,startFrame,total,cueBase,
                                     titles,incoming,outgoing,a,b,check,progress);
                         }
@@ -15065,7 +15102,7 @@ final class VideoExporter {
                         TimedMedia.decode(context,s.uri,s.gif,s.still,s.startUs,s.endUs,Math.max(0.2,clockFps/s.speed),count,bounds[0],bounds[1],
                             ()->Thread.currentThread().isInterrupted(),(bitmap,index,expected,pts)-> {
                                 check.check();
-                                try{FrameEditor.drawBitmap(canvas,bitmap,0xff000000,edits,paint);FrameEditor.sharpen(frame,edits.sharpness);}finally{bitmap.recycle();}
+                                try{FrameEditor.drawBitmap(canvas,bitmap,0xff000000,localEdits,localPaint);FrameEditor.sharpen(frame,localEdits.sharpness);}finally{bitmap.recycle();}
                                 seen[0]=true;
                                 int desired=s.gif?index+1:(int)Math.min(count,1+Math.round(Math.max(0,pts-s.startUs)/1e6/s.speed*clockFps));
                                 if(s.reverse){pixels.clear();frame.copyPixelsToBuffer(pixels);}
@@ -19702,9 +19739,9 @@ final class PacketExport {
         for(AudioPipeline.Segment s:input){
             AudioPipeline.Segment a=out.isEmpty()?null:out.get(out.size()-1);
             if(a!=null&&!a.reverse&&!s.reverse&&!s.still&&!s.gif&&a.transition==0&&
-                    a.endUs==s.startUs&&a.speed==s.speed&&a.pitch==s.pitch&&Float.compare(a.gain,s.gain)==0&&a.muted==s.muted&&a.uri.equals(s.uri)){
+                    (a.visual==s.visual||a.visual!=null&&s.visual!=null&&a.visual.sameVisual(s.visual))&&a.endUs==s.startUs&&a.speed==s.speed&&a.pitch==s.pitch&&Float.compare(a.gain,s.gain)==0&&a.muted==s.muted&&a.uri.equals(s.uri)){
                 AudioPipeline.Segment combined=new AudioPipeline.Segment(a.uri,a.startUs,s.endUs,false,s.speed,s.info,s.muted);
-                combined.pitch=s.pitch;combined.gain=s.gain;combined.transition=s.transition;combined.transitionSeconds=s.transitionSeconds;
+                combined.visual=s.visual;combined.pitch=s.pitch;combined.gain=s.gain;combined.transition=s.transition;combined.transitionSeconds=s.transitionSeconds;
                 out.set(out.size()-1,combined);
             }else out.add(s);
         }
@@ -20005,6 +20042,17 @@ import java.util.*;
 import java.io.*;
 
 public class Editor28Test {
+    @Test public void segmentEffectsDoNotOverwriteOtherGroup(){
+        AnimationEdits a=new AnimationEdits(6,90,true,false,15,120,80,new CropBox(.1,.2,.9,.8),42,-35);
+        AnimationEdits b=new AnimationEdits(0,180,false,true,-12,80,130,CropBox.FULL,12,50);
+        AnimationEdits colors=b.withColor(a),geometry=b.withGeometry(a);
+        assertEquals(180,colors.rotationDegrees);assertTrue(colors.flipVertical);assertEquals(42,colors.sharpness);
+        assertEquals(15,colors.brightness);assertEquals(-35,colors.temperature);
+        assertEquals(90,geometry.rotationDegrees);assertTrue(geometry.flipHorizontal);assertEquals(.1,geometry.customCrop.l,0);
+        assertEquals(-12,geometry.brightness);assertEquals(12,geometry.sharpness);
+        assertTrue(b.withGeometry(a).withColor(a).sameVisual(a));
+        assertEquals(180,b.rotationDegrees);assertEquals(50,b.temperature);
+    }
     @Test public void zoomKeepsTimeAndClamps(){
         TimelineScale s=new TimelineScale(new long[]{0,70000,4600000,12000000});s.layout(800,42);
         for(float zoom:new float[]{1,2.75f,12,1024}){

@@ -38,12 +38,17 @@ public sealed class Clip {
     public int Transition;
     public double TransitionSeconds=.5;
     [XmlIgnore] public Clip EdgeFrame;
-    [XmlIgnore] public int Incoming,Outgoing,Sharpness;
+    [XmlIgnore] public int Incoming,Outgoing;
+    public int Brightness,Contrast=100,Saturation=100,Temperature,Sharpness;
+    [XmlIgnore] public bool Colored {get{return Brightness!=0||Contrast!=100||Saturation!=100||Temperature!=0||Sharpness!=0;}}
+    public bool SameColor(Clip c){return Brightness==c.Brightness&&Contrast==c.Contrast&&Saturation==c.Saturation&&Temperature==c.Temperature&&Sharpness==c.Sharpness;}
+    public void CopyColor(Clip c){Brightness=c.Brightness;Contrast=c.Contrast;Saturation=c.Saturation;Temperature=c.Temperature;Sharpness=c.Sharpness;}
+    public void CopyGeometry(Clip c){Left=c.Left;Top=c.Top;Right=c.Right;Bottom=c.Bottom;Rotation=c.Rotation;Mirror=c.Mirror;}
     [XmlIgnore] public double InSeconds,OutSeconds,FadeOffset,FadeTotal;
     public double Duration {get{return Length/Rate;}}
     public bool Intact {get{return VideoIntact&&Volume==1;}}
     public bool VideoIntact {get{return Start==0&&Length==Original&&Rate==1&&!Reverse&&!Mirror&&
-        Rotation==0&&Left==0&&Right==1&&Top==0&&Bottom==1&&Transition==0;}}
+        Rotation==0&&Left==0&&Right==1&&Top==0&&Bottom==1&&Transition==0&&!Colored;}}
     public Clip Clone(){return (Clip)MemberwiseClone();}
     // The playhead is measured after retiming. Cut boundaries use source time.
     public Clip Slice(double a,double b){
@@ -72,7 +77,7 @@ public sealed class Clip {
         if(!(W>0&&H>0&&W<=65535&&H<=65535&&Start>=0&&Length>0&&Original>0&&Length<864000&&
               (Photo||Start+Length<=Original+.01)&&Rate>=.25&&Rate<=8&&Fps>0&&Fps<=1000&&
               Left>=0&&Right<=1&&Right>Left&&Top>=0&&Bottom<=1&&Bottom>Top&&
-              Rotation>=0&&Rotation<360&&Rotation%90==0&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=11&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
+              Brightness>=-50&&Brightness<=50&&Contrast>=50&&Contrast<=150&&Saturation>=0&&Saturation<=200&&Temperature>=-100&&Temperature<=100&&Sharpness>=0&&Sharpness<=100&&Rotation>=0&&Rotation<360&&Rotation%90==0&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=11&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
     }
 }
 public sealed class Caption {
@@ -212,11 +217,12 @@ public sealed class Project {
         return p;
     }
 
+    // Legacy project-wide fields are migrated on load.
     public int Temperature;
     public List<Caption> Titles=new List<Caption>();
     public Inset Pip;
     public byte[] Poster;
-    [XmlIgnore] public bool Layers {get{return Temperature!=0||Pip!=null||Titles.Count>0;}}
+    [XmlIgnore] public bool Layers {get{return Temperature!=0||Sharpness!=0||Clips.Any(c=>c.Colored)||Pip!=null||Titles.Count>0;}}
     public List<Clip> Clips=new List<Clip>();
     public string Music="";
     [XmlIgnore] public double MusicOffset;
@@ -244,6 +250,7 @@ public sealed class Project {
         foreach(var c in p.Clips){c.Validate();Engine.Local(c.FileName);}
         if(!string.IsNullOrEmpty(p.Music))Engine.Local(p.Music);
         if(p.Temperature< -100||p.Temperature>100||p.Titles==null)throw new IOException("调色或字幕无效");
+        if(p.Temperature!=0||p.Sharpness!=0){foreach(var c in p.Clips){c.Temperature=p.Temperature;c.Sharpness=p.Sharpness;}p.Temperature=p.Sharpness=0;}
         foreach(var t in p.Titles)t.Validate();
         p.Titles=p.Titles.OrderBy(c=>c.Start).ToList();
         p.Pip?.Validate();
@@ -543,6 +550,10 @@ static class Engine {
         double k=value*.002;
         return ",colorchannelmixer=rr="+N(1+k)+":gg="+N(1-.16*k)+":bb="+N(1-1.25*k);
     }
+    internal static string ColorFilter(Clip c){
+        string adjust=c.Brightness==0&&c.Contrast==100&&c.Saturation==100?"":",eq=brightness="+N(c.Brightness/100.0)+":contrast="+N(c.Contrast/100.0)+":saturation="+N(c.Saturation/100.0);
+        return adjust+Warm(c.Temperature)+SharpFilter(c.Sharpness);
+    }
     static string AssTime(double t){
         long cs=(long)Math.Max(0,Math.Round(100*t));
         return string.Format(Inv,"{0}:{1:00}:{2:00}.{3:00}",cs/360000,cs/6000%60,cs/100%60,cs%100);
@@ -614,7 +625,7 @@ static class Engine {
     }
     static string Hold(Project p,Clip edge,int w,int h,int fps,double span){
         return edge.Transform+",scale="+w+":"+h+":force_original_aspect_ratio=decrease:flags=lanczos,pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2,setsar=1"+
-            Warm(p.Temperature)+SharpFilter(p.Sharpness)+",loop=loop="+(2+(int)Math.Ceiling(fps*span))+":size=1:start=0,settb=AVTB,setpts=N/("+fps+"*TB)"+
+            ColorFilter(edge)+",loop=loop="+(2+(int)Math.Ceiling(fps*span))+":size=1:start=0,settb=AVTB,setpts=N/("+fps+"*TB)"+
             ",format=yuv444p,fps="+fps;
     }
     public static byte[] Cover(Project p,double time,string album,CancellationToken ct,bool png=false){
@@ -633,7 +644,7 @@ static class Engine {
                 var effect=clip.Clone();BoundaryEffect.Resolve(p.Clips,i,effect);
                 int kind;double alpha=BoundaryEffect.Opacity(effect,local,out kind);
                 if(!clip.Photo)args.Append((clip.Gif?"-ignore_loop 1 ":"")+"-ss "+N(Math.Max(0,Math.Min(clip.At(local),clip.Original-1/clip.Fps)))+" ");
-                args.Append(Input(clip.FileName));graph.Append(clip.Transform+Warm(p.Temperature)+SharpFilter(p.Sharpness));
+                args.Append(Input(clip.FileName));graph.Append(clip.Transform+ColorFilter(clip));
                 if(alpha>0&&kind>=6){motion=kind;depth=alpha;}
                 else if(t>=p.VideoDuration)graph.Append(",drawbox=c=black:t=fill");
                 else if(alpha>0&&kind>=4)graph.Append(BoundaryEffect.Mask(kind,N(alpha),local<effect.InSeconds));
@@ -669,7 +680,7 @@ static class Engine {
                "format="+fmt+",pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
                (c.Reverse&&!c.Photo?"reverse,":"")+"settb=AVTB,setpts=(PTS-STARTPTS)/"+N(c.Rate)+
                (c.Photo?",loop=loop=-1:size=1:start=0,setpts=N/("+fps+"*TB)":"")+
-               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+Warm(p.Temperature)+SharpFilter(c.Sharpness)+BoundaryEffect.Filters(c));
+               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+ColorFilter(c)+BoundaryEffect.Filters(c));
             if(c.Incoming>=6&&c.EdgeFrame!=null&&c.InSeconds>c.FadeOffset){
                 heldInputs.Append(EdgeInput(c.EdgeFrame));
                 graph.Append(",format=yuv444p[next"+i+"];["+(count++)+":v:0]"+
@@ -729,7 +740,7 @@ static class Engine {
         }
         var parts=new List<Clip>();
         for(int i=0;i<p.Clips.Count;i++){
-            Clip c=p.Clips[i].Clone();c.Sharpness=p.Sharpness;BoundaryEffect.Resolve(p.Clips,i,c);
+            Clip c=p.Clips[i].Clone();BoundaryEffect.Resolve(p.Clips,i,c);
             // Bound the reverse filter's frame store even on 4K inputs.
             int capacity=Math.Max(1,(int)(201326592L/Math.Max(1L,(long)w*h*(gif?4:2))));
             int count=c.Reverse&&!c.Photo?(int)Math.Ceiling(c.Length*c.Fps/capacity):1;
@@ -772,7 +783,7 @@ static class Engine {
             if(a!=null&&!a.Photo&&!a.Gif&&!c.Gif&&!c.Photo&&!c.Reverse&&!a.Reverse&&a.Transition==0&&
                 a.FileName==c.FileName&&Math.Abs(a.Start+a.Length-c.Start)<.0000005&&
                 a.Rate==c.Rate&&a.Detached==c.Detached&&a.Volume==c.Volume&&a.Rotation==c.Rotation&&a.Mirror==c.Mirror&&
-                a.Left==c.Left&&a.Top==c.Top&&a.Right==c.Right&&a.Bottom==c.Bottom){
+                a.Left==c.Left&&a.Top==c.Top&&a.Right==c.Right&&a.Bottom==c.Bottom&&a.SameColor(c)){
                 a.Length=c.Start+c.Length-a.Start;
                 if(a.Start==0&&Math.Abs(a.Length-a.Original)<.0000005)a.Length=a.Original;
                 a.Transition=c.Transition;a.TransitionSeconds=c.TransitionSeconds;
@@ -995,7 +1006,7 @@ static class Engine {
                 double measured=Probe(repeated,ct).Length;
                 if(Math.Abs(measured-3)>.06)throw new IOException("GIF 循环时长异常（"+fps+" fps）：预期 3 秒，实际 "+N(measured)+" 秒");
             }
-            movie.Sharpness=60;movie.Clips[0].Transition=2;movie.Clips[0].TransitionSeconds=.6;
+            movie.Clips[0].Sharpness=60;movie.Clips[1].Brightness=12;movie.Clips[1].Contrast=110;movie.Clips[1].Saturation=80;movie.Clips[0].Transition=2;movie.Clips[0].TransitionSeconds=.6;
             string effect=Path.Combine(root,"effect.mp4"),effectGif=Path.Combine(root,"effect.gif");
             Export(movie,effect,ct,x=>{});var checkedEffect=Probe(effect,ct);
             if(!checkedEffect.Audio||Math.Abs(checkedEffect.Length-1.5)>.06)throw new IOException("转场音画时长异常");
@@ -1005,10 +1016,17 @@ static class Engine {
             var check=new Project{Music=path};
             check.Clips.Add(a.Slice(0,.8));check.Clips.Add(a.Slice(.8,2));
             if(JoinCuts(check).Clips.Count!=1||check.Clips.Count!=2)throw new IOException("连续片段合并失败");
+            var separateColors=check.Clone();separateColors.Clips[1].Brightness=20;separateColors.Clips[1].Temperature=-25;
+            if(JoinCuts(separateColors).Clips.Count!=2||separateColors.Clips[0].Colored)throw new IOException("不同调色片段错误合并");
+            string savedProject=Path.Combine(root,"segment-project.xml");separateColors.Save(savedProject);
+            var loaded=Project.Load(savedProject);
+            if(!loaded.Clips[1].SameColor(separateColors.Clips[1])||loaded.Clips[0].Colored)throw new IOException("片段调色保存失败");
+            var copied=loaded.Clips[1].Slice(0,.3);if(!copied.SameColor(loaded.Clips[1]))throw new IOException("分割丢失调色参数");
+            copied.CopyGeometry(loaded.Clips[0]);if(!copied.SameColor(loaded.Clips[1]))throw new IOException("应用画面覆盖调色");
             string music=Path.Combine(root,"music.mp4");
             Export(check,music,ct,x=>{});
             if(!Probe(music,ct).Audio)throw new IOException("配乐未写入");
-            check.Temperature=30;check.Pip=new Inset{Source=a.Clone(),Start=.25,End=1.6};
+            check.Clips[0].Temperature=30;check.Pip=new Inset{Source=a.Clone(),Start=.25,End=1.6};
             check.Titles=Caption.Parse("1\n00:00:00,100 --> 00:00:01,300\nTest",2);
             check.Poster=Cover(check,.5,null,ct);
             string layers=Path.Combine(root,"layers.mp4");
@@ -1553,12 +1571,17 @@ sealed class Studio {
        <Slider x:Name='volume' Minimum='0' Maximum='200' TickFrequency='5' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='reverse'>倒放</Button><Button x:Name='rotate'>旋转</Button><Button x:Name='mirror'>镜像</Button></UniformGrid>
       <UniformGrid Columns='2'><Button x:Name='crop'>自由裁剪</Button><Button x:Name='uncrop'>复位画面</Button></UniformGrid>
+      <Button x:Name='allGeometry'>应用画面设置到全片</Button>
       <DockPanel><Button DockPanel.Dock='Right' x:Name='trim' Padding='10,6'>截取</Button>
        <UniformGrid Columns='2'><TextBox x:Name='start' ToolTip='起点（原片秒数）'/><TextBox x:Name='length' ToolTip='时长（变速后秒数）'/></UniformGrid></DockPanel>
       <Separator Margin='5,8,5,0' Background='#363947'/>
-      <TextBlock Style='{StaticResource head}'>调色（全片）</TextBlock>
+      <TextBlock Style='{StaticResource head}'>调色（当前片段）</TextBlock>
+      <DockPanel><TextBlock x:Name='brightText' Style='{StaticResource hint}' Width='94'>亮度 0</TextBlock><Slider x:Name='bright' Minimum='-50' Maximum='50' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='contrastText' Style='{StaticResource hint}' Width='94'>对比度 100</TextBlock><Slider x:Name='contrast' Minimum='50' Maximum='150' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='satText' Style='{StaticResource hint}' Width='94'>饱和度 100</TextBlock><Slider x:Name='sat' Minimum='0' Maximum='200' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <DockPanel><TextBlock x:Name='tempText' Style='{StaticResource hint}' Width='94'>色温 0</TextBlock><Slider x:Name='temp' Minimum='-100' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94'>锐度 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94'>锐化 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <UniformGrid Columns='2'><Button x:Name='resetColor'>恢复原色</Button><Button x:Name='allColor'>应用调色到全片</Button></UniformGrid>
       <UniformGrid Columns='3'><Button x:Name='captions' Padding='3,6'>字幕</Button><Button x:Name='pip' Padding='3,6'>重叠</Button><Button x:Name='poster' Padding='3,6'>封面</Button></UniformGrid>
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>背景音乐</TextBlock>
@@ -1744,11 +1767,14 @@ sealed class Studio {
         Bind("rotate",()=>Edit(c=>c.Rotation=(c.Rotation+90)%360));Bind("mirror",()=>Edit(c=>c.Mirror=!c.Mirror));
         Bind("uncrop",()=>Edit(c=>{c.Left=c.Top=0;c.Right=c.Bottom=1;c.Rotation=0;c.Mirror=false;}));
         Bind("crop",()=>{Pause();cropping=!cropping;LayoutImage();});
+        Bind("allGeometry",()=>{if(Active==null)return;Remember();var selected=Active.Clone();foreach(var c in project.Clips)c.CopyGeometry(selected);heldClip=null;Refresh(current,position);});
+        Bind("allColor",()=>{if(Active==null)return;Remember();var selected=Active.Clone();foreach(var c in project.Clips)c.CopyColor(selected);heldClip=null;Refresh(current,position);});
+        Bind("resetColor",()=>Edit(c=>c.CopyColor(new Clip())));
         Bind("expand",Expand);
         Bind("music",ChooseMusic);
         Bind("captions",Subtitles);Bind("pip",PipMenu);Bind("poster",Poster);InitLayers();
         Bind("noMusic",()=>{if(!string.IsNullOrEmpty(project.Music)){Remember();project.Music="";bg.Close();bgm=null;Inspector();}});
-        foreach(string name in new[]{"volume","gain","sharp","temp"}){
+        foreach(string name in new[]{"volume","gain","sharp","temp","bright","contrast","sat"}){
             var v=S(name);
             v.PreviewMouseLeftButtonDown+=(s,e)=>{if(Active!=null)Remember();};
             v.ValueChanged+=(s,e)=>{
@@ -1756,8 +1782,15 @@ sealed class Studio {
                 if(name=="volume"&&Active!=null){
                     Active.Volume=v.Value/100;player.Volume=Math.Min(1,Active.Volume);T("volText").Text="音量 "+v.Value+"%";
                 }else if(name=="gain"){project.Gain=v.Value/100;bg.Volume=project.Gain;T("gainText").Text="音量 "+v.Value+"%";}
-                else if(name=="temp"&&Active!=null){project.Temperature=(int)v.Value;T("tempText").Text="色温 "+project.Temperature;seekTimer.Stop();seekTimer.Start();}
-                else if(name=="sharp"&&Active!=null){project.Sharpness=(int)v.Value;T("sharpText").Text="锐度 "+project.Sharpness;seekTimer.Stop();seekTimer.Start();}
+                else if(Active!=null){
+                    int amount=(int)v.Value;
+                    if(name=="temp"){Active.Temperature=amount;T("tempText").Text="色温 "+amount;}
+                    else if(name=="sharp"){Active.Sharpness=amount;T("sharpText").Text="锐化 "+amount;}
+                    else if(name=="bright"){Active.Brightness=amount;T("brightText").Text="亮度 "+amount;}
+                    else if(name=="contrast"){Active.Contrast=amount;T("contrastText").Text="对比度 "+amount;}
+                    else if(name=="sat"){Active.Saturation=amount;T("satText").Text="饱和度 "+amount;}
+                    heldClip=null;seekTimer.Stop();seekTimer.Start();
+                }
                 dirty=true;
             };
             v.PreviewMouseLeftButtonUp+=(s,e)=>{Inspector();Draw();};
@@ -1790,7 +1823,7 @@ sealed class Studio {
                 wasMinimized=false;
                 if(Active==null||playing||closing)return;
                 if(Native){
-                    StopFrames();LayoutImage();var c=Active.Clone();c.Sharpness=project.Sharpness;
+                    StopFrames();LayoutImage();var c=Active.Clone();
                     Pump(c,position,false);
                 }else Preview(true);
             }
@@ -2740,7 +2773,7 @@ sealed class Studio {
         if(from.Count==0)return;Pause();to.Add(Capture());var state=from.Last();from.RemoveAt(from.Count-1);
         project=state.data;dirty=true;Refresh(state.index,state.at);
     }
-    void Edit(Action<Clip> act){if(Active==null)return;Remember();act(Active);Refresh(current,position);}
+    void Edit(Action<Clip> act){if(Active==null)return;Remember();act(Active);heldClip=null;Refresh(current,position);}
     void Copy(){if(Active==null)return;Remember();var copy=Active.Clone();Active.Transition=0;project.Clips.Insert(current+1,copy);Refresh(current+1,0);}
     void Delete(){if(Active==null)return;Remember();if(current>0)project.Clips[current-1].Transition=0;project.Clips.RemoveAt(current);Refresh(Math.Min(current,project.Clips.Count-1),0);}
     void Split(){
@@ -2772,7 +2805,11 @@ sealed class Studio {
         T("clipTitle").Text=has?Path.GetFileName(c.FileName):"当前片段";
         T("meta").Text=has?c.OutW+" × "+c.OutH+"    "+Short(c.Duration)+" 秒"+(c.Reverse?"    倒放":""):"";
         T("musicTitle").Text=string.IsNullOrEmpty(project.Music)?"选择/导入音乐":Path.GetFileName(project.Music);
-        S("sharp").Value=project.Sharpness;S("sharp").IsEnabled=has;T("sharpText").Text="锐度 "+project.Sharpness;
+        S("sharp").Value=has?c.Sharpness:0;S("sharp").IsEnabled=has;T("sharpText").Text="锐化 "+S("sharp").Value;
+        S("bright").Value=has?c.Brightness:0;S("bright").IsEnabled=has;T("brightText").Text="亮度 "+S("bright").Value;
+        S("contrast").Value=has?c.Contrast:100;S("contrast").IsEnabled=has;T("contrastText").Text="对比度 "+S("contrast").Value;
+        S("sat").Value=has?c.Saturation:100;S("sat").IsEnabled=has;T("satText").Text="饱和度 "+S("sat").Value;
+        B("allGeometry").IsEnabled=B("allColor").IsEnabled=B("resetColor").IsEnabled=has;
         S("gain").Value=project.Gain*100;T("gainText").Text="音量 "+S("gain").Value+"%";
         Get<StackPanel>("empty").Visibility=has?Visibility.Collapsed:Visibility.Visible;
         B("undo").IsEnabled=undo.Count>0;B("redo").IsEnabled=redo.Count>0;
@@ -2781,7 +2818,7 @@ sealed class Studio {
         B("reverse").IsEnabled=has&&!c.Photo;S("volume").IsEnabled=has&&c.Audio&&!c.Detached;
         B("detach").IsEnabled=has&&c.Audio&&!c.Detached&&job==null;
         B("captions").IsEnabled=B("pip").IsEnabled=B("poster").IsEnabled=has&&job==null;
-        S("temp").Value=project.Temperature;S("temp").IsEnabled=has;T("tempText").Text="色温 "+project.Temperature;
+        S("temp").Value=has?c.Temperature:0;S("temp").IsEnabled=has;T("tempText").Text="色温 "+S("temp").Value;
         B("reverse").Content=has&&c.Reverse?"正放":"倒放";B("trim").Content=has&&c.Photo?"时长":"截取";
         S("volume").Value=has?c.Volume*100:100;T("volText").Text="音量 "+S("volume").Value+"%";
         C("rate").IsEnabled=has;C("rate").SelectedIndex=has?Array.IndexOf(Rates,c.Rate):4;
@@ -2866,15 +2903,16 @@ sealed class Studio {
     }
     Clip heldClip;
     BitmapSource heldFrame;
-    int heldWarm,heldSharp;
+    Clip heldSettings;
+    int heldTicket;
     async void PrepareEdge(Clip before){
-        if(before==heldClip&&heldWarm==project.Temperature&&heldSharp==project.Sharpness)return;
-        heldClip=before;heldFrame=null;heldWarm=project.Temperature;heldSharp=project.Sharpness;
-        var preview=new Project{Temperature=heldWarm,Sharpness=heldSharp,Clips={before.Clone()}};
+        if(before==heldClip&&heldSettings!=null&&before.SameColor(heldSettings)&&before.Transform==heldSettings.Transform)return;
+        heldClip=before;heldFrame=null;heldSettings=before.Clone();int ticket=++heldTicket;
+        var preview=new Project{Clips={before.Clone()}};
         preview.Clips[0].Transition=0;
         try{
             var edge=await Task.Run(()=>Engine.Cover(preview,Math.Max(0,before.Duration-1.1/(before.Fps*before.Rate)),null,CancellationToken.None));
-            if(!closing&&heldClip==before){heldFrame=ReadPhoto(edge);Display();}
+            if(!closing&&heldClip==before&&ticket==heldTicket){heldFrame=ReadPhoto(edge);Display();}
         }catch(Exception){/* Preview may be interrupted by a source change. */}
     }
     void Display(){
@@ -3106,7 +3144,7 @@ sealed class Studio {
         if(c==null){player.Pause();still.Source=null;return;}
         if(InTail){player.Pause();media.Visibility=still.Visibility=Visibility.Hidden;return;}
         LayoutImage();
-        if(Native&&project.Temperature==0&&(playing||project.Sharpness==0)){
+        if(Native&&!c.Colored){
             bool fresh=!Same(source,c.FileName);
             if(fresh){source=c.FileName;player.Source=new Uri(source,UriKind.Absolute);}
             still.Visibility=Visibility.Hidden;
@@ -3118,14 +3156,13 @@ sealed class Studio {
             }else player.Pause();
             still.Visibility=Visibility.Visible;
             BitmapSource saved;
-            if(c.Photo&&project.Sharpness==0&&project.Temperature==0&&photos.TryGetValue(c.FileName,out saved)){still.Source=saved;return;}
-            var snapshot=c.Clone();snapshot.Sharpness=project.Sharpness;Pump(snapshot,position,playing&&!c.Photo);
+            if(c.Photo&&!c.Colored&&photos.TryGetValue(c.FileName,out saved)){still.Source=saved;return;}
+            var snapshot=c.Clone();Pump(snapshot,position,playing&&!c.Photo);
         }
     }
     // One bounded raw-video stream, a reusable BGRA buffer and one outstanding
     // UI dispatch. Reverse playback only buffers short chunks, never a whole movie.
     async void Pump(Clip c,double offset,bool animate){
-        int warmth=project.Temperature;
         if(animate&&!Native)watch.Reset();
         var owner=new CancellationTokenSource();frameJob=owner;var ct=owner.Token;
         int fps=animate?Math.Max(1,(int)Math.Min(30,Math.Ceiling(c.Fps*c.Rate))):1;
@@ -3142,7 +3179,7 @@ sealed class Studio {
                     int count=animate&&c.Reverse?Math.Min(num-frame,Math.Max(1,(int)(67108864L/buf.Length))):num-frame;
                     double time=offset+frame/(double)fps,span=Math.Min(left-frame/(double)fps,count/(double)fps);
                     double begin=animate&&c.Reverse?Math.Max(c.Start,c.Start+c.Length-(time+span)*c.Rate):c.At(time);
-                    string filter="scale="+w+":"+h+":flags=fast_bilinear"+Engine.Warm(warmth)+Engine.SharpFilter(c.Sharpness);
+                    string filter="scale="+w+":"+h+":flags=fast_bilinear"+Engine.ColorFilter(c);
                     if(animate)filter="settb=AVTB,setpts=(PTS-STARTPTS)/"+Engine.N(c.Rate)+",fps="+fps+","+filter+(c.Reverse?",reverse":"");
                     string args="-loglevel error -threads 2 "+(c.Gif?"-ignore_loop 1 ":"")+(begin>0?"-ss "+Engine.N(begin)+" ":"")+
                         (animate?"-t "+Engine.N(Math.Max(.001,span*c.Rate))+" ":"")+Engine.Input(c.FileName)+
@@ -3167,7 +3204,7 @@ sealed class Studio {
                                     bitmap.WritePixels(new Int32Rect(0,0,w,h),buf,w*4,0);
                                     if(first){
                                         still.Source=bitmap;still.Visibility=Visibility.Visible;first=false;
-                                        if(c.Photo&&c.Sharpness==0&&warmth==0){if(photos.Count>=6)photos.Remove(photos.Keys.First());photos[c.FileName]=bitmap;}
+                                        if(c.Photo&&!c.Colored){if(photos.Count>=6)photos.Remove(photos.Keys.First());photos[c.FileName]=bitmap;}
                                         if(animate&&playing){playStart=offset;watch.Restart();}
                                     }
                                 },DispatcherPriority.Render);
@@ -3200,7 +3237,7 @@ sealed class Studio {
     }
     void Toggle(){
         if(Active==null)return;
-        if(playing){Pause();if(project.Sharpness>0)Preview(true);return;}
+        if(playing){Pause();if(Active.Colored)Preview(true);return;}
         if(Global>=Total-.001)Seek(0);
         seekTimer.Stop();cropping=false;playing=true;playStart=position;watch.Restart();
         Preview(true);SyncMusic();ticker.Start();B("play").Content="暂停";
