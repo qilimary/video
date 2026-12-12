@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public sealed class Clip {
@@ -34,9 +34,10 @@ public sealed class Clip {
     public int W,H,Rotation;
     public double Start,Length,Original,Rate=1,Fps=30,Volume=1;
     public double Left,Top,Right=1,Bottom=1;
-    public bool Photo,Gif,Audio,Reverse,Mirror,H264;
+    public bool Photo,Gif,Audio,Reverse,Mirror,H264,Detached;
     public int Transition;
     public double TransitionSeconds=.5;
+    [XmlIgnore] public Clip EdgeFrame;
     [XmlIgnore] public int Incoming,Outgoing,Sharpness;
     [XmlIgnore] public double InSeconds,OutSeconds,FadeOffset,FadeTotal;
     public double Duration {get{return Length/Rate;}}
@@ -71,19 +72,30 @@ public sealed class Clip {
         if(!(W>0&&H>0&&W<=65535&&H<=65535&&Start>=0&&Length>0&&Original>0&&Length<864000&&
               (Photo||Start+Length<=Original+.01)&&Rate>=.25&&Rate<=8&&Fps>0&&Fps<=1000&&
               Left>=0&&Right<=1&&Right>Left&&Top>=0&&Bottom<=1&&Bottom>Top&&
-              Rotation>=0&&Rotation<360&&Rotation%90==0&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=3&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
+              Rotation>=0&&Rotation<360&&Rotation%90==0&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=11&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
     }
 }
 public sealed class Caption {
     public string Text="";
     public double Start,End,X=.5,Y=.86,Scale=.066;
     public int Face,Color;
-    public bool Bold=true,Box;
+    public bool Bold=true,Box,Outline=true,Vertical;
+    string verticalSource,verticalText;
+    [XmlIgnore] public string DisplayText{get{
+        if(!Vertical)return Text;
+        if(Text==verticalSource&&verticalText!=null)return verticalText;
+        var elements=StringInfo.GetTextElementEnumerator(Text.Replace("\r",""));
+        var chars=new List<string>();
+        while(elements.MoveNext()){var ch=elements.GetTextElement();if(ch!="\n")chars.Add(ch);}
+        verticalSource=Text;
+        return verticalText=string.Join("\n",chars);
+    }}
+    public void Style(Caption t){X=t.X;Y=t.Y;Scale=t.Scale;Face=t.Face;Color=t.Color;Bold=t.Bold;Box=t.Box;Vertical=t.Vertical;Outline=t.Outline;}
     internal static readonly string[] Fonts={"Microsoft YaHei","SimSun","Consolas"};
     internal static readonly string[] Colors={"FFFFFF","FFDE66","A5EAFF","AFF3BE","FFA8BC","101014"};
     public Caption Clone(){return (Caption)MemberwiseClone();}
     public void Validate(){
-        if(string.IsNullOrWhiteSpace(Text)||!(Start>=0&&End>Start&&End<1e10&&X>=0&&X<=1&&Y>=0&&Y<=1&&Scale>=.02&&Scale<=.22&&Face>=0&&Face<Fonts.Length&&Color>=0&&Color<Colors.Length))
+        if(string.IsNullOrWhiteSpace(Text)||!(Start>=0&&End>Start&&End<1e10&&X>=0&&X<=1&&Y>=0&&Y<=1&&Scale>=.02&&Scale<=.2641&&Face>=0&&Face<Fonts.Length&&Color>=0&&Color<Colors.Length))
             throw new IOException("字幕内容、时间或样式无效");
     }
     static double Seconds(string stamp){
@@ -119,7 +131,84 @@ public sealed class Inset {
         left=Math.Max(0,Math.Min(w-width,w*X-width/2));top=Math.Max(0,Math.Min(h-height,h*Y-height/2));
     }
 }
+public sealed class Detached {
+    public string File;
+    public double At,From,Length,Rate=1,Volume=1,Original;
+    public bool Reverse;
+    public Detached Clone(){return (Detached)MemberwiseClone();}
+    public void Validate(){
+        if(!(At>=0&&At<864000&&From>=0&&Length>0&&Length<864000&&From+Length<=Original+.01&&Rate>=.25&&Rate<=8&&Volume>=0&&Volume<=2))
+            throw new IOException("独立音轨参数无效");
+        Engine.Local(File);
+    }
+}
 public sealed class Project {
+    public int FrameRate,Bitrate,Edge;
+    public bool OriginalTier;
+    public long Target;
+    public List<Detached> Tracks=new List<Detached>();
+    [XmlIgnore] public int Frequency{get{
+        if(FrameRate>0)return FrameRate;
+        if(Fps>0)return new[]{0,24,30,50,60}[Fps];
+        return AsGif?20:(int)Math.Max(24,Math.Min(60,Math.Round(Clips.Where(c=>!c.Photo&&!c.Gif).Select(c=>c.Fps).DefaultIfEmpty(30).Max())));
+    }}
+    [XmlIgnore] public int Bound{get{return Edge>0?Edge:Size>0?new[]{0,720,1080,1440,2160}[Size]:Math.Min(Clips[0].OutW,Clips[0].OutH);}}
+    [XmlIgnore] public bool Sound{get{return !AsGif&&(Tracks.Count>0||!string.IsNullOrEmpty(Music)||Clips.Any(c=>c.Audio&&c.Volume>0));}}
+    [XmlIgnore] public int AudioRate{get{
+        double rate=Target*8.0/Math.Max(.001,Duration*Repeat);
+        return !Sound?0:Target==0?224000:rate<450000?64000:rate<800000?96000:rate<1500000?128000:192000;
+    }}
+    [XmlIgnore] public double Aspect{get{return Math.Max(Clips[0].OutW,Clips[0].OutH)/(double)Math.Min(Clips[0].OutW,Clips[0].OutH);}}
+    [XmlIgnore] public long Estimate{get{
+        if(Clips.Count==0)return 0;
+        double pixels=Bound*(double)Bound*Aspect;
+        double rate=AsGif?pixels*Frequency*.39*8:Bitrate>0?Bitrate:Math.Max(100000,pixels*Frequency*new[]{.14,.21,.10,.09,.14}[Quality]);
+        return (long)((rate+AudioRate+48*Frequency)*Duration*Repeat/8+4096+(Poster?.Length??0));
+    }}
+    public long Suggest(int i){
+        if(!AsGif&&Repeat==1&&Clips.Count>0&&Clips.All(c=>!c.Photo&&!c.Gif&&File.Exists(c.FileName))){
+            double original=Clips.Sum(c=>new FileInfo(c.FileName).Length*Math.Min(1,c.Length/c.Original));
+            return Math.Max(1,(long)Math.Round(original*new[]{.42,.60,.78,1}[i]));
+        }
+        int edge=Math.Min(Math.Min(Clips[0].OutW,Clips[0].OutH),new[]{480,720,1080,2160}[i]);
+        double bpp=AsGif?3.2:new[]{.075,.10,.14,.19}[i]*(Quality==3?.66:1);
+        int fps=Math.Min(Frequency,i==0?24:i==3?120:30);
+        return (long)Math.Max(10000,Math.Round(((Math.Max(110000,(double)edge*edge*Aspect*bpp*fps)+AudioRate+fps*48)*Duration*Repeat/8+4096+(Poster?.Length??0))/.965/1000)*1000);
+    }
+    public void Plan(long bytes,int tier=4){
+        OriginalTier=tier==3;Target=bytes;
+        double seconds=Duration*Repeat;
+        int fps=tier==4?Frequency:Math.Min(Frequency,tier==0?24:tier==3?120:30);
+        Bitrate=AsGif?0:(int)Math.Max(100000,Math.Min(120000000,((bytes*.965-4096-(Poster?.Length??0))*8/seconds-AudioRate-48*fps)));
+        if(tier==4&&!AsGif&&Bitrate<500000)fps=Math.Min(fps,Bitrate<200000?12:24);
+        double pixels=AsGif?bytes*.95/(seconds*fps*.39):Bitrate/((Quality==3?.66:1)*.083*fps);
+        int limit=Math.Min(Clips[0].OutW,Clips[0].OutH);
+        if(tier<4)limit=Math.Min(limit,new[]{480,720,1080,2160}[tier]);
+        Edge=Math.Max(16,Math.Min(limit,(int)Math.Sqrt(pixels/Aspect)))&~1;
+        if(tier==3&&!AsGif)Edge=Math.Min(Clips[0].OutW,Clips[0].OutH)&~1;
+        FrameRate=fps;Size=Fps=0;
+    }
+    public Project Part(int index){
+        Project p=Clone();double start=Clips.Take(index).Sum(c=>c.Duration),duration=Clips[index].Duration;
+        p.Clips=new List<Clip>{Clips[index].Clone()};p.Clips[0].Transition=0;
+        p.MusicOffset=start;
+        p.Titles.RemoveAll(t=>t.Start>=start+duration||t.End<=start);
+        foreach(var t in p.Titles){t.Start=Math.Max(0,t.Start-start);t.End=Math.Min(duration,t.End-start);}
+        if(p.Pip!=null){
+            var q=p.Pip;
+            if(q.End<=start||q.Start>=start+duration)p.Pip=null;
+            else{q.Offset+=Math.Max(0,start-q.Start);q.Start=Math.Max(0,q.Start-start);q.End=Math.Min(duration,q.End-start);}
+        }
+        if(index==Clips.Count-1)duration=Duration-start;
+        p.Tracks.RemoveAll(t=>t.At>=start+duration||t.At+t.Length/t.Rate<=start);
+        foreach(var t in p.Tracks){
+            double a=Math.Max(0,start-t.At)*t.Rate,b=Math.Max(0,t.At+t.Length/t.Rate-start-duration)*t.Rate;
+            t.From+=t.Reverse?b:a;t.Length-=a+b;t.At=Math.Max(0,t.At-start);
+        }
+        if(p.Target>0&&index>0)p.Plan(p.Target);
+        return p;
+    }
+
     public int Temperature;
     public List<Caption> Titles=new List<Caption>();
     public Inset Pip;
@@ -127,13 +216,15 @@ public sealed class Project {
     [XmlIgnore] public bool Layers {get{return Temperature!=0||Pip!=null||Titles.Count>0;}}
     public List<Clip> Clips=new List<Clip>();
     public string Music="";
+    [XmlIgnore] public double MusicOffset;
     public double Gain=.35;
     public int Size,Fps,Quality,Repeat=1,Sharpness;
     public bool Forever=true,AsGif;
-    public double Duration {get{return Clips.Sum(x=>x.Duration);}}
+    public double VideoDuration {get{return Clips.Sum(x=>x.Duration);}}
+    public double Duration {get{return AsGif||Tracks.Count==0?VideoDuration:Math.Max(VideoDuration,Tracks.Max(t=>t.At+t.Length/t.Rate));}}
     public Project Clone(){
         var p=(Project)MemberwiseClone();p.Clips=Clips.Select(x=>x.Clone()).ToList();
-        p.Titles=Titles.Select(t=>t.Clone()).ToList();p.Pip=Pip?.Clone();return p;
+        p.Tracks=Tracks.Select(t=>t.Clone()).ToList();p.Titles=Titles.Select(t=>t.Clone()).ToList();p.Pip=Pip?.Clone();return p;
     }
     public void Save(string file){
         Engine.Atomic(file,tmp=>{using(var s=File.Create(tmp))new XmlSerializer(typeof(Project)).Serialize(s,this);});
@@ -144,6 +235,9 @@ public sealed class Project {
             p=(Project)new XmlSerializer(typeof(Project)).Deserialize(r);
         if(p==null||p.Clips==null||p.Clips.Count==0||!(p.Gain>=0&&p.Gain<=1)||p.Size<0||p.Size>4||
            p.Fps<0||p.Fps>4||p.Quality<0||p.Quality>4||p.Sharpness<0||p.Sharpness>100||p.Repeat<1||p.Repeat>100)throw new InvalidDataException("项目无效");
+        if(p.Target<0||p.Target>1000000000000L||p.FrameRate<0||p.FrameRate>120||p.Edge<0||p.Edge>8192||
+            p.Bitrate<0||p.Bitrate>120000000||p.Tracks==null)throw new IOException("输出参数无效");
+        foreach(var t in p.Tracks)t.Validate();
         foreach(var c in p.Clips){c.Validate();Engine.Local(c.FileName);}
         if(!string.IsNullOrEmpty(p.Music))Engine.Local(p.Music);
         if(p.Temperature< -100||p.Temperature>100||p.Titles==null)throw new IOException("调色或字幕无效");
@@ -247,7 +341,10 @@ static class BoundaryEffect {
     public static void Resolve(List<Clip> clips,int i,Clip c){
         c.Incoming=i>0?clips[i-1].Transition:0;c.Outgoing=i+1<clips.Count?c.Transition:0;
         c.InSeconds=c.Incoming==0?0:Half(clips[i-1].TransitionSeconds,clips[i-1].Duration,c.Duration);
-        c.OutSeconds=c.Outgoing==0?0:Half(c.TransitionSeconds,c.Duration,clips[i+1].Duration);
+        c.OutSeconds=c.Outgoing==0||c.Outgoing>=6?0:Half(c.TransitionSeconds,c.Duration,clips[i+1].Duration);
+        if(c.Incoming>=6){
+            c.EdgeFrame=clips[i-1];c.InSeconds=Math.Min(c.InSeconds*2,c.Duration-c.OutSeconds);
+        }
     }
     public static double Effective(int kind,double seconds){return kind==3?seconds*.5:seconds;}
     public static double Opacity(Clip c,double pos,out int kind){
@@ -256,12 +353,48 @@ static class BoundaryEffect {
         if(c.Outgoing!=0&&b>0&&pos>c.Duration-b){kind=c.Outgoing;alpha=(pos-c.Duration+b)/b;}
         return Math.Max(0,Math.Min(1,alpha));
     }
+    public static string Mask(int kind,string depth,bool incoming,string enable="1"){
+        string k="clip("+depth+",0,1)",alpha="(("+k+")*("+k+")*(3-2*("+k+")))";
+        string visible=kind==4?(incoming?"lt(X,W*(1-"+alpha+"))":"gte(X,W*"+alpha+")"):
+            "lt(hypot((X-W/2)/SW,(Y-H/2)/SH),hypot(W/SW,H/SH)*.5*(1-"+alpha+"))";
+        return ",format=yuv444p,geq=lum='if("+visible+",lum(X,Y),16)':cb='if("+visible+",cb(X,Y),128)':cr='if("+visible+",cr(X,Y),128)':enable='"+enable+"'";
+    }
+    // Only the held layer is scaled, rotated or moved. Coordinates are
+    // evaluated once per frame rather than by a script for every colour sample.
+    public static string Motion(int kind,double seconds,double offset,string held,string incoming,int fps,bool single=false){
+        string d=Engine.N(seconds),start=Engine.N(offset);
+        string k=single?start:"min(1,(t+"+start+")/"+d+")";
+        string u="(("+k+")*("+k+")*(3-2*("+k+")))";
+        string fx="format=yuva444p",x="(W-w)/2",y="(H-h)/2";
+        if(kind==6||kind==7)x=(kind==6?"-":"")+"W*"+u;
+        else{
+            if(kind!=10){
+                string v=single?u:u.Replace("(t+","(on/"+fps+"+");
+                string zoom="(1"+(kind==8?"+.65":kind==9?"-.58":"-.68")+"*"+v+")";
+                string cos=kind==11?"cos(1.256637*"+v+")":"1",sin=kind==11?"sin(1.256637*"+v+")":"0";
+                fx+=",pad=iw+4:ih+4:2:2:color=black@0,perspective=sense=destination:eval=frame";
+                for(int i=0;i<4;i++){
+                    string dx=(i%2==0?"-W":"W")+"/2",dy=(i<2?"-H":"H")+"/2";
+                    fx+=":x"+i+"='W/2+("+dx+"*"+cos+"-("+dy+"*"+sin+"))*"+zoom+"'"+
+                        ":y"+i+"='H/2+("+dx+"*"+sin+"+("+dy+"*"+cos+"))*"+zoom+"'";
+                }
+                fx+=",crop=iw-4:ih-4:2:2";
+            }
+            if(single)fx+=",format=rgba,colorchannelmixer=aa="+Engine.N(1-offset*offset*(3-2*offset));
+            else fx+=",setpts=PTS+"+start+"/TB,fade=t=out:alpha=1:d="+d+",setpts=PTS-"+start+"/TB";
+        }
+        return fx+"["+held+"];["+incoming+"]["+held+"]overlay=x='"+x+"':y='"+y+"':eval=frame:format=auto:repeatlast=0:eof_action=pass"+
+            (single?"":":enable='lt(t,"+Engine.N(seconds-offset)+")'");
+    }
     public static string Filters(Clip c){
         string f="";double a=Effective(c.Incoming,c.InSeconds),b=Effective(c.Outgoing,c.OutSeconds);
         double total=c.FadeTotal>0?c.FadeTotal:c.Duration;
         if(c.FadeOffset>0&&(a>0||b>0))f+=",setpts=PTS+"+Engine.N(c.FadeOffset)+"/TB";
-        if(c.Incoming!=0&&a>0)f+=",fade=t=in:st=0:d="+Engine.N(a)+":color="+(c.Incoming==1?"black":"white");
-        if(c.Outgoing!=0&&b>0)f+=",fade=t=out:st="+Engine.N(Math.Max(0,total-b))+":d="+Engine.N(b)+":color="+(c.Outgoing==1?"black":"white");
+        if(c.Incoming>=6)a=0;
+        if(c.Incoming>=4&&a>0)f+=Mask(c.Incoming,"1-T/"+Engine.N(a),true,"lt(t,"+Engine.N(a)+")");
+        else if(c.Incoming!=0&&a>0)f+=",fade=t=in:st=0:d="+Engine.N(a)+":color="+(c.Incoming==1?"black":"white");
+        if(c.Outgoing>=4&&b>0)f+=Mask(c.Outgoing,"(T-"+Engine.N(total-b)+")/"+Engine.N(b),false,"gt(t,"+Engine.N(total-b)+")");
+        else if(c.Outgoing!=0&&b>0)f+=",fade=t=out:st="+Engine.N(Math.Max(0,total-b))+":d="+Engine.N(b)+":color="+(c.Outgoing==1?"black":"white");
         if(c.FadeOffset>0&&(a>0||b>0))f+=",setpts=PTS-STARTPTS";
         return f;
     }
@@ -349,7 +482,7 @@ static class Engine {
             case 1:return "-c:v libx264 -crf 15 -preset slow";
             case 2:return "-c:v libx264 -crf 21 -preset veryfast";
             case 3:return "-c:v libx265 -crf 19 -preset medium -tag:v hvc1";
-            default:return "-c:v libx264 -crf 18 -preset medium";
+            default:return "-c:v libx264 -crf 18 -preset veryfast";
         }
     }
     // Selecting a compiled-in accelerator alone is unreliable. Encode a tiny sample once.
@@ -397,21 +530,30 @@ static class Engine {
             string rgb=Caption.Colors[t.Color],bgr=rgb.Substring(4)+rgb.Substring(2,2)+rgb.Substring(0,2);
             double font=Math.Min(w,h)*t.Scale;
             double cx=t.X*w,cy=t.Y*h;
-            int lines=t.Text.Count(ch=>ch=='\n')+1;
+            int lines=t.DisplayText.Count(ch=>ch=='\n')+1;
+            if(t.Vertical)font=Math.Min(font,h*.88/(1.2*lines));
             if(t.X==.5&&t.Y==.86){
                 stack.RemoveAll(earlier=>earlier.End<=t.Start);
-                foreach(var earlier in stack)cy-=Math.Min(w,h)*earlier.Scale*(1.18*(1+earlier.Text.Count(ch=>ch=='\n'))+.24);
+                foreach(var earlier in stack)cy-=Math.Min(w,h)*earlier.Scale*(1.18*(1+earlier.DisplayText.Count(ch=>ch=='\n'))+.24);
                 stack.Add(t);
             }
             double padY=Math.Min(h*.5,font*(.59*lines+.15));
             cy=Math.Max(padY,Math.Min(h-padY,cy));
-            double padX=Math.Min(w*.47,font*(.15+t.Text.Split('\n').Max((string line)=>line.Sum((char ch)=>ch<128?.55:1.0))*.5));
+            double max=0,lineWidth=0;
+            foreach(char ch in t.DisplayText){
+                if(ch=='\n'){max=Math.Max(max,lineWidth);lineWidth=0;}
+                else lineWidth+=ch<128?.55:1.0;
+            }
+            double padX=Math.Min(w*.47,font*(.15+Math.Max(max,lineWidth)*.5));
             cx=Math.Max(padX,Math.Min(w-padX,cx));
-            string body=t.Text.Replace("\\","＼").Replace("{","｛").Replace("}","｝").Replace("\r","").Replace("\n",@"\N");
-            data.Append("Dialogue: 0,"+AssTime(a)+","+AssTime(Math.Max(a+.01,b))+",S"+(t.Box?1:0)+",,0,0,0,,{"+
+            string body=t.DisplayText.Replace("\\","＼").Replace("{","｛").Replace("}","｝").Replace("\r","").Replace("\n",@"\N");
+            for(int pass=t.Box?1:0;pass>=0;pass--){
+            if(pass==0&&t.Box&&!t.Outline)break;
+            data.Append("Dialogue: "+(pass==1?0:1)+","+AssTime(a)+","+AssTime(Math.Max(a+.01,b))+",S"+pass+",,0,0,0,,{"+
                 @"\an5\pos("+N(Math.Round(cx))+","+N(Math.Round(cy))+@")\fn"+Caption.Fonts[t.Face]+
                 @"\fs"+N(Math.Max(1,Math.Round(font)))+@"\b"+(t.Bold?"1":"0")+@"\c&H"+bgr+@"&\3c&H"+(t.Color==5?"FFFFFF":"000000")+
-                @"&\3a&H"+(t.Box?"55":"10")+@"&\bord"+N(Math.Max(.5,font*(t.Box?.16:.045)))+"}"+body+"\n");
+                @"&\3a&H"+(pass==1?"55":"10")+@"&\bord"+N(pass==1?font*.16:t.Outline?Math.Max(.5,font*.045):0)+"}"+body+"\n");
+            }
         }
         if(any)File.WriteAllText(file,data.ToString(),new UTF8Encoding(false));
         return any;
@@ -435,6 +577,15 @@ static class Engine {
         g.Append(";["+src+"]"+(words?AssPath(ass):"null")+"[cfr]");
         return inputs;
     }
+    static string EdgeInput(Clip edge){
+        double offset=edge.Reverse?edge.Start:Math.Max(edge.Start,edge.Start+edge.Length-1.1/edge.Fps);
+        return (edge.Photo?"":(edge.Gif?"-ignore_loop 1 ":"")+"-ss "+N(offset)+" ")+"-threads 1 "+Input(edge.FileName);
+    }
+    static string Hold(Project p,Clip edge,int w,int h,int fps,double span){
+        return edge.Transform+",scale="+w+":"+h+":force_original_aspect_ratio=decrease:flags=lanczos,pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2,setsar=1"+
+            Warm(p.Temperature)+SharpFilter(p.Sharpness)+",loop=loop="+(2+(int)Math.Ceiling(fps*span))+":size=1:start=0,settb=AVTB,setpts=N/("+fps+"*TB)"+
+            ",format=yuv444p,fps="+fps;
+    }
     public static byte[] Cover(Project p,double time,string album,CancellationToken ct,bool png=false){
         string root=Path.Combine(Path.GetTempPath(),"poster-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
         try{
@@ -444,18 +595,26 @@ static class Engine {
             double t=Math.Max(0,Math.Min(p.Duration-.001,time)),local=t;int i=0;
             while(i+1<p.Clips.Count&&local>=p.Clips[i].Duration)local-=p.Clips[i++].Duration;
             var clip=p.Clips[i];string jpg=Path.Combine(root,png?"still.png":"cover.jpg");
-            var args=new StringBuilder("-filter_complex_threads 2 ");
-            var graph=new StringBuilder("[0:v:0]");
+            var args=new StringBuilder("-filter_complex_threads 1 ");
+            int motion=0;double depth=0;var graph=new StringBuilder("[0:v:0]");
             if(album!=null){args.Append(Input(album));graph.Append("null");}
             else{
                 var effect=clip.Clone();BoundaryEffect.Resolve(p.Clips,i,effect);
                 int kind;double alpha=BoundaryEffect.Opacity(effect,local,out kind);
                 if(!clip.Photo)args.Append((clip.Gif?"-ignore_loop 1 ":"")+"-ss "+N(Math.Max(0,Math.Min(clip.At(local),clip.Original-1/clip.Fps)))+" ");
                 args.Append(Input(clip.FileName));graph.Append(clip.Transform+Warm(p.Temperature)+SharpFilter(p.Sharpness));
-                if(alpha>0)graph.Append(",drawbox=c="+(kind==1?"black":"white")+"@"+N(alpha)+":t=fill");
+                if(alpha>0&&kind>=6){motion=kind;depth=alpha;}
+                else if(t>=p.VideoDuration)graph.Append(",drawbox=c=black:t=fill");
+                else if(alpha>0&&kind>=4)graph.Append(BoundaryEffect.Mask(kind,N(alpha),local<effect.InSeconds));
+                else if(alpha>0)graph.Append(",drawbox=c="+(kind==1?"black":"white")+"@"+N(alpha)+":t=fill");
             }
             graph.Append(",scale="+w+":"+h+":force_original_aspect_ratio=decrease,pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[base]");
-            if(album==null)Layers(p,args,graph,1,w,h,t,.08,Path.Combine(root,"cover.ass"));
+            if(motion!=0){
+                var before=p.Clips[i-1];args.Append(EdgeInput(before));graph.Replace("[base]","[shot]");
+                graph.Append(";[1:v]"+Hold(p,before,w,h,30,.1)+","+
+                    BoundaryEffect.Motion(motion,1,1-depth,"hold","shot",30,true)+"[base]");
+            }
+            if(album==null)Layers(p,args,graph,motion==0?1:2,w,h,t,.08,Path.Combine(root,"cover.ass"));
             else graph.Append(";[base]null[cfr]");
             Run(args+"-filter_complex "+Q(graph.ToString())+" -map [cfr] -frames:v 1 -q:v 2 -threads 1 -update 1 "+Q(jpg),ct);
             if(!File.Exists(jpg))throw new IOException("该位置没有可用画面，请稍向前移动");
@@ -469,6 +628,7 @@ static class Engine {
         var args=new StringBuilder("-filter_complex_threads 4 ");
         var graph=new StringBuilder();var join=new StringBuilder();
         double duration=clips.Sum(c=>c.Duration);
+        int count=clips.Count;var heldInputs=new StringBuilder();
         string fmt=gif?"bgra":"yuv420p";
         for(int i=0;i<clips.Count;i++){
             var c=clips[i];args.Append(Source(c));
@@ -478,7 +638,15 @@ static class Engine {
                "format="+fmt+",pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
                (c.Reverse&&!c.Photo?"reverse,":"")+"settb=AVTB,setpts=(PTS-STARTPTS)/"+N(c.Rate)+
                (c.Photo?",loop=loop=-1:size=1:start=0,setpts=N/("+fps+"*TB)":"")+
-               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+Warm(p.Temperature)+SharpFilter(c.Sharpness)+BoundaryEffect.Filters(c)+",format="+fmt+(gif?",settb=1/"+fps+",setpts=N":"")+"[v"+i+"];");
+               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+Warm(p.Temperature)+SharpFilter(c.Sharpness)+BoundaryEffect.Filters(c));
+            if(c.Incoming>=6&&c.EdgeFrame!=null&&c.InSeconds>c.FadeOffset){
+                heldInputs.Append(EdgeInput(c.EdgeFrame));
+                graph.Append(",format=yuv444p[next"+i+"];["+(count++)+":v:0]"+
+                    Hold(p,c.EdgeFrame,w,h,fps,c.InSeconds)+","+
+                    BoundaryEffect.Motion(c.Incoming,c.InSeconds,c.FadeOffset,"edge"+i,"next"+i,fps)+
+                    ",trim=duration="+span+",settb=AVTB,setpts=PTS-STARTPTS");
+            }
+            graph.Append(",format="+fmt+(gif?",settb=1/"+fps+",setpts=N":"")+"[v"+i+"];");
             join.Append("[v"+i+"]");
             if(audio){
                 graph.Append(c.Audio&&c.Volume>0?
@@ -490,7 +658,7 @@ static class Engine {
         }
         graph.Append(join+"concat=n="+clips.Count+":v=1:a="+(audio?1:0)+"[vid]"+(audio?"[aud]":""));
         graph.Append(";[vid]tpad=stop_mode=clone:stop_duration=0.25,fps="+fps+",trim=end_frame="+GifFrames(duration,fps)+",setpts=N[base]");
-        int inputs=Layers(p,args,graph,clips.Count,w,h,start,duration,ass);
+        args.Append(heldInputs);int inputs=Layers(p,args,graph,count,w,h,start,duration,ass);
         string map=" -map [cfr] ";
         if(gif&&!partial){
             // Per-frame palettes avoid buffering a whole film during palette generation.
@@ -499,13 +667,13 @@ static class Engine {
         }
         if(audio){
             if(!string.IsNullOrEmpty(music)){
-                args.Append("-stream_loop -1 "+Input(music));
-                graph.Append(";["+inputs+":a:0]aresample=48000,atrim=duration="+N(duration)+",asetpts=PTS-STARTPTS,volume="+N(gain)+"[bg];[aud][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[mix]");
+                args.Append(LoopMusic(p));
+                graph.Append(";["+inputs+":a:0]"+MusicStart(p)+"aresample=48000,atrim=duration="+N(duration)+",asetpts=PTS-STARTPTS,volume="+N(gain)+"[bg];[aud][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[mix]");
                 map+=" -map [mix] ";
             }else map+=" -map [aud] ";
         }
         string codec=partial?(gif?"-c:v ffv1 -level 3 -threads 4 ":encoder+" -pix_fmt yuv420p ")+(audio?"-c:a pcm_s16le":"-an"):
-            gif?GifMux(duration,fps):encoder+" -pix_fmt yuv420p -movflags +faststart "+(audio?"-c:a aac -b:a 224k":"-an");
+            gif?GifMux(duration,fps):encoder+" -pix_fmt yuv420p -movflags +faststart "+(audio?"-c:a aac -b:a "+(p.AudioRate>0?p.AudioRate:224000):"-an");
         string script=Path.GetTempFileName();
         try{
             File.WriteAllText(script,graph.ToString(),new UTF8Encoding(false));
@@ -515,14 +683,18 @@ static class Engine {
     }
     static void Render(Project p,string output,string work,bool gif,CancellationToken ct,Action<double> progress){
         var first=p.Clips[0];int w=first.OutW,h=first.OutH;
-        int bound=new[]{0,720,1080,1440,2160}[p.Size];
+        int bound=p.Bound;
         if(bound>0){double k=(double)bound/Math.Min(w,h);w=(int)Math.Round(w*k);h=(int)Math.Round(h*k);}
         if(!gif){w=Math.Max(2,w&~1);h=Math.Max(2,h&~1);}
         if((long)w*h>40000000)throw new IOException("画布过大，请降低输出尺寸");
-        int fps=new[]{0,24,30,50,60}[p.Fps];
-        if(fps==0)fps=gif?20:(int)Math.Max(24,Math.Min(60,Math.Round(p.Clips.Where(c=>!c.Photo&&!c.Gif).Select(c=>c.Fps).DefaultIfEmpty(30).Max())));
+        int fps=gif?Math.Min(100,p.Frequency):p.Frequency;
         bool sound=!gif&&(p.Clips.Any(c=>c.Audio&&c.Volume>0)||!string.IsNullOrEmpty(p.Music));
         string codec=gif?"":p.Quality==4?Hardware(ct):Encoder(p.Quality);
+        if(!gif&&p.Bitrate>0){
+            string rate=p.Bitrate.ToString(Inv);
+            codec=(p.Quality==3?"-c:v libx265 -preset fast -tag:v hvc1 -x265-params strict-cbr=1":"-c:v libx264 -preset veryfast -x264-params nal-hrd=cbr:force-cfr=1")+
+                " -b:v "+rate+" -minrate "+rate+" -maxrate "+rate+" -bufsize "+(p.Bitrate*2);
+        }
         var parts=new List<Clip>();
         for(int i=0;i<p.Clips.Count;i++){
             Clip c=p.Clips[i].Clone();c.Sharpness=p.Sharpness;BoundaryEffect.Resolve(p.Clips,i,c);
@@ -554,8 +726,8 @@ static class Engine {
         string cmd="-filter_complex_threads 4 -f concat -safe 1 "+Input(list);
         if(gif)cmd+="-filter_complex \"[0:v]settb=AVTB,setpts=N/("+fps+"*TB),tpad=stop_mode=clone:stop_duration=1,fps="+fps+",trim=end_frame="+GifFrames(total,fps)+",split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps)+"\" -an "+GifMux(total,fps)+" ";
         else{
-            if(!string.IsNullOrEmpty(p.Music))cmd+="-stream_loop -1 "+Input(p.Music)+"-filter_complex \"[1:a]volume="+N(p.Gain)+"[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[m]\" -map 0:v -map [m] ";
-            cmd+="-c:v copy "+(p.Quality==3?"-tag:v hvc1 ":"")+(sound?"-c:a aac -b:a 224k ":"-an ")+"-movflags +faststart ";
+            if(!string.IsNullOrEmpty(p.Music))cmd+=LoopMusic(p)+"-filter_complex \"[1:a]"+MusicStart(p)+"volume="+N(p.Gain)+"[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[m]\" -map 0:v -map [m] ";
+            cmd+="-c:v copy "+(p.Quality==3?"-tag:v hvc1 ":"")+(sound?"-c:a aac -b:a "+(p.AudioRate>0?p.AudioRate:224000)+" ":"-an ")+"-movflags +faststart ";
         }
         Run(cmd+(gif?"-fps_mode passthrough ":"-t "+N(total)+" ")+Q(output),ct,x=>progress(.88+x*.12),total);
     }
@@ -567,7 +739,7 @@ static class Engine {
             var a=outClips.LastOrDefault();
             if(a!=null&&!a.Photo&&!a.Gif&&!c.Gif&&!c.Photo&&!c.Reverse&&!a.Reverse&&a.Transition==0&&
                 a.FileName==c.FileName&&Math.Abs(a.Start+a.Length-c.Start)<.0000005&&
-                a.Rate==c.Rate&&a.Volume==c.Volume&&a.Rotation==c.Rotation&&a.Mirror==c.Mirror&&
+                a.Rate==c.Rate&&a.Detached==c.Detached&&a.Volume==c.Volume&&a.Rotation==c.Rotation&&a.Mirror==c.Mirror&&
                 a.Left==c.Left&&a.Top==c.Top&&a.Right==c.Right&&a.Bottom==c.Bottom){
                 a.Length=c.Start+c.Length-a.Start;
                 if(a.Start==0&&Math.Abs(a.Length-a.Original)<.0000005)a.Length=a.Original;
@@ -576,17 +748,128 @@ static class Engine {
         }
         p.Clips=outClips;return p;
     }
+    static string LoopMusic(Project p){
+        return "-stream_loop -1 "+Input(p.Music);
+    }
+    static string MusicStart(Project p){
+        return p.MusicOffset>0?"atrim=start="+N(p.MusicOffset)+",asetpts=PTS-STARTPTS,":"";
+    }
     static void AudioOnly(Project p,Clip c,string tmp,CancellationToken ct,Action<double> progress){
         string cmd=Input(c.FileName),duration=N(c.Original);
         bool original=c.Audio&&c.Volume>0,bg=!string.IsNullOrEmpty(p.Music)&&p.Gain>0;
-        if(bg)cmd+="-stream_loop -1 "+Input(p.Music);
+        if(bg)cmd+=LoopMusic(p);
         if(original||bg){
             string fmt="aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration="+duration+",asetpts=PTS-STARTPTS,volume=";
-            string fx=(original?"[0:a:0]"+fmt+N(c.Volume)+"[main];":"")+(bg?"[1:a:0]"+fmt+N(p.Gain)+"[bg];":"");
+            string fx=(original?"[0:a:0]"+fmt+N(c.Volume)+"[main];":"")+(bg?"[1:a:0]"+MusicStart(p)+fmt+N(p.Gain)+"[bg];":"");
             fx+=(original&&bg?"[main][bg]amix=inputs=2:duration=first:normalize=0,":original?"[main]":"[bg]")+"alimiter=limit=0.97:latency=1[mix]";
             cmd+="-filter_complex "+Q(fx)+" -map 0:v:0 -map [mix] -c:a aac -b:a 224k ";
         }else cmd+="-map 0:v:0 -an ";
         Run(cmd+"-c:v copy -movflags +faststart -t "+duration+" "+Q(tmp),ct,progress,c.Original);
+    }
+    static void MixDetached(Project p,string path,CancellationToken ct,Action<double> progress){
+        Atomic(path,tmp=>{
+            string silent=tmp+".base.mp4",script=Path.GetTempFileName(),black=tmp+".tail.ppm";
+            try{
+                Project basic=p.Clone();basic.Tracks.Clear();
+                // Put the silent tail through the existing graph, including
+                // captions and overlays. The final audio mix can still copy video.
+                double tail=p.Duration-p.VideoDuration;
+                if(tail>.00001){
+                    File.WriteAllBytes(black,Encoding.ASCII.GetBytes("P6\n2 2\n255\n").Concat(new byte[12]).ToArray());
+                    basic.Clips.Add(new Clip{FileName=black,Photo=true,W=2,H=2,Length=tail,Original=tail});
+                }
+                Export(basic,silent,ct,x=>progress(.85*x));
+                StringBuilder inputs=new StringBuilder(Input(silent)),filters=new StringBuilder();
+                string length=N(p.Duration);
+                bool sound=HasAudio(silent,ct);
+                filters.Append(sound?"[0:a:0]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration="+length+"[mix0]":
+                    "anullsrc=r=48000:cl=stereo,atrim=duration="+length+"[mix0]");
+                int n=0;
+                foreach(var t in p.Tracks){
+                    t.Validate();if(t.At>=p.Duration||t.Volume<=0)continue;
+                    inputs.Append("-ss "+N(t.From)+" -t "+N(t.Length)+" "+Input(t.File));n++;
+                    filters.Append(";["+n+":a:0]aresample=48000,aformat=channel_layouts=stereo,atrim=duration="+N(t.Length)+
+                        (t.Reverse?",areverse":"")+",asetpts=PTS-STARTPTS"+Tempo(t.Rate)+",volume="+N(t.Volume)+
+                        ",adelay="+Math.Round(t.At*48000)+"S:all=1[mix"+n+"]");
+                }
+                filters.Append(";");
+                for(int i=0;i<=n;i++)filters.Append("[mix"+i+"]");
+                filters.Append("amix=inputs="+(n+1)+":duration=first:normalize=0,alimiter=limit=0.97:latency=1[final]");
+                File.WriteAllText(script,filters.ToString(),new UTF8Encoding(false));
+                Run(inputs+"-filter_complex_script "+Q(script)+" -map 0:v:0 -map [final] -c:v copy -c:a aac -b:a "+p.AudioRate+
+                    " -movflags +faststart -t "+length+" "+Q(tmp),ct,x=>progress(.85+.15*x),p.Duration);
+            }finally{File.Delete(silent);File.Delete(script);File.Delete(black);}
+        });
+    }
+    public static void ZipFiles(IEnumerable<string> files,string destination,CancellationToken ct,long limit=0){
+        Atomic(destination,temp=>{
+            using(var zip=new ZipArchive(File.Create(temp),ZipArchiveMode.Create)){
+                var buffer=new byte[131072];
+                foreach(var file in files){
+                    ct.ThrowIfCancellationRequested();
+                    using(var input=File.OpenRead(file))
+                    using(var output=zip.CreateEntry(Path.GetFileName(file),CompressionLevel.Fastest).Open()){
+                        int n;while((n=input.Read(buffer,0,buffer.Length))>0){ct.ThrowIfCancellationRequested();output.Write(buffer,0,n);}
+                    }
+                }
+            }
+            if(limit>0&&new FileInfo(temp).Length>limit+limit/100)throw new IOException("ZIP 超出目标大小");
+        });
+    }
+    public static void Deliver(Project source,string path,bool zip,CancellationToken ct,Action<double> progress){
+        if(source.Clips.Any(c=>String.Equals(c.FileName,path,StringComparison.OrdinalIgnoreCase))||
+            source.Tracks.Any(c=>String.Equals(c.File,path,StringComparison.OrdinalIgnoreCase))||
+            String.Equals(source.Music,path,StringComparison.OrdinalIgnoreCase)||
+            source.Pip!=null&&String.Equals(source.Pip.Source.FileName,path,StringComparison.OrdinalIgnoreCase))throw new IOException("不能覆盖源文件");
+        // Export already replaces the destination atomically. Avoid a second
+        // full-length disk copy when no archive or size calibration is needed.
+        if(!zip&&source.Target==0){Export(source,path,ct,progress);return;}
+        string root=Path.Combine(Path.GetTempPath(),"fc-size-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try{
+            Project p=source.Clone();long limit=p.Target;
+            if(p.OriginalTier&&limit>0&&!p.AsGif&&p.Clips.Count==1&&p.Repeat==1&&p.Quality==0){
+                var clip=p.Clips[0];var reference=p.Clone();reference.Plan(limit,3);
+                if(clip.H264&&clip.Intact&&clip.Audio==p.Sound&&p.Tracks.Count==0&&!p.Layers&&p.Poster==null&&
+                   p.Sharpness==0&&string.IsNullOrEmpty(p.Music)&&p.Edge==reference.Edge&&Math.Abs(p.Bitrate-reference.Bitrate)<=501&&
+                   Math.Abs(p.Frequency-clip.Fps)<.01&&Path.GetExtension(clip.FileName).Equals(".mp4",StringComparison.OrdinalIgnoreCase)&&
+                   new FileInfo(clip.FileName).Length==limit){
+                    p.Target=p.Bitrate=p.Edge=0;limit=0;
+                }
+            }
+            string ext=p.AsGif?".gif":".mp4";
+            string movie=Path.Combine(root,Path.GetFileNameWithoutExtension(path)+ext);
+            string output=zip?Path.Combine(root,"archive.zip"):movie;
+            string best=Path.Combine(root,"candidate.bin");
+            double seconds=p.Duration*p.Repeat;
+            if(limit>0&&!p.AsGif){
+                if(p.Bitrate==0)p.Plan(limit);
+                if(seconds*(100000+p.AudioRate)/8>limit*1.01)throw new IOException("目标过小，请提高文件大小");
+            }
+            for(int pass=0;pass<(limit>0?4:1);pass++){
+                ct.ThrowIfCancellationRequested();
+                Export(p,movie,ct,progress);
+                if(zip)ZipFiles(new[]{movie},output,ct);
+                long size=new FileInfo(output).Length;
+                if(limit==0||size<=limit+limit/100){
+                    if(!File.Exists(best)||new FileInfo(best).Length<size){File.Delete(best);File.Move(output,best);}
+                    if(size>=limit*.9)break;
+                }
+                if(p.AsGif){
+                    int prev=p.Edge;
+                    p.Edge=Math.Max(32,Math.Min(Math.Min(p.Clips[0].OutW,p.Clips[0].OutH),(int)(p.Bound*Math.Sqrt(limit*.94/size))));
+                    if(prev==p.Edge)break;
+                }else{
+                    double fixedBytes=p.AudioRate*seconds/8+(p.Poster?.Length??0);
+                    int prev=p.Bitrate;
+                    p.Bitrate=(int)Math.Max(100000,Math.Min(120000000,prev*Math.Max(.1,Math.Min(2.2,(limit*.963-fixedBytes)/Math.Max(1,size-fixedBytes)))));
+                    if(p.Bitrate==prev)break;
+                }
+            }
+            if(!File.Exists(best))throw new IOException("目标太小，无法在限制内导出。请提高目标大小。");
+            ct.ThrowIfCancellationRequested();
+            Atomic(path,tmp=>File.Copy(best,tmp));
+        }finally{try{Directory.Delete(root,true);}catch(IOException){}}
     }
     public static void Export(Project p,string path,CancellationToken ct,Action<double> progress){
         if(p.Clips.Count==0)throw new IOException("请先添加素材");
@@ -595,7 +878,10 @@ static class Engine {
         if(p.Clips.Any(c=>string.Equals(c.FileName,path,StringComparison.OrdinalIgnoreCase))||string.Equals(p.Music,path,StringComparison.OrdinalIgnoreCase))throw new IOException("请另存为新文件");
         p=JoinCuts(p);
         bool gif=Path.GetExtension(path).ToLowerInvariant()==".gif";var a=p.Clips[0];
-        bool intact=!p.Layers&&p.Clips.Count==1&&a.VideoIntact&&p.Fps==0&&p.Size==0&&p.Sharpness==0;
+        bool intact=!p.Layers&&p.Clips.Count==1&&a.VideoIntact&&p.Fps==0&&p.Size==0&&p.Edge==0&&p.Bitrate==0&&p.Sharpness==0&&
+            (p.FrameRate==0||Math.Abs(p.FrameRate-a.Fps)<.01);
+        if(p.Tracks.Any(t=>String.Equals(t.File,path,StringComparison.OrdinalIgnoreCase)))throw new IOException("不能覆盖原声音轨");
+        if(!gif&&p.Tracks.Count>0&&p.Repeat==1&&p.Poster==null){MixDetached(p,path,ct,progress);return;}
         p.Pip?.Validate();
         if(p.Pip!=null&&string.Equals(p.Pip.Source.FileName,path,StringComparison.OrdinalIgnoreCase))throw new IOException("不能覆盖画中画素材");
         if(!gif&&p.Poster!=null){
@@ -620,7 +906,7 @@ static class Engine {
                     return;
                 }finally{File.Delete(once);}
             }
-            if(gif&&!p.Layers&&a.Gif&&p.Fps==0&&p.Size==0&&p.Sharpness==0&&p.Clips.All(c=>c.Intact&&string.Equals(c.FileName,a.FileName,StringComparison.OrdinalIgnoreCase))){
+            if(gif&&!p.Layers&&a.Gif&&p.FrameRate==0&&p.Edge==0&&p.Fps==0&&p.Size==0&&p.Sharpness==0&&p.Clips.All(c=>c.Intact&&string.Equals(c.FileName,a.FileName,StringComparison.OrdinalIgnoreCase))){
                 GifBlocks.ProcessFile(a.FileName,tmp,checked(p.Repeat*p.Clips.Count),p.Forever,ct);return;
             }
             if(!gif&&intact&&a.Volume==1&&a.H264&&p.Quality==0&&string.IsNullOrEmpty(p.Music)&&
@@ -686,6 +972,25 @@ static class Engine {
             Export(check,layers,ct,x=>{});
             if(!Probe(layers,ct).Audio||!Run(Input(layers),ct,null,1,true).Contains("attached pic"))
                 throw new IOException("画中画、字幕或封面导出不完整");
+            var mix=movie.Clone();mix.Clips[0].Transition=4;
+            mix.Tracks.Add(new Detached{File=path,At=.1,From=.1,Length=.8,Original=2,Rate=1.1});
+            mix.Clips[0].Volume=0;mix.Clips[0].Detached=true;
+            mix.Titles.Add(new Caption{Text="AB",Vertical=true,Outline=false,End=1});
+            mix.FrameRate=24;mix.Plan(125000);string limited=Path.Combine(root,"limited.mp4");
+            Deliver(mix,limited,false,ct,x=>{});
+            if(!HasAudio(limited,ct)||new FileInfo(limited).Length>126250)throw new IOException("独立音频或大小限制失效");
+            mix.Clips[0].Transition=5;mix.AsGif=true;mix.Target=0;
+            Export(mix,Path.Combine(root,"circle.gif"),ct,x=>{});
+            var tails=new Project{FrameRate=24,Clips={a.Slice(0,1),a.Slice(1,2)}};
+            tails.Clips[0].Transition=11;tails.Clips[0].Volume=tails.Clips[1].Volume=0;
+            tails.Tracks.Add(new Detached{File=path,At=0,Length=.6,Original=2});
+            tails.Tracks.Add(new Detached{File=path,At=1.6,From=.6,Length=1.4,Original=2});
+            string extended=Path.Combine(root,"extended.mp4");
+            Export(tails,extended,ct,x=>{});
+            if(!HasAudio(extended,ct)||Math.Abs(Probe(extended,ct).Length-3)>.1||
+               Math.Abs(tails.Part(1).Duration-2)>.01)throw new IOException("音频留白或片尾时长异常");
+            var profile=new Documents.PdfProfile{W=1504,H=2240,Scans=554,Photos=1,Bytes=26006978};
+            if(profile.Preset(3)!=profile.Bytes||profile.Edge(15000000)!=1248)throw new IOException("扫描件预算异常");
             if(Math.Abs(actualGif-1.5)>.06)throw new IOException("转场 GIF 时长异常：预期 1.5 秒，实际 "+N(actualGif)+" 秒");
         }finally{Directory.Delete(root,true);}
     }
@@ -720,6 +1025,169 @@ static class Engine {
     }
 }
 // Text routes preserve paragraphs, without executing Office macros or fetching external HTML.
+/** ITU-T T.6, 2-D Group 4. Resample ink coverage between change points.
+ * Only the current and reference rows are retained, even on very long scans.
+ * Unsupported extensions and damaged data leave the original image intact. */
+sealed class FaxScan {
+    // T.4 terminating and makeup codes, stored as (bits << 4) | bitCount.
+    private static readonly int[] WHITE={856,118,116,132,180,196,228,244,309,325,117,133,134,54,838,854,
+        678,694,631,199,135,375,55,71,647,695,311,583,391,40,56,424,
+        440,296,312,328,344,360,376,648,664,680,696,712,728,72,88,168,
+        184,1320,1336,1352,1368,584,600,1416,1432,1448,1464,1192,1208,808,824,840,
+        437,293,374,887,872,888,1608,1624,1672,1656,3273,3289,3369,3385,3401,3417,
+        3433,3449,3465,3481,3497,3513,2441,2457,2473,390,2489,139,203,219,300,316,
+        332,348,364,380,460,476,492,508};
+    private static readonly int[] BLACK={890,35,50,34,51,52,36,53,86,70,71,87,119,72,120,393,
+        378,394,138,1659,1675,1739,891,651,379,395,3244,3260,3276,3292,1676,1692,
+        1708,1724,3372,3388,3404,3420,3436,3452,1740,1756,3500,3516,1356,1372,1388,1404,
+        1612,1628,1324,1340,588,892,908,636,652,1420,1436,700,716,1452,1644,1660,
+        250,3212,3228,1468,828,844,860,1741,1757,1197,1213,1229,1245,1837,1853,1869,
+        1885,1901,1917,1325,1341,1357,1373,1453,1469,1613,1629,139,203,219,300,316,
+        332,348,364,380,460,476,492,508};
+    private static readonly int[] LIGHT=lookup(WHITE),DARK=lookup(BLACK);
+    private static int[] lookup(int[] codes){
+        int[] table=new int[8192];
+        for(int i=0;i<codes.Length;i++){
+            int n=codes[i]&15,codeBase=(codes[i]>>4)<<(13-n);
+            int run=i<64?i:(i-63)*64;
+            for(int j=0;j<(1<<(13-n));j++)table[codeBase+j]=(run<<4)|n;
+        }
+        return table;
+    }
+    private byte[] input,output;
+    private int pos,consumed,available,buffer,used,pending,bits;
+    private int peek(int n){
+        while(available<n){
+            buffer=(buffer<<8)|(pos<input.Length?input[pos++]&255:0);available+=8;
+        }
+        return (buffer>>(available-n))&((1<<n)-1);
+    }
+    private void skip(int n){
+        consumed+=n;available-=n;
+        if(n==0||consumed>input.Length*8)throw new ArgumentException();
+    }
+    private int run(int color,int bound){
+        int sum=0;
+        int[] codes=color==0?LIGHT:DARK;
+        while(true){
+            int code=codes[peek(13)];skip(code&15);
+            int count=code>>4;sum+=count;
+            if(sum>bound)throw new ArgumentException();
+            if(count<64)return sum;
+        }
+    }
+    private void emit(int value,int n){
+        pending=(pending<<n)|value;bits+=n;
+        while(bits>=8){
+            if(used>=output.Length)throw new ArgumentException();
+            bits-=8;output[used++]=(byte)(pending>>bits);
+        }
+    }
+    private void span(int color,int count){
+        int[] codes=color==0?WHITE:BLACK;
+        while(count>=64){
+            int m=Math.Min(40,count/64),code=codes[63+m];
+            emit(code>>4,code&15);count-=m*64;
+        }
+        int c=codes[count];emit(c>>4,c&15);
+    }
+    // Changes are ordered, starting with white -> black. Three sentinels
+    // at width make both b1 and b2 valid on the last run, even on blank rows.
+    private int decode(int[] prev,int[] row,int width){
+        int x=0,idx=0,n=0,after=-1;
+        while(x<width){
+            int mode=peek(7),color=n&1;
+            while(prev[idx]<=after)idx++;
+            int b=idx+((idx^color)&1);
+            if(mode>=16&&mode<32){
+                skip(3);
+                int a=x+run(color,width-x);
+                int z=a+run(1-color,width-a);
+                if(z<=x||a==x&&after>=0||z==a&&z!=width)throw new ArgumentException();
+                if(a<width)row[n++]=a;
+                if(z<width)row[n++]=z;
+                x=z;
+            }else if(mode>=8&&mode<16){
+                skip(4);x=prev[b+1];
+            }else{
+                int d;
+                if(mode>=64){skip(1);d=0;}
+                else if(mode>=32){skip(3);d=mode>=48?1:-1;}
+                else if(mode>=4){skip(6);d=mode>=6?2:-2;}
+                else if(mode>=2){skip(7);d=mode==3?3:-3;}
+                else throw new ArgumentException();
+                x=prev[b]+d;
+                if(x<width)row[n++]=x;
+            }
+            if(x<=after||x>width)throw new ArgumentException();
+            after=x;
+        }
+        row[n]=row[n+1]=row[n+2]=width;
+        return n;
+    }
+    private void encode(int[] prev,int[] row,int width){
+        int x=0,idx=0,n=0,after=-1;
+        while(x<width){
+            int color=n&1;
+            while(prev[idx]<=after)idx++;
+            int b=idx+((idx^color)&1);
+            int delta=row[n]-prev[b];
+            if(prev[b+1]<row[n]){
+                emit(1,4);x=prev[b+1];
+            }else if(delta>=-3&&delta<=3){
+                if(delta==0)emit(1,1);
+                else emit(delta>0?3:2,Math.Abs(delta)==1?3:Math.Abs(delta)==2?6:7);
+                x=row[n++];
+            }else{
+                emit(1,3);span(color,row[n]-x);span(1-color,row[n+1]-row[n]);
+                x=row[n+1];n+=2;
+            }
+            after=x;
+        }
+    }
+    public static byte[] resize(byte[] data,int w,int h,int tw,int th){
+        if(w<1||h<1||w>32768||h>32768||(long)w*h>45000000||tw>w||th>h||tw<1||th<1||
+                data.Length<2||data.Length>16000000)return null;
+        try{return new FaxScan().scale(data,w,h,tw,th);}
+        catch(ArgumentException){return null;}
+    }
+    private byte[] scale(byte[] data,int w,int h,int tw,int th){
+        input=data;output=new byte[data.Length+64];
+        int[] refRow=new int[w+4],row=new int[w+4],last=new int[tw+4],next=new int[tw+4],ink=new int[tw];
+        refRow[0]=refRow[1]=refRow[2]=w;last[0]=last[1]=last[2]=tw;
+        int threshold=(int)((long)w*h*40/100);
+        for(int y=0;y<h;y++){
+            int n=decode(refRow,row,w);
+            int top=y*th,end=top+th;
+            while(top<end){
+                int bottom=Math.Min(end,(top/h+1)*h),height=bottom-top;
+                for(int i=0;i<n;i+=2){
+                    int start=row[i]*tw,stop=row[i+1]*tw;
+                    int k=start/w;
+                    while(start<stop){
+                        int right=Math.Min(stop,(k+1)*w);
+                        ink[k++]+=(right-start)*height;start=right;
+                    }
+                }
+                top=bottom;
+                if(bottom%h==0){
+                    int m=0;
+                    for(int j=0;j<tw;j++){
+                        if((ink[j]>threshold)!=((m&1)!=0))next[m++]=j;
+                        ink[j]=0;
+                    }
+                    next[m]=next[m+1]=next[m+2]=tw;
+                    encode(last,next,tw);
+                    int[] swap=next;next=last;last=swap;
+                }
+            }
+            int[] prior=row;row=refRow;refRow=prior;
+        }
+        emit(1,12);emit(1,12);if(bits!=0)emit(0,8-bits);
+        Array.Resize(ref output,used);return output;
+    }
+}
+
 static class Documents {
     public static bool Supports(string ext){return ext==".txt"||ext==".html"||ext==".docx"||ext==".pdf";}
     static string Read(string file,CancellationToken ct){
@@ -802,7 +1270,129 @@ static class Documents {
             }
         }finally{File.Delete(jpeg);}
     }
+    public sealed class PdfProfile {
+        public long Bytes;public int W,H,Scans,Photos;
+        public bool Scan {get{return Scans>Photos;}}
+        public bool Vector {get{return Scans+Photos==0;}}
+        public long Preset(int i){return Vector?Bytes:(long)Math.Round(Bytes*new[]{.42,.60,.78,1}[i]);}
+        public double Scale(long n){return n>=Bytes||Vector?1:Math.Pow(.966*n/Bytes,Scan?1:.60);}
+        public int Edge(long n){return Math.Max(16,Math.Min(8192,(int)Math.Round(Math.Max(W,H)*Scale(n))));}
+    }
+    public static PdfProfile PdfInfo(string file){
+        var info=new PdfProfile{Bytes=new FileInfo(file).Length};
+        using(var doc=PdfSharp.Pdf.IO.PdfReader.Open(file,PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import)){
+            if(doc.PageCount<1)throw new IOException("PDF 没有页面");
+            foreach(var obj in doc.Internals.GetAllObjects()){
+                var image=obj as PdfSharp.Pdf.PdfDictionary;
+                if(image==null||image.Stream==null||image.Elements.GetName("/Subtype")!="/Image")continue;
+                var e=image.Elements;int w=e.GetInteger("/Width"),h=e.GetInteger("/Height");
+                if(e["/Filter"]?.ToString()=="/CCITTFaxDecode")info.Scans++;else info.Photos++;
+                if((long)w*h>(long)info.W*info.H){info.W=w;info.H=h;}
+            }
+            if(info.W==0){info.W=(int)doc.Pages[0].Width.Point;info.H=(int)doc.Pages[0].Height.Point;}
+        }
+        return info;
+    }
+    public static void CompressPdf(string file,string target,int edge,int quality,long budget,CancellationToken ct,bool scan=false){
+        if(string.Equals(file,target,StringComparison.OrdinalIgnoreCase))throw new IOException("请另存为新文件");
+        Engine.Atomic(target,tmp=>{
+            ct.ThrowIfCancellationRequested();
+            if(budget>=new FileInfo(file).Length){File.Copy(file,tmp,true);return;}
+            string test=tmp+".trial.pdf",src=tmp+".pixels",jpg=tmp+".jpg";
+            int low=0,high=0,lowQ=0,highQ=0;
+            long below=0,above=0;
+            try{
+                for(int round=0;round<(budget>0?5:1);round++){
+                    ct.ThrowIfCancellationRequested();
+                    using(var doc=PdfSharp.Pdf.IO.PdfReader.Open(file,PdfSharp.Pdf.IO.PdfDocumentOpenMode.Modify)){
+                        if(doc.SecuritySettings.DocumentSecurityLevel!=PdfSharp.Pdf.Security.PdfDocumentSecurityLevel.None)
+                            throw new IOException("无法修改受保护的 PDF");
+                        foreach(var obj in doc.Internals.GetAllObjects()){
+                            ct.ThrowIfCancellationRequested();
+                            var image=obj as PdfSharp.Pdf.PdfDictionary;
+                            if(image==null||image.Stream==null||image.Stream.Length==0)continue;
+                            var e=image.Elements;
+                            if(e.GetName("/Subtype")=="/Image"&&(e.GetInteger("/BitsPerComponent")==1||e.GetBoolean("/ImageMask"))&&e["/Filter"]?.ToString()=="/CCITTFaxDecode"){
+                                var parm=e.GetDictionary("/DecodeParms");
+                                int iw=e.GetInteger("/Width"),ih=e.GetInteger("/Height");
+                                if(parm==null||image.Stream.Length>16000000||parm.Elements.GetInteger("/K")>=0||parm.Elements.GetBoolean("/EncodedByteAlign")||
+                                    parm.Elements.GetInteger("/Columns")!=iw||iw<=0||ih<=0||Math.Max(iw,ih)<=edge)continue;
+                                double k=edge/(double)Math.Max(iw,ih);
+                                int rw=Math.Max(1,(int)Math.Round(iw*k)),rh=Math.Max(1,(int)Math.Round(ih*k));
+                                byte[] reduced=FaxScan.resize(image.Stream.Value,iw,ih,rw,rh);
+                                if(reduced!=null&&reduced.Length<image.Stream.Length){
+                                    var options=new PdfSharp.Pdf.PdfDictionary(doc);
+                                    options.Elements.SetInteger("/K",-1);
+                                    options.Elements.SetInteger("/Columns",rw);options.Elements.SetInteger("/Rows",rh);
+                                    if(parm.Elements.GetBoolean("/BlackIs1"))options.Elements.SetBoolean("/BlackIs1",true);
+                                    e["/DecodeParms"]=options;
+                                    image.Stream.Value=reduced;e.SetInteger("/Length",reduced.Length);
+                                    e.SetInteger("/Width",rw);e.SetInteger("/Height",rh);
+                                }
+                                continue;
+                            }
+                            if(image.Stream.Length<4096||e.GetName("/Subtype")!="/Image"||e.GetInteger("/BitsPerComponent")!=8||
+                                e.ContainsKey("/Mask")||e.ContainsKey("/SMask")||e.ContainsKey("/Decode"))continue;
+                            if(e.ContainsKey("/DecodeParms")){
+                                var parms=e.GetObject("/DecodeParms") as PdfSharp.Pdf.PdfDictionary;
+                                if(parms==null||parms.Elements.Count!=0)continue;
+                            }
+                            string color=e["/ColorSpace"]?.ToString(),filter=e["/Filter"]?.ToString();
+                            var profile=e.GetObject("/ColorSpace") as PdfSharp.Pdf.PdfArray;
+                            if(profile!=null&&profile.Elements.Count>1&&profile.Elements.GetName(0)=="/ICCBased"&&
+                                profile.Elements.GetDictionary(1)?.Elements.GetInteger("/N")==3)color="/DeviceRGB";
+                            int w=e.GetInteger("/Width"),h=e.GetInteger("/Height");
+                            if(w<1||h<1||(long)w*h>42000000||(color!="/DeviceRGB"&&color!="/DeviceGray"))continue;
+                            string raw="";
+                            var chain=e.GetObject("/Filter") as PdfSharp.Pdf.PdfArray;
+                            if(chain!=null&&chain.Elements.Count==1)filter=chain.Elements.GetName(0);
+                            if(chain!=null&&chain.Elements.Count==2&&chain.Elements.GetName(0)=="/ASCII85Decode"&&chain.Elements.GetName(1)=="/DCTDecode")
+                                File.WriteAllBytes(src,PdfSharp.Pdf.Filters.Filtering.ASCII85Decode.Decode(image.Stream.Value));
+                            else if(filter=="/DCTDecode")File.WriteAllBytes(src,image.Stream.Value);
+                            else if(filter=="/FlateDecode"||filter==null){
+                                byte[] bytes=image.Stream.UnfilteredValue;
+                                if(bytes==null||bytes.Length!=w*h*(color=="/DeviceGray"?1:3))continue;
+                                File.WriteAllBytes(src,bytes);
+                                raw="-f rawvideo -pix_fmt "+(color=="/DeviceGray"?"gray":"rgb24")+" -s "+w+"x"+h+" ";
+                            }else continue;
+                            double scale=Math.Min(1,edge/(double)Math.Max(w,h));
+                            int tw=Math.Max(1,(int)Math.Round(w*scale)),th=Math.Max(1,(int)Math.Round(h*scale));
+                            try{
+                                Engine.Run(raw+Engine.Input(src)+"-vf scale="+tw+":"+th+":flags=bicubic -frames:v 1 -pix_fmt yuvj444p -q:v "+quality+" -update 1 "+Engine.Q(jpg),ct);
+                            }catch(IOException){continue;}
+                            if(new FileInfo(jpg).Length+64>=image.Stream.Length)continue;
+                            image.Stream.Value=File.ReadAllBytes(jpg);
+                            e.Remove("/DecodeParms");e.SetName("/Filter","/DCTDecode");e.SetName("/ColorSpace","/DeviceRGB");
+                            e.SetInteger("/Width",tw);e.SetInteger("/Height",th);e.SetInteger("/Length",image.Stream.Length);
+                        }
+                        doc.Save(test);
+                    }
+                    long size=new FileInfo(test).Length;
+                    if(size>=new FileInfo(file).Length){File.Copy(file,test,true);size=new FileInfo(test).Length;}
+                    if(budget==0||size<=budget+budget/100){
+                        if(!File.Exists(tmp)||new FileInfo(tmp).Length<size)File.Copy(test,tmp,true);
+                        if(size>=budget*.9)break;
+                    }
+                    if(size>budget+budget/100){high=edge;highQ=quality;above=size;}
+                    else{low=edge;lowQ=quality;below=size;}
+                    if(low>0&&high>0){
+                        double fraction=Math.Max(.2,Math.Min(.8,(budget*.962-below)/(above-below)));
+                        edge=(int)Math.Round(low+(high-low)*fraction);
+                        quality=(int)Math.Round(lowQ+(highQ-lowQ)*fraction);
+                    }else{
+                        double ratio=budget*.96/size;
+                        edge=Math.Max(16,Math.Min(8192,(int)(edge*(scan?Math.Min(2,ratio):Math.Pow(Math.Min(4,ratio),.60)))));
+                        if(!scan&&(ratio<.80||ratio>1.18))quality=Math.Max(2,Math.Min(28,quality+(ratio>1?-1:2)));
+                    }
+                }
+                if(!File.Exists(tmp))throw new IOException("未能在保留页面内容的前提下达到目标大小，请提高上限");
+            }finally{File.Delete(test);File.Delete(src);File.Delete(jpg);}
+        });
+    }
     public static void ConvertFile(string file,string path,CancellationToken ct){
+        if(Path.GetExtension(path).ToLowerInvariant()==".pdf"&&Path.GetExtension(file).ToLowerInvariant()==".pdf"){
+            CompressPdf(file,path,1920,6,0,ct);return;
+        }
         Engine.Atomic(path,tmp=>{
             string ext=Path.GetExtension(path).ToLowerInvariant();
             if(ext==".pdf"){Pdf(file,tmp,ct);return;}
@@ -854,10 +1444,17 @@ sealed class Studio {
   </Style>
  </Window.Resources>
  <Grid Margin='10,0,10,4'>
-  <Grid.RowDefinitions><RowDefinition Height='58'/><RowDefinition/><RowDefinition Height='159'/><RowDefinition Height='30'/></Grid.RowDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height='72'/><RowDefinition/><RowDefinition Height='188'/><RowDefinition Height='30'/></Grid.RowDefinitions>
   <DockPanel>
    <Button x:Name='help' FontSize='18' FontWeight='Bold' Background='Transparent' Padding='4' Margin='0,5,23,5'>格式转换器</Button>
-   <Button x:Name='export' DockPanel.Dock='Right' Foreground='#14182B' Background='#88E1CC' FontWeight='Bold' Padding='33,8' Margin='8,10,0,10'>导出</Button>
+   <StackPanel DockPanel.Dock='Right' MinWidth='142'>
+    <Button x:Name='export' Foreground='#14182B' Background='#88E1CC' FontWeight='Bold' Padding='33,7' Margin='8,6,0,1'>导出</Button>
+    <StackPanel Orientation='Horizontal' Margin='8,1,0,0' VerticalAlignment='Center'>
+     <CheckBox x:Name='zip' VerticalAlignment='Center' FontSize='12'>ZIP 压缩</CheckBox>
+     <CheckBox x:Name='separate' Margin='10,0,10,0' VerticalAlignment='Center' FontSize='12'>批量导出</CheckBox>
+     <TextBlock x:Name='estimate' Foreground='#A4ABC1' VerticalAlignment='Center' FontSize='12'/>
+    </StackPanel>
+   </StackPanel>
    <Button x:Name='save' DockPanel.Dock='Right' FontWeight='Bold' Background='#594DB5' Padding='20,8' Margin='3,10'>保存剪辑</Button>
    <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
     <Button x:Name='open'>打开项目</Button><Button x:Name='fresh'>新建</Button>
@@ -928,10 +1525,15 @@ sealed class Studio {
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>导出设置</TextBlock>
       <DockPanel><TextBlock Style='{StaticResource hint}'>格式</TextBlock><ComboBox x:Name='format'/></DockPanel>
+
+      <StackPanel x:Name='parameters'>
+      <Button x:Name='plan' Padding='6,5'>按大小自适应</Button>
       <UniformGrid Columns='2'><ComboBox x:Name='size' ToolTip='按首段比例设置短边'/><ComboBox x:Name='fps'/></UniformGrid>
+      <TextBox x:Name='customFps' Text='30' Visibility='Collapsed' ToolTip='1–120 FPS'/>
       <ComboBox x:Name='quality'/>
+      <DockPanel x:Name='ratePanel'><TextBlock Style='{StaticResource hint}'>码率 Mbps</TextBlock><TextBox x:Name='mbps' ToolTip='留空自动选择'/></DockPanel>
       <StackPanel x:Name='loops'><DockPanel><TextBlock Style='{StaticResource hint}'>内容重复</TextBlock><ComboBox x:Name='times' IsEditable='True'/></DockPanel>
-       <CheckBox x:Name='forever' IsChecked='True' Visibility='Collapsed'>循环播放</CheckBox></StackPanel>
+       <CheckBox x:Name='forever' IsChecked='True' Visibility='Collapsed'>循环播放</CheckBox></StackPanel></StackPanel>
      </StackPanel>
     </ScrollViewer>
    </Border>
@@ -946,11 +1548,12 @@ sealed class Studio {
      <StackPanel Orientation='Horizontal'>
       <Button x:Name='split' Foreground='#DDD9FF' Background='#45406B' FontWeight='Bold' ToolTip='在光标处切分  S'>分割</Button>
       <Button x:Name='undo' ToolTip='Ctrl + Z'>撤销</Button><Button x:Name='delete' ToolTip='Delete'>删除</Button><Button x:Name='redo' ToolTip='Ctrl + Y'>重做</Button>
+      <Button x:Name='detach'>音视频分离</Button>
       <Button x:Name='copy' ToolTip='Ctrl + D'>复制</Button>
       <Button x:Name='frame' ToolTip='保存原分辨率 PNG'>存帧</Button>
      </StackPanel>
     </DockPanel>
-    <ScrollViewer x:Name='scroll' Grid.Row='1' HorizontalScrollBarVisibility='Auto' VerticalScrollBarVisibility='Disabled' Margin='4,1,4,0'>
+    <ScrollViewer x:Name='scroll' Grid.Row='1' HorizontalScrollBarVisibility='Auto' VerticalScrollBarVisibility='Auto' Margin='4,1,4,0'>
      <Canvas x:Name='track' Height='78' Background='#16181E' ClipToBounds='True' Cursor='Hand'/>
     </ScrollViewer>
    </Grid>
@@ -999,7 +1602,9 @@ sealed class Studio {
     ListBox items;
     CancellationTokenSource job,frameJob;
     Clip Active {get{return current<0||current>=project.Clips.Count?null:project.Clips[current];}}
-    double Total {get{return starts[starts.Length-1];}}
+    double VideoTotal {get{return starts[starts.Length-1];}}
+    double Total {get{return project.Tracks.Count==0?VideoTotal:Math.Max(VideoTotal,project.Tracks.Max(t=>t.At+t.Length/t.Rate));}}
+    bool InTail {get{return Active!=null&&current==project.Clips.Count-1&&position>=Active.Duration&&Total>VideoTotal;}}
     double Global {get{return current<0?0:starts[current]+position;}}
     bool Native {get{return Active!=null&&!Active.Photo&&!Active.Gif&&!Active.Reverse&&!failed.Contains(Active.FileName);}}
     [STAThread] public static int Main(string[] args){
@@ -1022,10 +1627,10 @@ sealed class Studio {
         player=Get<MediaElement>("player");still=Get<Image>("still");
         stage=Get<Canvas>("stage");media=Get<Canvas>("media");guides=Get<Canvas>("guides");track=Get<Canvas>("track");
         scroll=Get<ScrollViewer>("scroll");items=Get<ListBox>("library");
-        Choices("format","MP4  视频|GIF  动图");
+        Choices("format","MP4  视频|GIF  动图|原格式（逐个导出）");
         Choices("quality","H.264  ·  高画质|H.264  ·  精细|H.264  ·  快速|H.265  ·  高压缩|H.264  ·  硬件优先");
         Choices("size","原始尺寸|720p|1080p|1440p|2160p");
-        Choices("fps","自动帧率|24 FPS|30 FPS|50 FPS|60 FPS");
+        Choices("fps","12 FPS|24 FPS|30 FPS|60 FPS|90 FPS|120 FPS|自定义",2);
         Choices("times","1|2");C("times").Text="1";C("times").ToolTip="输入自定义次数 1–100";
         C("rate").ItemsSource=Rates.Select(x=>Short(x)+" ×").ToArray();
         C("format").SelectionChanged+=(s,e)=>{bool gif=C("format").SelectedIndex==1;
@@ -1036,6 +1641,11 @@ sealed class Studio {
             Refresh(current,at);
         }};
         foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>{if(!updating)dirty=true;};
+        Bind("plan",PickPlan);
+        foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>UpdateEstimate();
+        foreach(string n in new[]{"mbps","customFps"})Get<TextBox>(n).TextChanged+=(s,e)=>{if(!updating){dirty=true;UpdateEstimate();}};
+        Check("separate").Click+=(s,e)=>UpdateEstimate();
+        C("times").AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((s,e)=>UpdateEstimate()));
         Check("forever").Click+=(s,e)=>dirty=true;
         Bind("help",()=>MessageBox.Show(win,"拖入素材或按 Ctrl + I 导入。双击素材可再次添加。选中时间轴后拖动定位，长按拖动或按住 Shift 拖动排序。\n\n空格播放，方向键逐帧，S 分割，Delete 删除，Ctrl + D 复制，Ctrl + Z / Y 撤销和重做。F11 切换大预览。\n\n时间轴可用双指或 Ctrl + 滚轮缩放。点 ＋ 添加封面、字幕或画中画。字幕和重叠按成片时间定位，可用鼠标拖动、滚轮调大小。音量为 0 时关闭该片段原声。\n\n自由裁剪时拖四边或四角，拖中央移动，滚轮缩放。截取框依次填写原片起点和变速后时长，单位秒。\n\n项目保存编辑参数和本地路径。混剪按第一段确定画布。GIF 仅改循环时保留原始尺寸和自动帧率。\n\n批量转换可单独选择要转换的文件。","使用说明"));
         Bind("fresh",()=>{if(Confirm()){Reset(new Project(),null);}});
@@ -1043,7 +1653,7 @@ sealed class Studio {
         Bind("append",AppendSelected);Bind("batch",Batch);Bind("cancel",()=>job?.Cancel());
         Bind("play",Toggle);Bind("prev",()=>Step(-1));Bind("next",()=>Step(1));
         Bind("undo",()=>Restore(undo,redo));Bind("redo",()=>Restore(redo,undo));
-        Bind("split",Split);
+        Bind("split",Split);Bind("detach",Detach);
         Bind("copy",Copy);Bind("delete",Delete);Bind("trim",Trim);Bind("frame",Snapshot);Bind("export",Export);
         Bind("reverse",()=>Edit(c=>c.Reverse=!c.Reverse));
         Bind("rotate",()=>Edit(c=>c.Rotation=(c.Rotation+90)%360));Bind("mirror",()=>Edit(c=>c.Mirror=!c.Mirror));
@@ -1132,7 +1742,7 @@ sealed class Studio {
             row.Children.Add(b);
         };
         if(remove!=null)button("删除",remove);
-        button("取消",null);button("确认",save);form.Children.Add(row);return w;
+        button("取消",null);button(title=="字幕"?"保存":"确认",save);form.Children.Add(row);return w;
     }
     static double Number(TextBox field){
         double d;if(!double.TryParse(field.Text,NumberStyles.Float,Engine.Inv,out d)||double.IsNaN(d)||double.IsInfinity(d))throw new IOException("请填写有效秒数");
@@ -1187,26 +1797,144 @@ sealed class Studio {
         project.Titles.AddRange(incoming);project.Titles.Sort((a,b)=>a.Start.CompareTo(b.Start));
         Draw();Seek(incoming[0].Start);
     }
+    readonly Dictionary<Detached,MediaPlayer> voices=new Dictionary<Detached,MediaPlayer>();
+    void CloseTracks(){foreach(var player in voices.Values)player.Close();voices.Clear();}
+    readonly List<Detached> expiredVoices=new List<Detached>();
+    void TrackSound(){
+        expiredVoices.Clear();
+        foreach(var t in voices.Keys)
+            if(!playing||Global<t.At||Global>=t.At+t.Length/t.Rate||!project.Tracks.Contains(t))expiredVoices.Add(t);
+        foreach(var t in expiredVoices){voices[t].Close();voices.Remove(t);}
+        if(!playing)return;
+        foreach(var t in project.Tracks){
+            if(t.Reverse||t.Volume<=0||Global<t.At||Global>=t.At+t.Length/t.Rate)continue;
+            MediaPlayer v;
+            if(!voices.TryGetValue(t,out v)){
+                v=new MediaPlayer();voices.Add(t,v);
+                v.MediaOpened+=(s,e)=>{
+                    if(!playing||!voices.TryGetValue(t,out var currentVoice)||currentVoice!=v)return;
+                    v.Position=TimeSpan.FromSeconds(t.From+Math.Max(0,Global-t.At)*t.Rate);
+                    v.Volume=Math.Min(1,t.Volume);v.SpeedRatio=t.Rate;v.Play();
+                };
+                v.Open(new Uri(t.File));
+            }else if(v.NaturalDuration.HasTimeSpan&&Math.Abs(v.Position.TotalSeconds-(t.From+(Global-t.At)*t.Rate))>.35)
+                v.Position=TimeSpan.FromSeconds(t.From+(Global-t.At)*t.Rate);
+        }
+    }
+    void Detach(){
+        if(Active==null||!Active.Audio||Active.Detached||job!=null)return;
+        Remember();
+        var c=Active;
+        project.Tracks.Add(new Detached{File=c.FileName,At=starts[current],From=c.Start,Length=c.Length,Rate=c.Rate,Volume=c.Volume,Original=c.Original,Reverse=c.Reverse});
+        c.Volume=0;c.Detached=true;Refresh(current,position);
+    }
+    void EditTrack(Detached trackItem){
+        Pause();var pane=Form();var t=trackItem.Clone();
+        var at=Field(pane,"放置位置（秒）",Short(t.At));
+        var from=Field(pane,"音源起点（秒）",Short(t.From));
+        var len=Field(pane,"截取时长（秒）",Short(t.Length));
+        var rate=Field(pane,"速度（倍）",Short(t.Rate));var vol=Range(pane,"音量",t.Volume*100,0,200);
+        var split=new CheckBox{Content="在光标处分割",IsEnabled=Global>t.At+.01&&Global<t.At+t.Length/t.Rate-.01};
+        pane.Children.Add(split);
+        Dialog("独立音轨",pane,()=>{
+            t.At=Number(at);t.From=Number(from);t.Length=Number(len);t.Rate=Number(rate);t.Volume=vol.Value/100;t.Validate();
+            double cut=(Global-t.At)*t.Rate;
+            if(split.IsChecked==true&&(cut<=.001||cut>=t.Length-.001))throw new IOException("光标不在音频内部");
+            Remember();project.Tracks[project.Tracks.IndexOf(trackItem)]=t;
+            if(split.IsChecked==true){
+                var next=t.Clone();next.At=Global;next.Length=t.Length-cut;
+                if(t.Reverse)t.From+=next.Length;else next.From+=cut;
+                t.Length=cut;project.Tracks.Add(next);
+            }
+            Inspector();Draw();UpdateEstimate();
+        },()=>{Remember();project.Tracks.Remove(trackItem);Inspector();Draw();UpdateEstimate();}).ShowDialog();
+    }
+    double AtPixel(double x){
+        if(x>=pixels.Last())return VideoTotal*x/Math.Max(1,pixels.Last());
+        int i=Array.BinarySearch(pixels,x);if(i<0)i=~i-1;i=Math.Min(project.Clips.Count-1,Math.Max(0,i));
+        return Limit(starts[i]+(x-pixels[i])/(pixels[i+1]-pixels[i])*project.Clips[i].Duration,0,Total);
+    }
+    double TimePixel(double at){
+        if(at>=VideoTotal)return pixels.Last()*at/Math.Max(.000001,VideoTotal);
+        int i=Array.BinarySearch(starts,Math.Max(0,at));if(i<0)i=~i-1;
+        return pixels[i]+(at-starts[i])*(pixels[i+1]-pixels[i])/project.Clips[i].Duration;
+    }
+    void DrawAudio(){
+        var ends=new List<double>();track.Height=78;
+        if(project.Clips.Count==0)return;
+        foreach(var t in project.Tracks.OrderBy(x=>x.At)){
+            double end=t.At+t.Length/t.Rate;
+            int row=ends.FindIndex(x=>x<=t.At);
+            if(row<0){row=ends.Count;ends.Add(end);}else ends[row]=end;
+            var band=new Border{CornerRadius=new CornerRadius(4),Background=ColorOf("#24695D"),Height=24,
+                Width=Math.Max(14,TimePixel(end)-TimePixel(t.At)-2),Cursor=Cursors.Hand,ToolTip="拖动移位，双击编辑",
+                Child=new TextBlock{Text="  原声  ·  "+Path.GetFileName(t.File)+"  "+Short(t.Length/t.Rate)+"s",Foreground=Brushes.White,
+                     FontSize=12,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis}};
+            Canvas.SetTop(band,79+row*26);Canvas.SetLeft(band,Math.Max(0,Math.Min(track.Width-14,TimePixel(t.At))));
+            track.Children.Add(band);double down=0,pos=t.At;
+            band.MouseLeftButtonDown+=(s,e)=>{
+                e.Handled=true;Pause();
+                if(e.ClickCount>=2){band.ReleaseMouseCapture();EditTrack(t);return;}
+                down=AtPixel(e.GetPosition(track).X);pos=t.At;band.CaptureMouse();
+            };
+            band.MouseMove+=(s,e)=>{
+                if(!band.IsMouseCaptured)return;
+                pos=Limit(t.At+AtPixel(e.GetPosition(track).X)-down,0,863999);
+                track.Width=Math.Max(track.Width,TimePixel(pos+t.Length/t.Rate)+24);
+                double x=e.GetPosition(scroll).X;
+                if(x>scroll.ViewportWidth-20)scroll.ScrollToHorizontalOffset(scroll.HorizontalOffset+12);
+                else if(x<20)scroll.ScrollToHorizontalOffset(Math.Max(0,scroll.HorizontalOffset-12));
+                Canvas.SetLeft(band,TimePixel(pos));e.Handled=true;
+            };
+            band.MouseLeftButtonUp+=(s,e)=>{
+                if(!band.IsMouseCaptured)return;
+                band.ReleaseMouseCapture();e.Handled=true;
+                if(Math.Abs(pos-t.At)>.005){Remember();t.At=pos;Inspector();UpdateEstimate();}Draw();
+            };
+        }
+        track.Height=78+ends.Count*26;
+    }
+    bool styleAll=true;
+    void SyncTitleStyle(Caption c){
+        if(styleAll){
+            foreach(var t in project.Titles)if(t!=c)t.Style(c);
+            foreach(var b in wordsOnScreen)b.Tag=null;
+        }
+    }
     void EditText(Caption old){
-        Pause();var pane=Form();double at=Global>=Total-.01?0:Global;
-        var c=old?.Clone()??new Caption{Start=at,End=Math.Min(Total,at+3)};
+        Pause();var pane=Form();double at=Math.Max(0,Math.Min(Total-.001,Global));
+        var c=old?.Clone()??new Caption{Start=at,End=Math.Min(Total,at+2)};
+        c.Start=Math.Min(c.Start,Math.Max(0,Total-.001));
+        if(old==null&&project.Titles.Count>0)c.Style(project.Titles.LastOrDefault(t=>t.Start<=at)??project.Titles[0]);
         var words=Field(pane,"字幕内容",c.Text,true);
-        var from=Field(pane,"开始时间（秒）",Short(c.Start));var to=Field(pane,"结束时间（秒）",Short(Math.Min(c.End,Total)));
+        var label=new TextBlock{Margin=new Thickness(0,6,0,0)};
+        double available=Total-c.Start,initial=Math.Min(available,c.End-c.Start);
+        // Give short titles the same precision on both a 4-second and a 2-hour movie.
+        double value=initial;
+        var length=new Slider{Minimum=Math.Min(.1,available),Maximum=available<=10?available:20,
+            Value=initial<=10?initial:10+10*Math.Log(initial/10)/Math.Log(available/10),TickFrequency=.1,IsSnapToTickEnabled=true,SmallChange=.1,LargeChange=1};
+        Action update=()=>{
+            double step=length.Value;
+            value=Math.Min(available,step<=10?step:Math.Round(100*Math.Pow(available/10,(step-10)/10))*.1);
+            label.Text="显示时长   "+Short(value)+" 秒";
+        };
+        length.ValueChanged+=(s,e)=>update();label.Text="显示时长   "+Short(initial)+" 秒";pane.Children.Add(label);pane.Children.Add(length);
         var face=Choice(pane,"系统字体",new[]{"微软雅黑","宋体","Consolas"},c.Face);
         var color=Choice(pane,"文字颜色",new[]{"白色","黄色","天蓝","浅绿","粉色","黑色"},c.Color);
-        var size=Range(pane,"字号",c.Scale/.00066,35,333);
-        var x=Range(pane,"水平位置",c.X*100,0,100);var y=Range(pane,"垂直位置",c.Y*100,0,100);
+        var size=Range(pane,"字号",c.Scale/.00066,35,400);
+
         var checks=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,10,0,0)};pane.Children.Add(checks);
         var bold=new CheckBox{Content="加粗   ",IsChecked=c.Bold};var box=new CheckBox{Content="底色   ",IsChecked=c.Box};
-        var all=new CheckBox{Content="样式应用到全部字幕"};checks.Children.Add(bold);checks.Children.Add(box);checks.Children.Add(all);
-        Dialog("字幕 · 确认后可拖动位置，滚轮缩放",pane,()=>{
-            c.Text=words.Text.Trim();c.Start=Number(from);c.End=Number(to);c.Face=face.SelectedIndex;c.Color=color.SelectedIndex;
-            c.X=x.Value/100;c.Y=y.Value/100;c.Scale=size.Value*.00066;c.Bold=bold.IsChecked==true;c.Box=box.IsChecked==true;
+        var outline=new CheckBox{Content="勾边   ",IsChecked=c.Outline};var vertical=new CheckBox{Content="竖向排列",IsChecked=c.Vertical};
+        var all=new CheckBox{Content="应用到全部字幕",IsChecked=styleAll,Margin=new Thickness(0,6,0,0)};
+        checks.Children.Add(bold);checks.Children.Add(box);checks.Children.Add(outline);checks.Children.Add(vertical);pane.Children.Add(all);
+        Dialog("字幕",pane,()=>{
+            c.Text=words.Text.Trim();c.End=Math.Min(Total,c.Start+value);c.Face=face.SelectedIndex;c.Color=color.SelectedIndex;
+            c.Scale=Math.Min(.264,size.Value*.00066);c.Bold=bold.IsChecked==true;c.Box=box.IsChecked==true;
+            c.Vertical=vertical.IsChecked==true;c.Outline=outline.IsChecked==true;
             c.Validate();if(c.End>Total+.0006)throw new IOException("字幕结束时间超出成片时长");
             Remember();if(old!=null)project.Titles.Remove(old);
-            if(all.IsChecked==true)foreach(var t in project.Titles){
-                t.X=c.X;t.Y=c.Y;t.Scale=c.Scale;t.Face=c.Face;t.Color=c.Color;t.Bold=c.Bold;t.Box=c.Box;
-            }
+            styleAll=all.IsChecked==true;SyncTitleStyle(c);
             project.Titles.Add(c);project.Titles.Sort((a,b)=>a.Start.CompareTo(b.Start));Draw();Seek(c.Start);
         },old==null?null:(Action)(()=>{Remember();project.Titles.Remove(old);Draw();})).ShowDialog();
     }
@@ -1368,26 +2096,34 @@ sealed class Studio {
     }
     void Draggable(Border element){
         Point down=new Point();double ox=0,oy=0;
+        var longPress=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(480)};
+        longPress.Tick+=(s,e)=>{
+            longPress.Stop();var caption=element.Tag as Caption;
+            if(element.IsMouseCaptured&&caption!=null){element.ReleaseMouseCapture();EditText(caption);}
+        };
+        element.LostMouseCapture+=(s,e)=>longPress.Stop();
         element.Cursor=Cursors.SizeAll;
         element.MouseLeftButtonDown+=(s,e)=>{
             if(cropping||job!=null||canvas.Width<=0||canvas.Height<=0)return;
             var t=element.Tag as Caption;var q=project.Pip;if(t==null&&q==null)return;
+            if(t!=null&&e.ClickCount>=2){e.Handled=true;longPress.Stop();EditText(t);return;}
+            if(t!=null)longPress.Start();
             Remember();down=e.GetPosition(stage);ox=t!=null?t.X:q.X;oy=t!=null?t.Y:q.Y;
             element.CaptureMouse();e.Handled=true;
         };
         element.MouseMove+=(s,e)=>{
             if(!element.IsMouseCaptured||canvas.Width<=0||canvas.Height<=0)return;
-            var v=e.GetPosition(stage)-down;
+            var v=e.GetPosition(stage)-down;if(v.Length<4)return;longPress.Stop();
             double x=Limit(ox+v.X/canvas.Width,0,1),y=Limit(oy+v.Y/canvas.Height,0,1);
             var t=element.Tag as Caption;
-            if(t!=null){t.X=x;t.Y=y;}else if(project.Pip!=null){project.Pip.X=x;project.Pip.Y=y;}
+            if(t!=null){t.X=x;t.Y=y;SyncTitleStyle(t);}else if(project.Pip!=null){project.Pip.X=x;project.Pip.Y=y;}
             Display();e.Handled=true;
         };
         element.MouseLeftButtonUp+=(s,e)=>{element.ReleaseMouseCapture();e.Handled=true;};
         element.MouseWheel+=(s,e)=>{
             if(cropping||job!=null)return;Remember();double k=e.Delta>0?1.1:1/1.1;
             var t=element.Tag as Caption;
-            if(t!=null)t.Scale=Limit(t.Scale*k,.023,.22);
+            if(t!=null){t.Scale=Limit(t.Scale*k,.0231,.264);SyncTitleStyle(t);}
             else if(project.Pip!=null)project.Pip.Size=Limit(project.Pip.Size*k,.08,1);
             Display();e.Handled=true;
         };
@@ -1449,12 +2185,13 @@ sealed class Studio {
             }
             var b=wordsOnScreen[n++];var text=(TextBlock)b.Child;b.Visibility=Visibility.Visible;
             double sz=Math.Max(1,Math.Min(w,h)*cue.Scale);
+            if(cue.Vertical)sz=Math.Min(sz,h*.88/(1.2*(1+cue.DisplayText.Count(ch=>ch=='\n'))));
             if(b.Tag!=cue||Math.Abs(sz-text.FontSize)>.01||Math.Abs(b.MaxWidth-w*.94)>.01){
                 b.Tag=cue;b.MaxWidth=w*.94;b.MaxHeight=h;b.Padding=new Thickness(sz*.12);
                 b.Background=cue.Box?ColorOf(cue.Color==5?"#CEFFFFFF":"#AE000000"):Brushes.Transparent;
-                text.Text=cue.Text;text.FontSize=sz;text.FontWeight=cue.Bold?FontWeights.Bold:FontWeights.Normal;
+                text.Text=cue.DisplayText;text.FontSize=sz;text.FontWeight=cue.Bold?FontWeights.Bold:FontWeights.Normal;
                 text.Foreground=ColorOf("#"+Caption.Colors[cue.Color]);text.FontFamily=new FontFamily(Caption.Fonts[cue.Face]);
-                text.Effect=cue.Box?null:new System.Windows.Media.Effects.DropShadowEffect{ShadowDepth=0,BlurRadius=3,Color=cue.Color==5?Colors.White:Colors.Black};
+                text.Effect=!cue.Outline?null:new System.Windows.Media.Effects.DropShadowEffect{ShadowDepth=0,BlurRadius=3,Color=cue.Color==5?Colors.White:Colors.Black};
                 b.Measure(new Size(w*.94,h));
             }
             double bw=b.DesiredSize.Width,bh=b.DesiredSize.Height;bool common=cue.X==.5&&cue.Y==.86;
@@ -1486,7 +2223,25 @@ sealed class Studio {
         B("expand").Content=expanded?"还原":"大预览";
     }
     void ReadOptions(){
-        project.AsGif=C("format").SelectedIndex==1;project.Size=C("size").SelectedIndex;project.Fps=C("fps").SelectedIndex;project.Quality=C("quality").SelectedIndex;
+        project.AsGif=C("format").SelectedIndex==1;
+        int size=C("size").SelectedIndex;
+        if(size<0)return;
+        if(size<5){project.Edge=0;project.Size=size;}
+        else{
+            int custom;
+            if(!int.TryParse(C("size").SelectedItem.ToString().TrimEnd('p'),out custom)||custom<16||custom>8192)
+                throw new IOException("分辨率无效");
+            project.Edge=custom;project.Size=0;
+        }
+        int f=C("fps").SelectedIndex;int frames;
+        if(f<0)return;
+        if(f<Frames.Length)frames=Frames[f];
+        else if(!int.TryParse(Get<TextBox>("customFps").Text,out frames)||frames<1||frames>120)throw new IOException("帧率为 1–120");
+        project.Fps=0;project.FrameRate=frames;
+        var bitrate=Get<TextBox>("mbps");
+        double rate=project.AsGif||string.IsNullOrWhiteSpace(bitrate.Text)?0:Number(bitrate);
+        if(rate!=0&&(rate<.1||rate>120))throw new IOException("码率为 0.1–120 Mbps");
+        project.Bitrate=(int)Math.Round(rate*1e6);project.Quality=C("quality").SelectedIndex;
         project.Forever=Check("forever").IsChecked==true;
         int times;if(!int.TryParse(C("times").Text,out times)||times<1||times>100){
             throw new IOException("内容重复次数为 1 至 100");}
@@ -1515,9 +2270,13 @@ sealed class Studio {
             LibraryAdd(original);
         }
         if(p.Pip!=null)LibraryAdd(p.Pip.Source.Clone());
-        C("format").SelectedIndex=p.AsGif?1:0;C("size").SelectedIndex=p.Size;C("fps").SelectedIndex=p.Fps;C("quality").SelectedIndex=p.Quality;
+        updating=true;
+        C("format").SelectedIndex=p.AsGif?1:0;
+        Choices("size","原始尺寸|720p|1080p|1440p|2160p"+(p.Edge>0?"|"+p.Edge+"p":""),p.Edge>0?5:p.Size);
+        SetFrame(p.FrameRate==0&&p.Fps==0?30:p.Frequency);C("quality").SelectedIndex=p.Quality;
+        Get<TextBox>("mbps").Text=p.Bitrate==0?"":Short(p.Bitrate/1e6);
         C("times").Text=p.Repeat.ToString();Check("forever").IsChecked=p.Forever;
-        dirty=false;Refresh(p.Clips.Count>0?0:-1,0);T("status").Text=path??"就绪";
+        updating=false;dirty=false;Refresh(p.Clips.Count>0?0:-1,0);T("status").Text=path??"就绪";
     }
     void Open(){var d=new OpenFileDialog{Filter="剪辑项目|*.fcproj"};if(d.ShowDialog(win)==true)Accept(d.FileNames);}
     void AddMenu(){
@@ -1529,7 +2288,7 @@ sealed class Studio {
     }
     void Import(){
         if(job!=null)return;Pause();
-        var d=new OpenFileDialog{Multiselect=true,Filter="视频与图片|*.mp4;*.mov;*.avi;*.mkv;*.webm;*.m4v;*.ts;*.wmv;*.flv;*.gif;*.jpeg;*.jpg;*.png;*.webp;*.bmp;*.tif;*.tiff;*.avif;*.heic|所有文件|*.*"};
+        var d=new OpenFileDialog{Multiselect=true,Filter="视频、图片与 PDF|*.pdf;*.mp4;*.mov;*.avi;*.mkv;*.webm;*.m4v;*.ts;*.wmv;*.flv;*.gif;*.jpeg;*.jpg;*.png;*.webp;*.bmp;*.tif;*.tiff;*.avif;*.heic|所有文件|*.*"};
         if(d.ShowDialog(win)==true)Accept(d.FileNames);
     }
     void LibraryAdd(Clip c){
@@ -1571,6 +2330,7 @@ sealed class Studio {
     }
     async void Accept(string[] paths){
         if(job!=null||paths.Length==0)return;
+        if(paths.All(x=>Same(Path.GetExtension(x),".pdf"))){PdfFiles(paths);return;}
         if(paths.Length==1&&Same(Path.GetExtension(paths[0]),".fcproj")){
             if(!Confirm())return;Project p=null;
             await Work("读取项目",(ct,pr)=>p=Project.Load(paths[0]),()=>Reset(p,paths[0]));return;
@@ -1594,7 +2354,7 @@ sealed class Studio {
     string SelectedPath(string proposed,string extension){
         string target=Path.ChangeExtension(proposed,extension);
         if(!Same(proposed,target)&&File.Exists(target)&&MessageBox.Show(win,"替换已有文件？\n"+target,"格式转换器",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return null;
-        if(library.Any(c=>Same(c.FileName,target))||Same(target,project.Music)||(project.Pip!=null&&Same(target,project.Pip.Source.FileName))){
+        if(project.Tracks.Any(t=>Same(t.File,target))||library.Any(c=>Same(c.FileName,target))||Same(target,project.Music)||(project.Pip!=null&&Same(target,project.Pip.Source.FileName))){
             MessageBox.Show(win,"为保护源文件，请选择其他名称。","格式转换器");return null;
         }
         return target;
@@ -1602,38 +2362,215 @@ sealed class Studio {
     async void Batch(){
         var d=new OpenFileDialog{Title="选择批量转换的源文件",Multiselect=true,Filter="所有文件|*.*"};
         if(d.ShowDialog(win)!=true)return;
-        string[] exts="png jpg webp bmp tiff tga ppm mp3 m4a flac wav opus mp4 gif mkv srt vtt txt html docx pdf".Split(' ');
+        if(d.FileNames.All(x=>Same(Path.GetExtension(x),".pdf"))){
+            if(MessageBox.Show(win,"压缩 PDF？","PDF",MessageBoxButton.YesNo)==MessageBoxResult.Yes){PdfFiles(d.FileNames);return;}
+        }
+        string[] exts="原格式 png jpg webp bmp tiff tga ppm mp3 m4a flac wav opus mp4 gif mkv srt vtt txt html docx pdf".Split(' ');
         var o=new SaveFileDialog{Title="选择输出格式和位置，多个文件会保留原名",FileName=Path.GetFileNameWithoutExtension(d.FileName)+"_转换",
-            Filter=string.Join("|",exts.Select(x=>(x=="pdf"?"PDF（图片）":x.ToUpperInvariant())+"|*."+x))};
+            FilterIndex=Array.IndexOf(exts,C("format").SelectedIndex==2?"原格式":C("format").SelectedIndex==1?"gif":"mp4")+1,Filter=string.Join("|",exts.Select(x=>(x=="pdf"?"PDF":x.ToUpperInvariant())+"|*."+(x=="原格式"?"*":x)))};
         if(o.ShowDialog(win)!=true)return;
         string ext="."+exts[o.FilterIndex-1];
+        bool pack=Flag("zip"),raw=o.FilterIndex==1;
+        string archive=null;
+        if(pack){
+            archive=SelectedPath(o.FileName,".zip");
+            if(archive==null)return;
+            if(d.FileNames.Any(f=>Same(f,archive))){Error(new IOException("不能覆盖源文件"));return;}
+        }
+        Project options=null;
+        if(!raw&&(ext==".mp4"||ext==".gif")){
+            try{ReadOptions();}catch(Exception ex){Error(ex);return;}
+            options=new Project{AsGif=ext==".gif",Edge=project.Edge,FrameRate=project.FrameRate,Bitrate=project.Bitrate,
+                Quality=project.Quality,Repeat=project.Repeat,Size=project.Size,Forever=project.Forever,Target=project.Target};
+        }
+        string work=pack?Path.Combine(Path.GetTempPath(),"fc-files-"+Guid.NewGuid().ToString("N")):Path.GetDirectoryName(o.FileName);
         var outputs=new List<string>();var paths=new HashSet<string>(d.FileNames,StringComparer.OrdinalIgnoreCase);
         foreach(string f in d.FileNames){
-            string stem=Path.Combine(Path.GetDirectoryName(o.FileName),Path.GetFileNameWithoutExtension(f)),name=stem+ext;int n=1;
+            if(o.FilterIndex==1)ext=Path.GetExtension(f);
+            string stem=Path.Combine(work,Path.GetFileNameWithoutExtension(f)),name=stem+ext;int n=1;
             while(paths.Contains(name)||File.Exists(name))name=stem+"_"+(n++)+ext;
-            if(d.FileNames.Length==1){name=SelectedPath(o.FileName,ext);if(name==null)return;if(paths.Contains(name)){Error(new IOException("请选择不同的文件名"));return;}}
+            if(!pack&&d.FileNames.Length==1){name=SelectedPath(o.FileName,ext);if(name==null)return;if(paths.Contains(name)){Error(new IOException("请选择不同的文件名"));return;}}
             outputs.Add(name);paths.Add(name);
         }
         int completed=0;var errors=new List<string>();var inputs=d.FileNames;
         await Work("批量转换",(ct,pr)=>{
-            Parallel.For(0,inputs.Length,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=ext==".mp4"||ext==".gif"?1:2},i=>{
-                try{Engine.ConvertOne(inputs[i],outputs[i],ct);}
-                catch(Exception ex){ct.ThrowIfCancellationRequested();lock(errors)errors.Add(Path.GetFileName(inputs[i])+"  "+ex.Message);}
-                pr((double)Interlocked.Increment(ref completed)/inputs.Length);
-            });
+            if(pack)Directory.CreateDirectory(work);
+            try{
+                Parallel.For(0,inputs.Length,new ParallelOptions{CancellationToken=ct,MaxDegreeOfParallelism=options!=null?1:2},i=>{
+                    try{
+                        if(raw)Original(inputs[i],outputs[i],ct);
+                        else if(options!=null){
+                            var data=options.Clone();
+                            data.Clips.Add(Engine.Probe(inputs[i],ct));
+                            if(data.Target>0)data.Plan(data.Target);
+                            Engine.Deliver(data,outputs[i],false,ct,x=>pr((i+x)/inputs.Length*(pack?.92:1)));
+                        }else Engine.ConvertOne(inputs[i],outputs[i],ct);
+                    }catch(Exception ex){ct.ThrowIfCancellationRequested();lock(errors)errors.Add(Path.GetFileName(inputs[i])+"  "+ex.Message);}
+                    pr((double)Interlocked.Increment(ref completed)/inputs.Length*(pack?.92:1));
+                });
+                if(pack&&completed>errors.Count){
+                    Engine.ZipFiles(outputs.Where(File.Exists),archive,ct,outputs.Count==1&&options!=null?options.Target:0);
+                    pr(1);
+                }
+            }finally{if(pack)Directory.Delete(work,true);}
         },()=>{
-            T("status").Text="已转换 "+(completed-errors.Count)+" 个文件  ·  "+Path.GetDirectoryName(outputs[0]);
+            T("status").Text=errors.Count==0?"":("已转换 "+(completed-errors.Count)+" 个文件");
             if(errors.Count>0)MessageBox.Show(win,string.Join("\n",errors.Take(5)),"转换失败");
         });
     }
-    async void Export(){
+    static readonly int[] Frames={12,24,30,60,90,120};
+    static string Mb(long bytes){return (bytes/1e6).ToString("0.00",Engine.Inv)+"M";}
+    bool Flag(string name){return Check(name).IsChecked==true;}
+    void SetFrame(int fps){
+        int index=Array.IndexOf(Frames,fps);
+        Get<TextBox>("customFps").Text=fps.ToString();
+        C("fps").SelectedIndex=index<0?6:index;
+    }
+    void UpdateEstimate(){
+        if(updating)return;
+        bool movie=C("format").SelectedIndex==0,original=C("format").SelectedIndex==2;
+        Get<TextBox>("customFps").Visibility=C("fps").SelectedIndex==6&&!original?Visibility.Visible:Visibility.Collapsed;
+        Get<StackPanel>("parameters").Visibility=original?Visibility.Collapsed:Visibility.Visible;
+        Get<DockPanel>("ratePanel").Visibility=movie?Visibility.Visible:Visibility.Collapsed;
+        B("plan").IsEnabled=Active!=null;
+        B("plan").Content=project.Target>0?"目标 "+Mb(project.Target)+(Flag("separate")?" / 个":""):"按大小自适应";
+        var hint=T("estimate");hint.Text="";hint.Foreground=ColorOf("#A4ABC1");
         if(Active==null)return;
-        try{ReadOptions();}catch(Exception ex){Error(ex);return;}
-        bool gif=C("format").SelectedIndex==1;
-        var d=new SaveFileDialog{FileName="剪辑_"+DateTime.Now.ToString("yyyyMMdd_HHmmss"),Filter=gif?"GIF|*.gif":"MP4|*.mp4"};
-        if(d.ShowDialog(win)!=true)return;
-        var data=project.Clone();string path=SelectedPath(d.FileName,gif?".gif":".mp4");if(path==null)return;
-        await Work("正在导出  ·  "+path,(ct,progress)=>Engine.Export(data,path,ct,progress),()=>T("status").Text="已导出  ·  "+path);
+        try{
+            if(!original)ReadOptions();
+            bool separate=Flag("separate")||original;
+            int count=separate?project.Clips.Count:1;
+            var sizes=Enumerable.Range(0,Math.Min(3,count)).Select(i=>original?new FileInfo(project.Clips[i].FileName).Length:
+                separate?project.Part(i).Estimate:project.Estimate).ToArray();
+            hint.Text="预计 "+string.Join("、",sizes.Select(Mb))+(count>sizes.Length?"……":"");
+            if(!original&&project.Target>0&&sizes.Any(n=>n>project.Target)){
+                hint.Inlines.Add(new System.Windows.Documents.Run("（部分超过目标）"){Foreground=ColorOf("#FF7886")});
+            }
+        }catch(Exception){hint.Text="请检查导出参数";}
+    }
+    static long ParseMb(TextBox box){
+        double value;
+        if(!double.TryParse(box.Text.Trim().TrimEnd('m','M','b','B'),NumberStyles.Float,Engine.Inv,out value)||!(value>=.001&&value<=1000000))throw new IOException("请输入有效大小（M）");
+        return (long)Math.Round(value*1e6);
+    }
+    void PickPlan(){
+        if(Active==null)return;ReadOptions();
+        var p=Flag("separate")?project.Part(0):project.Clone();
+        string[] names={"省空间","一般","清晰","极致","自定义","解除限制"};
+        for(int i=0;i<4;i++){
+            long bytes=p.Suggest(i);var model=p.Clone();model.Plan(bytes,i);
+            var clip=model.Clips[0];double k=model.Bound/(double)Math.Min(clip.OutW,clip.OutH);
+            int w=(int)Math.Round(clip.OutW*k),h=(int)Math.Round(clip.OutH*k);
+            if(!model.AsGif){w&=~1;h&=~1;}
+            names[i]+="   "+w+"×"+h+"（预计 "+Mb((long)(bytes*.9))+"～"+Mb(bytes)+"）";
+        }
+        var form=Form();var type=Choice(form,Flag("separate")?"每个文件":"成片大小",names,project.Target==0?1:4);
+        var value=new TextBox{Text=project.Target>0?Short(project.Target/1e6):"2.5",Margin=new Thickness(0,8,0,0),Padding=new Thickness(6),ToolTip="目标大小（M）"};
+        Action toggle=()=>value.Visibility=type.SelectedIndex==4?Visibility.Visible:Visibility.Collapsed;
+        type.SelectionChanged+=(s,e)=>toggle();toggle();form.Children.Add(value);
+        Dialog("按大小自适应",form,()=>{
+            int i=type.SelectedIndex;
+            if(i==5){project.Target=0;project.OriginalTier=false;Get<TextBox>("mbps").Text="";C("size").SelectedIndex=0;UpdateEstimate();return;}
+            p.Plan(i==4?ParseMb(value):p.Suggest(i),i);
+            updating=true;
+            try{
+                project.Target=p.Target;project.Edge=p.Edge;project.OriginalTier=p.OriginalTier;
+                C("size").ItemsSource=new[]{"原始尺寸","720p","1080p","1440p","2160p",p.Edge+"p"};
+                C("size").SelectedIndex=5;SetFrame(p.Frequency);
+                Get<TextBox>("mbps").Text=p.AsGif?"":Short(p.Bitrate/1e6);
+            }finally{updating=false;}
+            dirty=true;UpdateEstimate();
+        }).ShowDialog();
+    }
+    static string Unused(string folder,string stem,string extension){
+        string file=Path.Combine(folder,stem+extension);int n=1;
+        while(File.Exists(file)||Directory.Exists(file))file=Path.Combine(folder,stem+"_"+(n++)+extension);
+        return file;
+    }
+    static void Original(string file,string name,CancellationToken ct){
+        Engine.Atomic(name,tmp=>{
+            using(var src=File.OpenRead(file))using(var dest=File.Create(tmp)){
+                var buffer=new byte[131072];int n;
+                while((n=src.Read(buffer,0,buffer.Length))>0){ct.ThrowIfCancellationRequested();dest.Write(buffer,0,n);}
+            }
+        });
+    }
+    async void PdfFiles(string[] paths){
+        try{
+            var first=await Task.Run(()=>Documents.PdfInfo(paths[0]));
+            if(closing)return;
+            var form=Form();var list=new[]{"省空间","一般","清晰","极致","自定义"};
+            for(int i=0;i<4;i++){
+                long size=first.Preset(i);double k=first.Scale(size);
+                list[i]+="   "+Math.Round(first.W*k)+"×"+Math.Round(first.H*k)+"（预计 "+Mb((long)(size*(first.Vector?1:.9)))+"～"+Mb(size)+"）";
+            }
+            var tier=Choice(form,"按大小自适应  ·  "+paths.Length+" 个 PDF",list,1);
+            var amount=new TextBox{Visibility=Visibility.Collapsed,Text="2.5",Padding=new Thickness(6),ToolTip="每份 PDF 的大小上限（M）；原文件较小时直接保留"};
+            tier.SelectionChanged+=(s,e)=>amount.Visibility=tier.SelectedIndex==4?Visibility.Visible:Visibility.Collapsed;
+            form.Children.Add(amount);
+            var pack=new CheckBox{Content="ZIP 压缩",IsChecked=Flag("zip"),Margin=new Thickness(0,10,0,0)};form.Children.Add(pack);
+            int grade=0;long budget=0;
+            if(Dialog("压缩 PDF",form,()=>{grade=tier.SelectedIndex;if(grade==4)budget=ParseMb(amount);}).ShowDialog()!=true)return;
+            bool zip=pack.IsChecked==true;
+            var d=new SaveFileDialog{Title="保存压缩结果",Filter=zip?"ZIP|*.zip":"PDF|*.pdf",FileName=Path.GetFileNameWithoutExtension(paths[0])+"_压缩"};
+            if(d.ShowDialog(win)!=true)return;
+            string dest=SelectedPath(d.FileName,zip?".zip":".pdf");
+            if(dest==null||paths.Contains(dest,StringComparer.OrdinalIgnoreCase))return;
+            string folder=Path.GetDirectoryName(dest);long total=0;
+            await Work("压缩 PDF",(ct,pr)=>{
+                string work=Path.Combine(Path.GetTempPath(),"fc-pdf-"+Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(work);var files=new List<string>();
+                try{
+                    for(int i=0;i<paths.Length;i++){
+                        string output=!zip&&paths.Length==1?dest:Unused(zip?work:folder,Path.GetFileNameWithoutExtension(paths[i])+"_压缩",".pdf");
+                        ct.ThrowIfCancellationRequested();
+                        var profile=i==0?first:Documents.PdfInfo(paths[i]);
+                        long n=grade==4?budget:profile.Preset(grade);
+                        Documents.CompressPdf(paths[i],output,profile.Edge(n),new[]{13,8,5,3,6}[grade],n,ct,profile.Scan);
+                        files.Add(output);total+=new FileInfo(output).Length;pr((i+1d)/paths.Length);
+                    }
+                    if(zip){Engine.ZipFiles(files,dest,ct,paths.Length==1?budget:0);total=new FileInfo(dest).Length;}
+                }finally{Directory.Delete(work,true);}
+            },()=>T("status").Text="已导出 "+paths.Length+" 份 PDF · "+Mb(total)+"  ·  "+folder);
+        }catch(Exception e){Error(e);}
+    }
+    async void Export(){
+        if(Active==null||job!=null)return;
+        try{
+            bool original=C("format").SelectedIndex==2,zip=Flag("zip"),split=Flag("separate")||original;
+            if(!original)ReadOptions();
+            var data=project.Clone();string ext=original?Path.GetExtension(data.Clips[0].FileName):data.AsGif?".gif":".mp4";
+            string suffix=zip?".zip":ext;
+            var d=new SaveFileDialog{FileName="导出_"+DateTime.Now.ToString("yyyyMMdd_HHmmss"),
+                Title=split&&!zip?"选择保存位置，逐个保留文件名":"导出",Filter=suffix.TrimStart('.').ToUpperInvariant()+"|*"+suffix};
+            if(d.ShowDialog(win)!=true)return;
+            string path=SelectedPath(d.FileName,suffix);if(path==null||project.Tracks.Any(x=>Same(x.File,path)))return;
+            int count=split?data.Clips.Count:1;long actual=0;bool smaller=false;var outputSizes=new List<long>();
+            await Work("正在导出",(ct,pr)=>{
+                if(count==1&&!original){
+                    Engine.Deliver(data,path,zip,ct,pr);actual=new FileInfo(path).Length;smaller=actual<data.Target*.9;return;
+                }
+                var outputs=new List<string>();
+                string work=Path.Combine(Path.GetTempPath(),"fc-batch-"+Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(work);
+                try{
+                    for(int i=0;i<count;i++){
+                        ct.ThrowIfCancellationRequested();
+                        string file=data.Clips[i].FileName;
+                        string dest=!zip&&count==1?path:Unused(zip?work:Path.GetDirectoryName(path),Path.GetFileNameWithoutExtension(file),original?Path.GetExtension(file):ext);
+                        if(original)Original(file,dest,ct);
+                        else Engine.Deliver(data.Part(i),dest,false,ct,x=>pr((i+x)/count));
+                        outputs.Add(dest);long bytes=new FileInfo(dest).Length;actual+=bytes;if(outputSizes.Count<3)outputSizes.Add(bytes);
+                        if(!original&&bytes<data.Target*.9)smaller=true;
+                        pr((i+1d)/count);
+                    }
+                    if(zip){Engine.ZipFiles(outputs,path,ct,!original&&count==1?data.Target:0);actual=new FileInfo(path).Length;}
+                }finally{Directory.Delete(work,true);}
+            },()=>{
+                T("estimate").Text="实际 "+(split&&!zip&&outputSizes.Count>0?string.Join("、",outputSizes.Select(Mb))+(count>outputSizes.Count?"……":""):Mb(actual));
+                T("status").Text=split&&!zip?"":("已导出 · "+Mb(actual)+(smaller?" · 低于目标的 90%":"")+"  ·  "+path);
+            });
+        }catch(Exception e){Error(e);}
     }
     async void Snapshot(){
         if(Active==null)return;Pause();
@@ -1690,7 +2627,8 @@ sealed class Studio {
         B("undo").IsEnabled=undo.Count>0;B("redo").IsEnabled=redo.Count>0;
         foreach(string n in "copy delete split play prev next rotate mirror trim uncrop crop save".Split(' '))B(n).IsEnabled=has;
         B("export").IsEnabled=B("frame").IsEnabled=has&&job==null;
-        B("reverse").IsEnabled=has&&!c.Photo;S("volume").IsEnabled=has&&c.Audio;
+        B("reverse").IsEnabled=has&&!c.Photo;S("volume").IsEnabled=has&&c.Audio&&!c.Detached;
+        B("detach").IsEnabled=has&&c.Audio&&!c.Detached&&job==null;
         B("captions").IsEnabled=B("pip").IsEnabled=B("poster").IsEnabled=has&&job==null;
         S("temp").Value=project.Temperature;S("temp").IsEnabled=has;T("tempText").Text="色温 "+project.Temperature;
         B("reverse").Content=has&&c.Reverse?"正放":"倒放";B("trim").Content=has&&c.Photo?"时长":"截取";
@@ -1698,7 +2636,7 @@ sealed class Studio {
         C("rate").IsEnabled=has;C("rate").SelectedIndex=has?Array.IndexOf(Rates,c.Rate):4;
         var start=Get<TextBox>("start");start.IsEnabled=has&&!c.Photo;start.Text=has?Short(c.Start):"";
         Get<TextBox>("length").Text=has?Short(c.Duration):"";
-        updating=false;
+        updating=false;UpdateEstimate();
     }
     Rectangle cursor,dropLine;
     readonly TranslateTransform markerShift=new TranslateTransform();
@@ -1707,15 +2645,29 @@ sealed class Studio {
     void EditTransition(int index){
         if(index<0||index+1>=project.Clips.Count)return;Pause();var c=project.Clips[index];
         var pane=new StackPanel{Margin=new Thickness(18)};
-        var types=new ComboBox{ItemsSource=new[]{"无","淡黑","淡白","闪白"},SelectedIndex=c.Transition,Margin=new Thickness(0,0,0,10)};
+        var kinds=new[]{0,1,3,4,5,6,7,8,9,10,11};
+        string[] labels={"无","淡黑","闪白","横向擦除","圆形开合","左滑","右滑","推进","拉远","叠加","旋动卡片"};
+        int chosen=c.Transition==2?3:c.Transition;
+        var types=new StackPanel{Margin=new Thickness(0,0,0,10)};
+        var keys=new List<Button>();
+        Action highlight=()=>{for(int i=0;i<keys.Count;i++)keys[i].Background=ColorOf(kinds[i]==chosen?"#594DB5":"#30323C");};
+        for(int row=0;row<3;row++){
+            var line=new System.Windows.Controls.Primitives.UniformGrid{Rows=1,Columns=row==0?3:4};
+            for(int i=row==0?0:row==1?3:7;i<(row==0?3:row==1?7:11);i++){
+                int kind=kinds[i];var key=new Button{Content=labels[i],Padding=new Thickness(3,7,3,7),Margin=new Thickness(2)};
+                key.Click+=(s,e)=>{chosen=kind;highlight();};keys.Add(key);line.Children.Add(key);
+            }
+            types.Children.Add(line);
+        }
+        highlight();
         var seconds=new TextBox{Text=Short(c.TransitionSeconds),Margin=new Thickness(0,5,0,10)};
         pane.Children.Add(types);pane.Children.Add(new TextBlock{Text="转场时长（秒，0.10–3.00）"});pane.Children.Add(seconds);
-        pane.Children.Add(new TextBlock{Text="两段各占一半，过短的片段自动缩短转场。",TextWrapping=TextWrapping.Wrap});
+
         var buttons=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,14,0,0)};
         var ok=new Button{Content="确定",Width=80,IsDefault=true};var cancel=new Button{Content="取消",Width=80,IsCancel=true,Margin=new Thickness(8,0,0,0)};
         buttons.Children.Add(ok);buttons.Children.Add(cancel);pane.Children.Add(buttons);
         var dialog=new Window{Title="片段转场",Owner=win,Width=360,SizeToContent=SizeToContent.Height,Content=pane,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner};
-        ok.Click+=(o,e)=>{double value;if(types.SelectedIndex==0)value=.5;else if(!double.TryParse(seconds.Text,NumberStyles.Float,Engine.Inv,out value)||!(value>=.1&&value<=3)){MessageBox.Show(dialog,"请输入 0.10–3.00 秒");return;}Remember();c.Transition=types.SelectedIndex;c.TransitionSeconds=value;dialog.DialogResult=true;};
+        ok.Click+=(o,e)=>{double value;if(chosen==0)value=.5;else if(!double.TryParse(seconds.Text,NumberStyles.Float,Engine.Inv,out value)||!(value>=.1&&value<=3)){MessageBox.Show(dialog,"请输入 0.10–3.00 秒");return;}Remember();c.Transition=chosen;c.TransitionSeconds=value;dialog.DialogResult=true;};
         if(dialog.ShowDialog()==true){Draw();Display();}
     }
     void Draw(){
@@ -1724,8 +2676,8 @@ sealed class Studio {
         int count=project.Clips.Count;pixels=new double[count+1];
         double width=Math.Max(250,scroll.ActualWidth-2)*S("zoom").Value;
         double remaining=Math.Max(0,width-count*68);
-        for(int i=0;i<count;i++)pixels[i+1]=pixels[i]+68+remaining*project.Clips[i].Duration/Total;
-        track.Width=Math.Max(width,pixels[count]+1);
+        for(int i=0;i<count;i++)pixels[i+1]=pixels[i]+68+remaining*project.Clips[i].Duration/VideoTotal;
+        track.Width=Math.Max(width,count==0?0:TimePixel(Total)+1);
         for(int i=0;i<count;i++){
             Clip c=project.Clips[i];double x=pixels[i],w=pixels[i+1]-x;
             var label=new TextBlock{Text=Time(starts[i]),FontSize=10,FontFamily=new FontFamily("Consolas"),Foreground=ColorOf("#B2B5C4")};
@@ -1746,11 +2698,7 @@ sealed class Studio {
         // Draw all time ranges as two geometry paths instead of creating a
         // visual for each lyric or subtitle in a long recording.
         if(count>0&&(project.Pip!=null||project.Titles.Count>0)){
-            Func<double,double> px=time=>{
-                if(time<=0)return 0;if(time>=Total)return pixels[count];
-                int i=Array.BinarySearch(starts,time);if(i<0)i=~i-1;
-                return pixels[i]+(time-starts[i])/project.Clips[i].Duration*(pixels[i+1]-pixels[i]);
-            };
+            Func<double,double> px=time=>TimePixel(Limit(time,0,Total));
             var lines=new StreamGeometry();
             using(var ctx=lines.Open())foreach(var t in project.Titles){
                 if(t.Start>=Total)break;
@@ -1760,24 +2708,60 @@ sealed class Studio {
             lines.Freeze();track.Children.Add(new System.Windows.Shapes.Path{Data=lines,Stroke=ColorOf("#F8D670"),StrokeThickness=2,IsHitTestVisible=false});
             if(project.Pip!=null)track.Children.Add(new Line{X1=px(project.Pip.Start),X2=px(project.Pip.End),Y1=76,Y2=76,Stroke=ColorOf("#85E1CC"),StrokeThickness=2,IsHitTestVisible=false});
         }
-        cursor=new Rectangle{Fill=Brushes.White,Width=2,Height=77,IsHitTestVisible=false,RenderTransform=markerShift};
+        DrawAudio();
+        cursor=new Rectangle{Fill=Brushes.White,Width=2,Height=track.Height,IsHitTestVisible=false,RenderTransform=markerShift};
         dropLine=new Rectangle{Fill=ColorOf("#88E1CC"),Width=4,Height=77,IsHitTestVisible=false,Visibility=Visibility.Hidden};
         track.Children.Add(cursor);track.Children.Add(dropLine);Display();
     }
+    Clip heldClip;
+    BitmapSource heldFrame;
+    int heldWarm,heldSharp;
+    async void PrepareEdge(Clip before){
+        if(before==heldClip&&heldWarm==project.Temperature&&heldSharp==project.Sharpness)return;
+        heldClip=before;heldFrame=null;heldWarm=project.Temperature;heldSharp=project.Sharpness;
+        var preview=new Project{Temperature=heldWarm,Sharpness=heldSharp,Clips={before.Clone()}};
+        preview.Clips[0].Transition=0;
+        try{
+            var edge=await Task.Run(()=>Engine.Cover(preview,Math.Max(0,before.Duration-1.1/(before.Fps*before.Rate)),null,CancellationToken.None));
+            if(!closing&&heldClip==before){heldFrame=ReadPhoto(edge);Display();}
+        }catch(Exception){/* Preview may be interrupted by a source change. */}
+    }
     void Display(){
+        if(playing&&project.Tracks.Count>0)TrackSound();
         DisplayLayers();
         T("clock").Text=Time(Global)+" / "+Time(Total);
         var overlay=Get<Rectangle>("transitionOverlay");
-        if(Active==null||cropping)overlay.Opacity=0;
+        if(Active==null||cropping||InTail)overlay.Opacity=0;
         else{var c=Active;BoundaryEffect.Resolve(project.Clips,current,c);int kind;
             overlay.Opacity=BoundaryEffect.Opacity(c,position,out kind);
-            if(overlay.Opacity>0){overlay.Fill=kind==1?Brushes.Black:Brushes.White;
+            if(kind>=6)PrepareEdge(project.Clips[current-1]);
+            else if(c.Outgoing>=6&&position>=c.Duration-1)PrepareEdge(c);
+            if(overlay.Opacity>0){overlay.Fill=kind==1||kind>=4?Brushes.Black:Brushes.White;
+            bool incoming=position<c.InSeconds;overlay.Clip=null;
             c=project.Clips[0];
             double scale=Math.Max(.00001,Math.Min((stage.ActualWidth-18)/c.OutW,(stage.ActualHeight-18)/c.OutH));
-            overlay.Width=c.OutW*scale;overlay.Height=c.OutH*scale;Canvas.SetLeft(overlay,(stage.ActualWidth-overlay.Width)/2);Canvas.SetTop(overlay,(stage.ActualHeight-overlay.Height)/2);}
+            overlay.Width=c.OutW*scale;overlay.Height=c.OutH*scale;
+            if(kind>=6){
+                double u=1-overlay.Opacity,t=u*u*(3-2*u),k=kind==8?1+.65*t:kind==9?1-.58*t:kind==11?1-.68*t:1;
+                if(heldFrame==null)overlay.Opacity=0;
+                else{
+                    var transform=new TransformGroup();
+                    transform.Children.Add(new ScaleTransform(k,k,overlay.Width/2,overlay.Height/2));
+                    if(kind==11)transform.Children.Add(new RotateTransform(72*t,overlay.Width/2,overlay.Height/2));
+                    if(kind==6||kind==7)transform.Children.Add(new TranslateTransform((kind==6?-1:1)*overlay.Width*t,0));
+                    overlay.Fill=new ImageBrush(heldFrame){Stretch=Stretch.Uniform,Transform=transform};
+                    overlay.Opacity=kind==6||kind==7?1:1-t;
+                }
+            }else if(kind>=4){
+                double a=overlay.Opacity;a=a*a*(3-2*a);overlay.Opacity=1;
+                double w=overlay.Width,h=overlay.Height,r=.5*Math.Sqrt(w*w+h*h)*(1-a);
+                if(kind==4)overlay.Clip=new RectangleGeometry(new Rect(incoming?w*(1-a):0,0,w*a,h));
+                else overlay.Clip=new CombinedGeometry(GeometryCombineMode.Exclude,new RectangleGeometry(new Rect(0,0,w,h)),new EllipseGeometry(new Point(w/2,h/2),r,r));
+            }
+            Canvas.SetLeft(overlay,(stage.ActualWidth-overlay.Width)/2);Canvas.SetTop(overlay,(stage.ActualHeight-overlay.Height)/2);}
         }
         if(Active==null||current+1>=pixels.Length||cursor==null)return;
-        double x=pixels[current]+position/Active.Duration*(pixels[current+1]-pixels[current]);
+        double x=TimePixel(Global);
         markerShift.X=Math.Min(track.Width-2,x);
         if(!track.IsMouseCaptured&&(x<scroll.HorizontalOffset||x>=scroll.HorizontalOffset+scroll.ViewportWidth-2))
             scroll.ScrollToHorizontalOffset(Math.Max(0,x-scroll.ViewportWidth*.2));
@@ -1789,7 +2773,7 @@ sealed class Studio {
             if(current>=0&&current<cells.Count)cells[current].BorderBrush=plain;
             current=index;cells[index].BorderBrush=accent;cropping=false;Check("all").IsChecked=false;Inspector();
         }
-        position=Limit(at,0,Active.Duration);Display();
+        position=Limit(at,0,current==project.Clips.Count-1?Total-starts[current]:Active.Duration);Display();
         if(drag){if(!seekTimer.IsEnabled)seekTimer.Start();}
         else{seekTimer.Stop();Preview(true);}
     }
@@ -1804,14 +2788,16 @@ sealed class Studio {
         var hold=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(360)};
         Func<double,int> index=x=>{int i=Array.BinarySearch(pixels,x);return Math.Min(project.Clips.Count-1,Math.Max(0,i<0?~i-1:i));};
         Action<double,bool> scrub=(x,moving)=>{
-            int i=index(x);if(i>=0)Locate(i,project.Clips[i].Duration*(x-pixels[i])/(pixels[i+1]-pixels[i]),moving);
+            int i=index(x);if(i>=0)Locate(i,AtPixel(x)-starts[i],moving);
         };
-        Action reorder=()=>{hold.Stop();if(from<0||from>=cells.Count)return;sort=true;cells[from].Opacity=.45;track.Cursor=Cursors.SizeWE;};
+        Func<Caption> selectedTitle=()=>down.Y>=68&&down.Y<=78?project.Titles.FirstOrDefault(t=>t.Start<=Global&&t.End>Global):null;
+        Action reorder=()=>{hold.Stop();var title=selectedTitle();if(title!=null){track.ReleaseMouseCapture();EditText(title);return;}if(from<0||from>=cells.Count)return;sort=true;cells[from].Opacity=.45;track.Cursor=Cursors.SizeWE;};
         hold.Tick+=(s,e)=>reorder();
         track.MouseLeftButtonDown+=(s,e)=>{
-            if(Active==null)return;
+            if(Active==null||e.Handled)return;
             Pause();down=e.GetPosition(track);from=to=index(down.X);track.CaptureMouse();sort=false;
-            if(Keyboard.Modifiers==ModifierKeys.Shift)reorder();else{scrub(down.X,true);hold.Start();}
+            if(Keyboard.Modifiers==ModifierKeys.Shift)reorder();else{scrub(down.X,true);var title=selectedTitle();
+                if(e.ClickCount>=2&&title!=null){track.ReleaseMouseCapture();EditText(title);return;}hold.Start();}
         };
         track.MouseMove+=(s,e)=>{
             if(!track.IsMouseCaptured||Active==null)return;
@@ -1967,6 +2953,7 @@ sealed class Studio {
     void Preview(bool seek){
         StopFrames();var c=Active;media.Visibility=c==null?Visibility.Hidden:Visibility.Visible;
         if(c==null){player.Pause();still.Source=null;return;}
+        if(InTail){player.Pause();media.Visibility=still.Visibility=Visibility.Hidden;return;}
         LayoutImage();
         if(Native&&project.Temperature==0&&(playing||project.Sharpness==0)){
             bool fresh=!Same(source,c.FileName);
@@ -2058,7 +3045,7 @@ sealed class Studio {
         bg.Play();
     }
     void Pause(){
-        if(!playing)return;playing=false;ticker.Stop();watch.Stop();player.Pause();bg.Pause();pipPlayer.Pause();StopFrames();B("play").Content="播放";
+        CloseTracks();if(!playing)return;playing=false;ticker.Stop();watch.Stop();player.Pause();bg.Pause();pipPlayer.Pause();StopFrames();B("play").Content="播放";
     }
     void Toggle(){
         if(Active==null)return;
@@ -2069,6 +3056,10 @@ sealed class Studio {
     }
     void Tick(){
         if(!playing||Active==null)return;
+        if(InTail){
+            position=Math.Min(Total-starts[current],playStart+watch.Elapsed.TotalSeconds);
+            if(Global>=Total-.0005)Pause();Display();return;
+        }
         if(!Native&&!Active.Photo&&!watch.IsRunning)return;
         double now=Native?(player.Position.TotalSeconds-Active.Start)/Active.Rate:playStart+watch.Elapsed.TotalSeconds;
         position=Limit(now,0,Active.Duration);
@@ -2076,7 +3067,12 @@ sealed class Studio {
     }
     void Advance(){
         if(!playing||Active==null)return;
-        if(current+1>=project.Clips.Count){position=Active.Duration;Pause();Display();return;}
+        if(current+1>=project.Clips.Count){
+            if(Total>VideoTotal){
+                playStart=position=Active.Duration;watch.Restart();Preview(true);Display();return;
+            }
+            position=Active.Duration;Pause();Display();return;
+        }
         var c=Active;bool native=Native;
         cells[current].BorderBrush=plain;current++;cells[current].BorderBrush=accent;
         bool seamless=native&&Native&&Same(c.FileName,Active.FileName)&&Math.Abs(c.Start+c.Length-Active.Start)<.0001;
