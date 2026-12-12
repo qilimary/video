@@ -21,6 +21,15 @@ SOURCES = {
 
 本次仅需更新根目录 android_project.py，沿用原工作流和图标。
 
+## v8.2 构建 34
+
+- 新导入音乐默认裁到视频长度，选中音频后可拖动左右边缘恢复或缩短源音频；MP4 超出视频的音乐以黑屏补尾。
+- 重叠音频分块混音；音频选中和换序后定位修正。
+
+## v8.2 构建 33
+
+- 修复音轨长片段换序后超出视频的片段被隐藏的问题；共享时间轴可滚动至音频末尾，超出视频部分可选中、分割、移动和调整，输出时长仍由视频决定。
+
 ## v8.2 构建 32
 
 - 独立片段音量和轨道选择，声音设置可保存或取消；音轨长按换序、更明显的波形及紧凑布局；撤销重做提示。
@@ -183,7 +192,7 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 32
+        versionCode 34
         versionName '8.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -1258,7 +1267,22 @@ final class AudioPipeline {
         }
         return next;
     }
-    static long musicLength(List<MusicClip> clips){return clips.isEmpty()?0:clips.get(clips.size()-1).end();}
+    static long musicLength(List<MusicClip> clips){long end=0;for(MusicClip c:clips)end=Math.max(end,c.end());return end;}
+    static MusicClip trimMusic(MusicClip c,boolean left,long delta,long sourceDuration,long earliest){
+        long min=Math.min(10000,c.to-c.from);
+        if(left){
+            long from=Math.max(0,Math.min(c.to-min,c.from+Math.round(delta*c.speed)));
+            from=Math.max(from,c.from+Math.round((earliest-c.at)*c.speed));
+            from=Math.min(c.to-min,from);
+            long at=Math.max(earliest,c.at+Math.round((from-c.from)/c.speed));
+            return new MusicClip(at,from,c.to,c.speed,c.pitch,c.gain);
+        }
+        long to=Math.max(c.from+min,Math.min(sourceDuration,c.to+Math.round(delta*c.speed)));
+        return new MusicClip(c.at,c.from,to,c.speed,c.pitch,c.gain);
+    }
+    static boolean overlaps(List<MusicClip> clips){long end=0;for(MusicClip c:clips){if(c.at<end)return true;end=Math.max(end,c.end());}return false;}
+    static long initialMusicEnd(long from,long sourceDuration,long videoDuration){return Math.min(sourceDuration,from+Math.max(1,videoDuration));}
+    static long outputLength(long videoDuration,List<MusicClip> clips){return Math.max(videoDuration,musicLength(clips));}
     static final class Settings {
         final List<MusicClip> musicClips;
         final Uri music;
@@ -1396,8 +1420,33 @@ final class AudioPipeline {
                     }
                 }
             }
+            boolean overlap=background&&overlaps(settings.musicClips);
             if(background) {
-                if(settings.musicClips.isEmpty()){
+                if(overlap){
+                    long limit=Math.min(targetFrames,Math.max(1,Math.round(musicLength(settings.musicClips)*RATE/1e6)));
+                    try(RandomAccessFile out=new RandomAccessFile(music,"rw")){
+                        out.setLength(limit*4);byte[] a=new byte[32768],b=new byte[a.length];
+                        for(MusicClip clip:settings.musicClips){
+                            check.check();long at=Math.round(clip.at*RATE/1e6),frames=Math.min(limit,Math.round(clip.end()*RATE/1e6))-at;
+                            float gain=clip.volumeOr(settings.musicVolume);if(frames<=0||gain==0)continue;
+                            File raw=temp(c,".pcm"),edited=temp(c,".pcm");
+                            try{
+                                long sourceEnd=Math.min(clip.to,clip.from+Math.round(frames*1e6/RATE*clip.speed));
+                                long bytes=Math.max(1,Math.round((sourceEnd-clip.from)*RATE/1e6))*4;
+                                if(bytes>MAX_PCM_BYTES)throw new IOException("音乐片段过长");
+                                ensureSpace(c,bytes+frames*4);decode(c,settings.music,clip.from,sourceEnd,raw,false,check);
+                                try(RandomAccessFile padded=new RandomAccessFile(raw,"rw")){padded.setLength(bytes);}
+                                File input=raw;if(clip.speed!=1||clip.pitch!=1){speed(raw,edited,false,clip.speed,clip.pitch,check);input=edited;}
+                                try(RandomAccessFile in=new RandomAccessFile(input,"r")){
+                                    long done=0;while(done<frames){check.check();int n=(int)Math.min(a.length,(frames-done)*4);long pos=(at+done)*4;
+                                        out.seek(pos);out.readFully(a,0,n);readLoop(in,b,n,false);
+                                        PcmMath.mixRange(a,b,0,n,1,gain,0,n/4,0,0);out.seek(pos);out.write(a,0,n);done+=n/4;
+                                    }
+                                }
+                            }finally{raw.delete();edited.delete();}
+                        }
+                    }
+                }else if(settings.musicClips.isEmpty()){
                     long start=Math.round(settings.musicStart*1e6);
                     decode(c,settings.music,start,start+durationUs,music,false,check);
                     if(music.length()==0)throw new IOException("背景音乐起点之后没有可用声音");
@@ -1435,7 +1484,7 @@ final class AudioPipeline {
             if(!originalReady)try(RandomAccessFile a=new RandomAccessFile(original,"r");RandomAccessFile b=new RandomAccessFile(music,"r");OutputStream out=new BufferedOutputStream(new FileOutputStream(mixed),65536)) {
                 byte[] x=new byte[32768],y=new byte[32768];long done=0;
                 Gains ga=Gains.original(segments,settings.originalVolume,a.length()/4,originals&&loops>1);
-                Gains gb=Gains.music(settings.musicClips,settings.musicVolume,b.length()/4,settings.loopMusic);
+                Gains gb=Gains.music(overlap?Collections.emptyList():settings.musicClips,overlap?1:settings.musicVolume,b.length()/4,settings.loopMusic);
                 while(done<targetFrames) {
                     check.check();int bytes=(int)Math.min(x.length,(targetFrames-done)*4);
                     readLoop(a,x,bytes,originals&&loops>1);
@@ -2003,6 +2052,10 @@ final class EditorTimelineView extends View {
         float next=Math.max(0,Math.min(limit(),scroll+Math.max(-7*unit,Math.min(7*unit,velocity*.29f))));
         if(next==scroll)return false;scroll=next;invalidate();return true;
     }
+    void companionScrollBy(float delta){
+        float next=Math.max(0,Math.min(limit(),scroll+delta));
+        if(next!=scroll){scroll=next;invalidate();}
+    }
     private CaptionTrack captions=CaptionTrack.EMPTY;
     void subtitles(CaptionTrack track){captions=track;invalidate();}
 
@@ -2022,6 +2075,11 @@ final class EditorTimelineView extends View {
         cancelGesture();
         scale=geometry;clipNames=labels;
         layoutTrack();
+    }
+    void setCompanionEnd(long end){
+        if(scale.companionEnd(end)){
+            zoom=scale.zoom();scroll=Math.max(0,Math.min(limit(),scroll));invalidate();
+        }
     }
     boolean isScrubbing(){return mode==SCRUB;}
     boolean touching(){return mode!=IDLE;}
@@ -2307,6 +2365,36 @@ final class EditorVideoPlayer extends FrameLayout {
     private float speed=1,pitch=1,previewVolume=1,previewMusicVolume=.5f;
     private java.util.List<AudioPipeline.MusicClip> previewMusicClips=java.util.Collections.emptyList();
     private AudioPipeline.MusicClip playingMusicClip;
+    private boolean tailMusic,previewOverlap;
+    private final java.util.IdentityHashMap<AudioPipeline.MusicClip,ExoPlayer> overlapPlayers=new java.util.IdentityHashMap<>();
+    private void clearOverlap(){for(ExoPlayer p:overlapPlayers.values())try{p.release();}catch(RuntimeException ignored){}overlapPlayers.clear();}
+    private void syncOverlap(long time,AudioPipeline.MusicClip primary,boolean force){
+        if(!previewOverlap||backgrounded||!(logicalPlaying||tailMusic)){if(!overlapPlayers.isEmpty())clearOverlap();return;}
+        for(java.util.Iterator<java.util.Map.Entry<AudioPipeline.MusicClip,ExoPlayer>> it=overlapPlayers.entrySet().iterator();it.hasNext();){
+            java.util.Map.Entry<AudioPipeline.MusicClip,ExoPlayer> e=it.next();AudioPipeline.MusicClip c=e.getKey();
+            if(c==primary||time<c.at||time>=c.end()){try{e.getValue().release();}catch(RuntimeException ignored){}it.remove();}
+        }
+        for(AudioPipeline.MusicClip c:previewMusicClips){
+            if(c==primary||time<c.at||time>=c.end()||c.volumeOr(previewMusicVolume)==0)continue;
+            ExoPlayer p=overlapPlayers.get(c);boolean fresh=p==null;
+            if(fresh){if(overlapPlayers.size()>=2)continue;
+                try{Context ctx=getContext().getApplicationContext();p=new ExoPlayer.Builder(ctx,new DefaultRenderersFactory(ctx).setEnableDecoderFallback(true))
+                        .setLoadControl(new DefaultLoadControl.Builder().setBufferDurationsMs(1000,5000,250,500).build()).build();
+                    overlapPlayers.put(c,p);
+                    p.setTrackSelectionParameters(p.getTrackSelectionParameters().buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_VIDEO,true).setTrackTypeDisabled(C.TRACK_TYPE_TEXT,true).setTrackTypeDisabled(C.TRACK_TYPE_IMAGE,true).build());
+                    p.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),false);
+                    p.setHandleAudioBecomingNoisy(true);p.setMediaItem(MediaItem.fromUri(previewMusicUri));p.prepare();
+                }catch(RuntimeException e){ExoPlayer failed=overlapPlayers.remove(c);if(failed!=null)try{failed.release();}catch(RuntimeException ignored){}continue;}
+            }
+            try{long target=(c.from+Math.round((time-c.at)*c.speed))/1000;
+                PlaybackParameters params=p.getPlaybackParameters();if(params.speed!=(float)c.speed||params.pitch!=(float)c.pitch)p.setPlaybackParameters(new PlaybackParameters((float)c.speed,(float)c.pitch));
+                p.setVolume(Math.min(1f,c.volumeOr(previewMusicVolume))*fadeGain());
+                if(fresh||force||Math.abs(p.getCurrentPosition()-target)>350)p.seekTo(target);
+                if(!p.getPlayWhenReady())p.setPlayWhenReady(true);
+            }catch(RuntimeException e){overlapPlayers.remove(c);try{p.release();}catch(RuntimeException ignored){}}
+        }
+    }
+    void setTailMusic(boolean enabled){tailMusic=enabled;syncMusic(true);}
     private boolean previewMusicLoop=true;
     private long previewMusicStartMs,previewFadeInMs,previewFadeOutMs,mixPositionMs,mixDurationMs,musicGeneration;
     private OnCompletionListener completion;
@@ -2374,7 +2462,7 @@ final class EditorVideoPlayer extends FrameLayout {
     }
     void setBackgroundMusic(Uri music, float volume, boolean loop,
                             double startSeconds, double fadeInSeconds, double fadeOutSeconds, java.util.List<AudioPipeline.MusicClip> clips) {
-        previewMusicClips=clips;playingMusicClip=null;
+        clearOverlap();previewMusicClips=clips;previewOverlap=AudioPipeline.overlaps(clips);playingMusicClip=null;
         boolean reuse=music!=null&&music.equals(previewMusicUri)&&musicPlayer!=null&&AudioPipeline.musicAudible(clips,volume);
         previewMusicUri = music;
         previewMusicVolume = Math.max(0f, volume);
@@ -2467,6 +2555,7 @@ final class EditorVideoPlayer extends FrameLayout {
                         player.setPlaybackParameters(new PlaybackParameters((float)found.speed,(float)found.pitch));
                 }
                 if(found!=playingMusicClip){forceSeek=audible;playingMusicClip=found;}
+                if(previewOverlap)syncOverlap(time,found,forceSeek);
             }else if(player.getPlaybackParameters().speed!=1||player.getPlaybackParameters().pitch!=1){
                 player.setPlaybackParameters(new PlaybackParameters(1,1));
             }
@@ -2474,14 +2563,14 @@ final class EditorVideoPlayer extends FrameLayout {
             player.setVolume(audible ? Math.min(1f,playingMusicClip==null?previewMusicVolume:playingMusicClip.volumeOr(previewMusicVolume)) * fadeGain : 0f);
             long drift = Math.abs(player.getCurrentPosition() - target);
             if (audible && (forceSeek || drift > (logicalPlaying?350L:80L))) player.seekTo(target);
-            if(player.getPlayWhenReady()!=(logicalPlaying&&audible))player.setPlayWhenReady(logicalPlaying&&audible);
+            if(player.getPlayWhenReady()!=((logicalPlaying||tailMusic)&&audible))player.setPlayWhenReady((logicalPlaying||tailMusic)&&audible);
         } catch (RuntimeException error) {
             releaseMusic();
         }
     }
 
     private void releaseMusic() {
-        musicGeneration++;
+        clearOverlap();musicGeneration++;
         ExoPlayer old = musicPlayer;
         musicPlayer = null;
         if (old != null) { try { old.release(); } catch (RuntimeException ignored) { } }
@@ -2734,7 +2823,7 @@ final class EditorVideoPlayer extends FrameLayout {
         if(!logicalPlaying)return;
         baseUs=positionUs();logicalPlaying=false;removeCallbacks(ticker);
         if(video!=null)video.pause();
-        if(musicPlayer!=null)musicPlayer.pause();
+        if(musicPlayer!=null)musicPlayer.pause();clearOverlap();
         if(!nativePath)requestFrame(baseUs,true);
     }
     private void finish(){
@@ -2746,7 +2835,7 @@ final class EditorVideoPlayer extends FrameLayout {
         // Adjacent windows of the same video can keep decoding without a pause or a seek.
         if(!logicalPlaying){
             if(video!=null)video.pause();
-            if(musicPlayer!=null)musicPlayer.pause();
+            if(musicPlayer!=null&&!tailMusic){musicPlayer.pause();clearOverlap();}
         }
     }
     private final Runnable ticker=new Runnable(){
@@ -4815,6 +4904,7 @@ public class MainActivity extends Activity {
                     VideoTimeline timeline=buildVideoTimeline(items);
                     for(int i=0;i<items.size();i++)seconds+=(timeline.endsUs.get(i)-timeline.startsUs.get(i))/1e6/items.get(i).speed;
                     seconds*=loops;
+                    if(format>=4&&format<=6)seconds=Math.max(seconds,AudioPipeline.musicLength(musicClips)/1e6);
                     width=timeline.infos.get(0).orientedWidth();height=timeline.infos.get(0).orientedHeight();
                     if(format==3 && projectInset==null && projectTitles.empty() && items.size()==1 && originalGif(first,edits,resolution,reverseMode,autoTiming)){
                         final String exact=width+"×"+height+" · 保留原帧和色表 · "+String.format(Locale.CHINA,"%.2f 秒",seconds);
@@ -5217,6 +5307,10 @@ public class MainActivity extends Activity {
         final EditorTimelineView timeline=new EditorTimelineView(MainActivity.this);
         final MusicRail musicRail=new MusicRail();
         int musicSelected=-1;boolean musicExpanded;
+        long musicTailCursor=-1,tailBase,tailClock;boolean tailPlaying;
+        final View tailBlack=new View(MainActivity.this);
+        long projectEnd(){return AudioPipeline.outputLength(total(),musicClips);}
+        long editCursor(){return musicTailCursor>=0?musicTailCursor:cursor();}
         final ExecutorService waveExecutor=Executors.newSingleThreadExecutor();
         final android.util.LruCache<String,AudioWaveform> waveCache=new android.util.LruCache<>(4);
         Future<?> waveJob;String waveKey;AudioWaveform waveform;int waveGeneration;
@@ -5285,7 +5379,7 @@ public class MainActivity extends Activity {
             final boolean expandedMusic=musicExpanded;
             History(String action){this.action=action;}
             final List<SelectedItem> items=new ArrayList<>(clips);
-            final long position=cursor();
+            final long position=editCursor();
             final AnimationEdits visual=lastVisual;
             final byte[] art=cover;
             final CaptionTrack words=titles;
@@ -5474,6 +5568,7 @@ public class MainActivity extends Activity {
             preview.addView(player,new FrameLayout.LayoutParams(-1,-1));
             preview.addView(insetLayer,new FrameLayout.LayoutParams(-1,-1));
             preview.addView(subtitles,new FrameLayout.LayoutParams(-1,-1));
+            tailBlack.setBackgroundColor(Color.BLACK);tailBlack.setVisibility(View.GONE);preview.addView(tailBlack,new FrameLayout.LayoutParams(-1,-1));
             coverPhoto.setBackgroundColor(0xFF101014);
             coverPhoto.setScaleType(ImageView.ScaleType.FIT_CENTER);
             coverPhoto.setVisibility(View.GONE);
@@ -5536,11 +5631,11 @@ public class MainActivity extends Activity {
             activeEditorDialog=dialog;
             dialog.show();sizeEditor();
             pauseEditorPreview=()->{timeline.cancelGesture();pause();if(stopTransitionPreview!=null)stopTransitionPreview.run();player.suspendPreview();insetLayer.suspend();};
-            refreshEditorAudio=this::audio;
+            refreshEditorAudio=()->{audio();if(index>=0)showPosition(cursor());};
             player.setOnCompletionListener(p->{
                 if(closed || index<0)return;
                 if(index+1<clips.size())seek(starts[index+1],true);
-                else {showPosition(total());setPlay(false);}
+                else if(projectEnd()>total()){startTail(total());}else {showPosition(total());setPlay(false);}
             });
             timeline.setListener(new EditorTimelineView.Listener(){
                 public void pause(){MovieEditor.this.pause();}
@@ -5563,7 +5658,7 @@ public class MainActivity extends Activity {
         void audio(){
             player.setPreviewVolume(index>=0&&index<clips.size()?clips.get(index).volumeOr(originalVolume):originalVolume);
             player.setBackgroundMusic(backgroundMusic,musicVolume,musicLoop,musicStartSeconds,audioFadeInSeconds,audioFadeOutSeconds,musicClips);
-            refreshMusicRail();
+            refreshMusicRail();if(musicTailCursor>projectEnd())musicTailCursor=projectEnd()>total()?projectEnd():-1;
         }
         void close(){
             closed=true;
@@ -5587,10 +5682,11 @@ public class MainActivity extends Activity {
         }
         void clearMusicSelection(){
             if(musicSelected<0&&!musicExpanded)return;
-            musicSelected=-1;musicExpanded=false;refreshMusicRail();speedScope(false);if(index>=0)timeline.setPosition(cursor(),index);
+            musicSelected=-1;musicExpanded=false;refreshMusicRail();speedScope(false);if(index>=0)showPosition(cursor());
         }
         boolean musicSelected(){return musicSelected>=0&&musicSelected<musicClips.size();}
         void refreshMusicRail(){
+            timeline.setCompanionEnd(AudioPipeline.musicLength(musicClips));
             requestWave();
             musicRail.setVisibility(backgroundMusic==null||musicClips.isEmpty()?View.GONE:View.VISIBLE);
             ViewGroup.LayoutParams lp=musicRail.getLayoutParams();
@@ -5600,19 +5696,27 @@ public class MainActivity extends Activity {
         }
         void updateMusic(List<AudioPipeline.MusicClip> next,int selected){
             musicClips=java.util.Collections.unmodifiableList(new ArrayList<>(next));musicSelected=selected;
-            if(next.isEmpty()){backgroundMusic=null;musicTitle="";musicDurationUs=0;musicExpanded=false;}
-            musicLoop=false;audio();syncSpeed();if(index>=0)showPosition(cursor());
+            if(next.isEmpty()){backgroundMusic=null;musicTitle="";musicDurationUs=0;musicExpanded=false;musicTailCursor=-1;}
+            else if(musicTailCursor>=0&&musicSelected()){
+                AudioPipeline.MusicClip chosen=next.get(musicSelected);
+                musicTailCursor=Math.max(chosen.at,Math.min(chosen.end()-1,musicTailCursor));
+            }
+            musicLoop=false;audio();syncSpeed();if(index>=0){
+                if(musicSelected()){AudioPipeline.MusicClip chosen=next.get(musicSelected);long pos=editCursor();seekMusic(Math.max(chosen.at,Math.min(chosen.end()-1,pos)));}
+                else {musicTailCursor=-1;showPosition(cursor());}
+            }
         }
         void splitMusic(){
             if(!musicSelected())return;
-            AudioPipeline.MusicClip clip=musicClips.get(musicSelected);long at=cursor();
+            AudioPipeline.MusicClip clip=musicClips.get(musicSelected);long at=editCursor();
             if(at-clip.at<10000||clip.end()-at<10000){toast("请将播放头移到音频片段中间");return;}
             long cut=clip.from+Math.round((at-clip.at)*clip.speed);
             if(cut<=clip.from||cut>=clip.to)return;
             checkpoint("音频分割");ArrayList<AudioPipeline.MusicClip> next=new ArrayList<>(musicClips);
             next.set(musicSelected,new AudioPipeline.MusicClip(clip.at,clip.from,cut,clip.speed,clip.pitch,clip.gain));
-            next.add(musicSelected+1,new AudioPipeline.MusicClip(next.get(musicSelected).end(),cut,clip.to,clip.speed,clip.pitch,clip.gain));
-            updateMusic(next,musicSelected+1);
+            AudioPipeline.MusicClip second=new AudioPipeline.MusicClip(next.get(musicSelected).end(),cut,clip.to,clip.speed,clip.pitch,clip.gain);
+            next.add(musicSelected+1,second);next.sort(java.util.Comparator.comparingLong(c->c.at));
+            updateMusic(next,next.indexOf(second));
         }
         void changeMusicRate(double speed,double pitch){
             if(!musicSelected())return;
@@ -5622,22 +5726,33 @@ public class MainActivity extends Activity {
             if(!changed)return;
             checkpoint(Double.isNaN(speed)?"音频变调":"音频变速");ArrayList<AudioPipeline.MusicClip> next=new ArrayList<>(musicClips);
             for(int i=first;i<last;i++){AudioPipeline.MusicClip c=next.get(i);next.set(i,c.rate(Double.isNaN(speed)?c.speed:speed,Double.isNaN(pitch)?c.pitch:pitch));}
-            for(int i=first+1;i<next.size();i++){
-                AudioPipeline.MusicClip item=next.get(i);long before=next.get(i-1).end();
-                if(item.at<before)next.set(i,item.move(before));
+            if(!Double.isNaN(speed))for(int i=first+1;i<next.size();i++){
+                AudioPipeline.MusicClip item=next.get(i),prev=next.get(i-1);
+                long gap=musicClips.get(i).at-musicClips.get(i-1).end();
+                if(item.at<prev.end()+gap)next.set(i,item.move(Math.max(prev.at,prev.end()+gap)));
             }
             updateMusic(next,musicSelected);
         }
         final class MusicRail extends View {
             final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
-            float down,downY,finger;long anchor,originalAt,dragAt;int grabbed=-1,dropSlot=-1;boolean moving,multi,reordering;
+            float down,downY,finger;long anchor,originalAt,dragAt;int grabbed=-1,dropSlot=-1,trimEdge=0;boolean moving,multi,reordering,panning;
+            AudioPipeline.MusicClip trimmed;
+            void adjustEdge(long time){
+                AudioPipeline.MusicClip old=musicClips.get(grabbed);
+                long earliest=grabbed==0?0:musicClips.get(grabbed-1).at;
+                trimmed=AudioPipeline.trimMusic(old,trimEdge<0,time-anchor,musicDurationUs,earliest);moving=true;invalidate();
+            }
+            void clearEdge(){trimEdge=0;trimmed=null;timeline.setCompanionEnd(AudioPipeline.musicLength(musicClips));}
+            int hit(long time){if(musicSelected()&&time>=musicClips.get(musicSelected).at&&time<musicClips.get(musicSelected).end())return musicSelected;
+                for(int i=musicClips.size()-1;i>=0;i--)if(time>=musicClips.get(i).at&&time<musicClips.get(i).end())return i;return -1;}
+
             final Runnable hold=()->{if(grabbed>=0&&!multi){reordering=true;moving=true;dropSlot=grabbed;performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);invalidate();}};
             final Runnable pan=new Runnable(){public void run(){
-                if(reordering&&!multi&&timeline.companionPan(finger)){findDrop(timeline.screenTime(finger));invalidate();postOnAnimation(this);}
+                if((reordering||trimEdge!=0)&&!multi&&timeline.companionPan(finger)){if(trimEdge!=0)adjustEdge(timeline.screenTime(finger));else findDrop(timeline.screenTime(finger));invalidate();postOnAnimation(this);}
             }};
             void findDrop(long at){
                 dropSlot=grabbed;
-                if(at>=anchor){for(int i=grabbed+1;i<musicClips.size();i++){AudioPipeline.MusicClip other=musicClips.get(i);if(at>=other.at+Math.min(other.length(),Math.max(1,total()-other.at))/2)dropSlot=i;}}
+                if(at>=anchor){for(int i=grabbed+1;i<musicClips.size();i++){AudioPipeline.MusicClip other=musicClips.get(i);if(at>=other.at+other.length()/2)dropSlot=i;}}
                 else for(int i=grabbed-1;i>=0;i--){AudioPipeline.MusicClip other=musicClips.get(i);if(at<=other.at+other.length()/2)dropSlot=i;}
             }
             @Override protected void onDetachedFromWindow(){removeCallbacks(hold);removeCallbacks(pan);super.onDetachedFromWindow();}
@@ -5646,10 +5761,10 @@ public class MainActivity extends Activity {
             @Override protected void onDraw(Canvas c){
                 if(index<0||musicClips.isEmpty())return;
                 float h=getHeight(),pad=dp(10);c.save();c.clipRect(pad,0,getWidth()-pad,h);
-                for(int i=0;i<musicClips.size();i++){
-                    AudioPipeline.MusicClip clip=musicClips.get(i);long at=moving&&!reordering&&grabbed==i?dragAt:clip.at;
-                    if(at>=total())continue;
-                    float x=timeline.screenX(at),r=timeline.screenX(Math.min(total(),at+clip.length()));
+                for(int pass=0;pass<musicClips.size();pass++){
+                    int i=pass;if(musicSelected()){if(pass==musicClips.size()-1)i=musicSelected;else if(pass>=musicSelected)i=pass+1;}
+                    AudioPipeline.MusicClip clip=trimmed!=null&&grabbed==i?trimmed:musicClips.get(i);long at=moving&&!reordering&&trimEdge==0&&grabbed==i?dragAt:clip.at;
+                    float x=timeline.screenX(at),r=timeline.screenX(at+clip.length());
                     if(r<=pad||x>=getWidth()-pad)continue;
                     float left=x+1,right=Math.max(x+2,r-1);
                     bounds.set(left,dp(2),right,h-dp(2));
@@ -5673,18 +5788,28 @@ public class MainActivity extends Activity {
                         c.drawText(clip.label,Math.max(pad,left)+dp(5),h-dp(4),paint);}
                     c.restore();
                     if(selected){paint.setColor(0xFFBAB5FF);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));
-                        c.drawRoundRect(bounds,dp(4),dp(4),paint);paint.setStyle(Paint.Style.FILL);}
+                        c.drawRoundRect(bounds,dp(4),dp(4),paint);paint.setStyle(Paint.Style.FILL);
+                        if(musicExpanded){paint.setColor(0xFFBAB5FF);float hw=Math.min(dp(7),Math.max(1,(right-left)/3));
+                            c.drawRoundRect(left,dp(5),left+hw,h-dp(5),dp(2),dp(2),paint);
+                            c.drawRoundRect(right-hw,dp(5),right,h-dp(5),dp(2),dp(2),paint);}}
+                }
+                if(AudioPipeline.musicLength(musicClips)>total()){
+                    float end=timeline.screenX(total());
+                    if(end>=pad&&end<=getWidth()-pad){
+                        paint.setColor(0x99FFFFFF);paint.setStrokeWidth(dp(1));
+                        for(float y=0;y<h;y+=dp(6))c.drawLine(end,y,end,Math.min(h,y+dp(3)),paint);
+                    }
                 }
                 if(reordering&&dropSlot>=0&&dropSlot!=grabbed){
                     AudioPipeline.MusicClip drop=musicClips.get(dropSlot);float marker=timeline.screenX(dropSlot>grabbed?drop.end():drop.at);
                     paint.setColor(0xFFC0BAFF);c.drawRect(marker-dp(2),0,marker+dp(2),h,paint);
                 }
-                paint.setColor(0xFFEEEEEE);float x=timeline.screenX(cursor());c.drawRect(x-dp(1),0,x+dp(1),h,paint);c.restore();
+                paint.setColor(0xFFEEEEEE);float x=timeline.screenX(editCursor());c.drawRect(x-dp(1),0,x+dp(1),h,paint);c.restore();
             }
             @Override public boolean onTouchEvent(MotionEvent e){
                 if(index<0||loading||editingInset||editingTitle||choosingCover||musicClips.isEmpty())return false;
                 int action=e.getActionMasked();
-                if(action==MotionEvent.ACTION_POINTER_DOWN){removeCallbacks(pan);removeCallbacks(hold);multi=true;moving=false;reordering=false;invalidate();}
+                if(action==MotionEvent.ACTION_POINTER_DOWN){removeCallbacks(pan);removeCallbacks(hold);clearEdge();multi=true;moving=false;reordering=false;panning=false;invalidate();}
                 if(multi){
                     timeline.companionPinch(e);
                     if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){multi=false;grabbed=-1;moving=false;getParent().requestDisallowInterceptTouchEvent(false);}
@@ -5693,33 +5818,54 @@ public class MainActivity extends Activity {
                 long at=timeline.screenTime(e.getX());
                 switch(action){
                     case MotionEvent.ACTION_DOWN:
-                        pause();getParent().requestDisallowInterceptTouchEvent(true);finger=down=e.getX();downY=e.getY();anchor=at;grabbed=-1;moving=false;multi=false;reordering=false;dropSlot=-1;
-                        for(int i=0;i<musicClips.size();i++)if(at>=musicClips.get(i).at&&at<musicClips.get(i).end()){grabbed=i;break;}
-                        if(grabbed>=0){originalAt=musicClips.get(grabbed).at;dragAt=originalAt;postDelayed(hold,android.view.ViewConfiguration.getLongPressTimeout());}
+                        pause();getParent().requestDisallowInterceptTouchEvent(true);finger=down=e.getX();downY=e.getY();anchor=at;grabbed=-1;moving=false;multi=false;reordering=false;panning=false;dropSlot=-1;
+                        grabbed=hit(at);trimEdge=0;trimmed=null;
+                        if(musicExpanded&&musicSelected()){
+                            AudioPipeline.MusicClip chosen=musicClips.get(musicSelected);
+                            float l=timeline.screenX(chosen.at),rr=timeline.screenX(chosen.end()),zone=Math.min(dp(11),Math.max(dp(3),(rr-l)/3));
+                            if(Math.abs(down-l)<=zone||Math.abs(down-rr)<=zone){
+                                grabbed=musicSelected;trimEdge=Math.abs(down-l)<Math.abs(down-rr)?-1:1;
+                                if(trimEdge>0)timeline.setCompanionEnd(Math.max(AudioPipeline.musicLength(musicClips),chosen.at+Math.round((musicDurationUs-chosen.from)/chosen.speed)));
+                            }
+                        }
+                        if(grabbed>=0){originalAt=musicClips.get(grabbed).at;dragAt=originalAt;if(trimEdge==0)postDelayed(hold,android.view.ViewConfiguration.getLongPressTimeout());}
                         return true;
                     case MotionEvent.ACTION_MOVE:
+                        if(trimEdge!=0){if(Math.abs(e.getX()-down)>dp(3)||moving){finger=e.getX();adjustEdge(at);removeCallbacks(pan);postOnAnimation(pan);}return true;}
                         if(reordering){
                             finger=e.getX();findDrop(at);removeCallbacks(pan);postOnAnimation(pan);invalidate();return true;
                         }
                         if(Math.hypot(e.getX()-down,e.getY()-downY)>dp(8))removeCallbacks(hold);
+                        // A swipe on a collapsed rail or empty space scrolls both tracks.
+                        if(!moving&&(panning||((!musicExpanded||grabbed<0)&&Math.abs(e.getX()-down)>dp(8)&&Math.abs(e.getX()-down)>Math.abs(e.getY()-downY)))){
+                            panning=true;timeline.companionScrollBy(finger-e.getX());finger=e.getX();return true;
+                        }
                         if(grabbed>=0&&musicExpanded&&Math.abs(e.getX()-down)>dp(8)&&Math.abs(e.getX()-down)>Math.abs(e.getY()-downY))moving=true;
-                        if(moving){long min=grabbed==0?0:musicClips.get(grabbed-1).end();
-                            long max=Math.max(min,total()-10000);
-                            if(grabbed+1<musicClips.size())max=Math.max(min,Math.min(max,musicClips.get(grabbed+1).at-musicClips.get(grabbed).length()));
+                        if(moving){long min=grabbed==0?0:musicClips.get(grabbed-1).at;
+                            long max=Math.max(min,Math.max(originalAt,Math.max(total(),AudioPipeline.musicLength(musicClips))-musicClips.get(grabbed).length()));
+                            if(grabbed+1<musicClips.size())max=Math.max(min,Math.min(max,musicClips.get(grabbed+1).at));
                             dragAt=Math.max(min,Math.min(max,originalAt+at-anchor));invalidate();}
                         return true;
                     case MotionEvent.ACTION_UP:
                         removeCallbacks(pan);removeCallbacks(hold);getParent().requestDisallowInterceptTouchEvent(false);
-                        if(!moving&&Math.hypot(e.getX()-down,e.getY()-downY)>dp(8)){grabbed=-1;invalidate();return true;}
+                        if(trimEdge!=0){
+                            AudioPipeline.MusicClip old=musicClips.get(grabbed),nextClip=trimmed;
+                            int slot=grabbed;clearEdge();moving=false;
+                            if(nextClip!=null&&(old.from!=nextClip.from||old.to!=nextClip.to||old.at!=nextClip.at)){
+                                checkpoint("音频裁剪");ArrayList<AudioPipeline.MusicClip> next=new ArrayList<>(musicClips);next.set(slot,nextClip);updateMusic(next,slot);seekMusic(nextClip.at);
+                            }else refreshMusicRail();invalidate();return true;
+                        }
+                        if(panning||(!moving&&Math.hypot(e.getX()-down,e.getY()-downY)>dp(8))){panning=false;grabbed=-1;invalidate();return true;}
                         if(grabbed<0)return true;
-                        musicExpanded=true;musicSelected=grabbed;speedScope(false);timeline.setPosition(cursor(),-1);
+                        musicExpanded=true;musicSelected=grabbed;speedScope(false);
+                        if(reordering)findDrop(at);
                         if(reordering&&dropSlot>=0&&dropSlot!=grabbed){
                             checkpoint("音频换序");List<AudioPipeline.MusicClip> next=AudioPipeline.reorderMusic(musicClips,grabbed,dropSlot);
-                            updateMusic(next,dropSlot);seek(Math.min(total(),next.get(dropSlot).at),false);
-                        }else if(!reordering&&moving&&dragAt!=originalAt){checkpoint("音频移动");ArrayList<AudioPipeline.MusicClip> next=new ArrayList<>(musicClips);next.set(grabbed,next.get(grabbed).move(dragAt));updateMusic(next,grabbed);seek(Math.min(total(),dragAt),false);}
-                        else{seek(at,false);refreshMusicRail();syncSpeed();}
+                            updateMusic(next,dropSlot);seekMusic(next.get(dropSlot).at);
+                        }else if(!reordering&&moving&&dragAt!=originalAt){checkpoint("音频移动");ArrayList<AudioPipeline.MusicClip> next=new ArrayList<>(musicClips);next.set(grabbed,next.get(grabbed).move(dragAt));updateMusic(next,grabbed);seekMusic(dragAt);}
+                        else{seekMusic(at);refreshMusicRail();syncSpeed();}
                         moving=false;reordering=false;invalidate();performClick();return true;
-                    case MotionEvent.ACTION_CANCEL: removeCallbacks(pan);removeCallbacks(hold);getParent().requestDisallowInterceptTouchEvent(false);moving=false;reordering=false;grabbed=-1;invalidate();return true;
+                    case MotionEvent.ACTION_CANCEL: removeCallbacks(pan);removeCallbacks(hold);clearEdge();getParent().requestDisallowInterceptTouchEvent(false);moving=false;reordering=false;panning=false;grabbed=-1;invalidate();return true;
                 }return true;
             }
             @Override public boolean performClick(){super.performClick();return true;}
@@ -6415,14 +6561,16 @@ public class MainActivity extends Activity {
         }
         void showPosition(long us){
             if(index<0)return;
+            long editTime=musicTailCursor>=0?musicTailCursor:us;
+            tailBlack.setVisibility(musicTailCursor>=0&&projectEnd()>total()?View.VISIBLE:View.GONE);
             if(musicSelected()&&!musicRail.moving){
                 AudioPipeline.MusicClip current=musicClips.get(musicSelected);
-                if(us<current.at||us>=current.end())for(int i=0;i<musicClips.size();i++){
+                if(editTime<current.at||editTime>=current.end())for(int i=0;i<musicClips.size();i++){
                     AudioPipeline.MusicClip c=musicClips.get(i);
-                    if(us>=c.at&&us<c.end()){musicSelected=i;syncSpeed();break;}
+                    if(editTime>=c.at&&editTime<c.end()){musicSelected=i;syncSpeed();break;}
                 }
             }
-            timeline.setPosition(us,musicSelected()?-1:index);
+            timeline.setPosition(editTime,musicSelected()?-1:index);
             player.setPreviewVolume(clips.get(index).volumeOr(originalVolume));
             if(!editingInset)insetLayer.sync(lastVisual.cropMode==AnimationEdits.CROP_CUSTOM&&panel==1&&!expanded?null:inset,
                     Math.min(us,total()-1),outputRatio,player.isPlaying(),timeline.isScrubbing());
@@ -6433,14 +6581,15 @@ public class MainActivity extends Activity {
             double b=out==0?0:BoundaryEffect.half(clips.get(slot).transitionSeconds,span,(starts[slot+2]-starts[slot+1])/1e6);
             transitionColor=BoundaryEffect.color(in,out,a,b,span,pos);
             player.setTransition(transitionColor);
-            long cs=(us+5000)/10000;
-            if(cs!=lastClock||total()!=lastTotal){
-                if(total()!=lastTotal)totalText=shortTime(total());
-                clock.setText(shortTime(us)+" / "+totalText);
-                lastClock=cs;lastTotal=total();
+            long clockEnd=projectEnd();
+            long cs=(editTime+5000)/10000;
+            if(cs!=lastClock||clockEnd!=lastTotal){
+                if(clockEnd!=lastTotal)totalText=shortTime(clockEnd);
+                clock.setText(shortTime(editTime)+" / "+totalText);
+                lastClock=cs;lastTotal=clockEnd;
             }
-            player.setBackgroundTimelinePosition((int)Math.min(Integer.MAX_VALUE,us/1000),
-                    (int)Math.min(Integer.MAX_VALUE,total()/1000));
+            player.setBackgroundTimelinePosition((int)Math.min(Integer.MAX_VALUE,editTime/1000),
+                    (int)Math.min(Integer.MAX_VALUE,clockEnd/1000));
         }
         String shortTime(long us){
             long cs=(us+5000)/10000;
@@ -6462,11 +6611,16 @@ public class MainActivity extends Activity {
         final Runnable tick=new Runnable(){
             @Override public void run(){
                 if(closed||index<0)return;
+                if(tailPlaying){
+                    musicTailCursor=Math.min(projectEnd(),tailBase+(android.os.SystemClock.elapsedRealtime()-tailClock)*1000);
+                    showPosition(total());if(musicTailCursor>=projectEnd()){tailPlaying=false;player.setTailMusic(false);setPlay(false);}else handler.postDelayed(this,33);return;
+                }
                 showPosition(cursor());
                 if(player.isPlaying())handler.postDelayed(this,33);else setPlay(false);
             }
         };
         void pause(){
+            if(tailPlaying){tailPlaying=false;player.setTailMusic(false);}
             if(player.isPlaying()){
                 player.pause();
                 if(index>=0&&index<clips.size()&&starts.length==clips.size()+1)showPosition(cursor());
@@ -6474,9 +6628,14 @@ public class MainActivity extends Activity {
             insetLayer.pause();
             setPlay(false);
         }
+        void startTail(long at){
+            musicTailCursor=Math.max(total(),Math.min(projectEnd(),at));tailBase=musicTailCursor;tailClock=android.os.SystemClock.elapsedRealtime();tailPlaying=true;
+            showPosition(total());player.setTailMusic(true);setPlay(true);
+        }
         void playPause(){
-            if(player.isPlaying()){pause();return;}
-            if(cursor()>=total()-1000)seek(0,true);
+            if(player.isPlaying()||tailPlaying){pause();return;}
+            if(editCursor()>=projectEnd()-1000){musicTailCursor=-1;seek(0,true);}
+            else if(musicTailCursor>=0||cursor()>=total()-1000)startTail(editCursor());
             else {player.start();setPlay(true);}
         }
         String[] clipLabels(){
@@ -6500,6 +6659,7 @@ public class MainActivity extends Activity {
             for(int i=0;i<clips.size();i++)starts[i+1]=starts[i]+clips.get(i).durationUs();
             updateAspect();timeline.subtitles(titles);
             scale=new TimelineScale(starts);
+            scale.companionEnd(AudioPipeline.musicLength(musicClips));
             timeline.setClips(scale,clipLabels());
             available(back,!undo.isEmpty());available(forward,!redo.isEmpty());
             available(remove,musicSelected()||clips.size()>1);
@@ -6512,9 +6672,18 @@ public class MainActivity extends Activity {
                         item.sourceFormat==SourceFormat.GIF,item.reversed,Math.max(item.info.width,item.info.height)));
             }
             refreshTrack();
-            seek(Math.max(0,Math.min(us,total())),false);
+            if(musicSelected())seekMusic(us);else seek(us,false);
+        }
+        void seekMusic(long us){
+            long at=Math.max(0,Math.min(us,Math.max(0,AudioPipeline.musicLength(musicClips)-1)));
+            musicTailCursor=at>=total()&&projectEnd()>total()?at:-1;
+            seekVideo(Math.min(at,total()),false);
         }
         void seek(long us,boolean playing){
+            long at=Math.max(0,Math.min(us,projectEnd()));musicTailCursor=at>=total()&&projectEnd()>total()?at:-1;
+            seekVideo(Math.min(at,total()),playing&&musicTailCursor<0);if(playing&&musicTailCursor>=0)startTail(at);
+        }
+        void seekVideo(long us,boolean playing){
             if(choosingCover){
                 if(readingCover||coverCandidate!=null)useTimeline();
                 playing=false;
@@ -6549,7 +6718,7 @@ public class MainActivity extends Activity {
             pause();History history=from.pop();to.push(new History(history.action));
             clips.clear();clips.addAll(history.items);cover=history.art;titles=history.words;inset=history.pip;
             musicClips=history.music;backgroundMusic=history.musicUri;musicTitle=history.musicName;musicDurationUs=history.musicDuration;musicLoop=history.loop;musicStartSeconds=history.musicStart;audioFadeInSeconds=history.fadeIn;audioFadeOutSeconds=history.fadeOut;originalVolume=history.originalGain;musicVolume=history.musicGain;
-            index=-1;musicSelected=history.musicSelection;musicExpanded=history.expandedMusic&&musicSelected();
+            index=-1;musicTailCursor=-1;musicSelected=history.musicSelection;musicExpanded=history.expandedMusic&&musicSelected();
             audio();restoreVisual(history.visual);rebuild(history.position);
             historyNotice((from==undo?"撤回":"重做")+history.action);
         }
@@ -7082,11 +7251,13 @@ public class MainActivity extends Activity {
         VideoCodecSpec codec=videoCodecSpec(format);
         segments=PacketExport.join(segments);
         File video=cacheFile(".mp4");
-        boolean keep=segments.size()==1&&exportTitles.empty()&&exportInset==null&&runningSettings!=null&&runningSettings.automaticTiming
+        long videoUs=0;for(AudioPipeline.Segment segment:segments)videoUs+=Math.round((segment.endUs-segment.startUs)/segment.speed);
+        long endUs=AudioPipeline.outputLength(videoUs*loops,exportAudioSettings.musicClips);
+        boolean keep=endUs<=videoUs*loops&&segments.size()==1&&exportTitles.empty()&&exportInset==null&&runningSettings!=null&&runningSettings.automaticTiming
                 &&PacketExport.eligible(segments.get(0),edits,codec.mime,size[0],size[1],fps,loops,bitrate)
                 &&PacketExport.video(this,segments.get(0),video,this::checkCancelled,this::updateProgress);
         if(!keep)VideoExporter.export(this,segments,edits,video,size[0],size[1],fps,loops,bitrate,
-                codec.mime,codec.label,this::checkCancelled,(v,m)->updateProgress(v*7/10,m),exportTitles,exportInset);
+                codec.mime,codec.label,this::checkCancelled,(v,m)->updateProgress(v*7/10,m),exportTitles,exportInset,endUs);
         return attachVideoAudio(new ConversionResult(video,"video/mp4",safeBaseName(items.get(0).name)+"_edited.mp4"),segments,loops);
     }
 
@@ -7103,7 +7274,7 @@ public class MainActivity extends Activity {
         final MovieEditor editor=movieEditor;
         final boolean audioFocus=editor!=null&&editor.musicSelected();
         int selected=editor==null?-1:audioFocus?editor.musicSelected:editor.index;
-        if(audioFocus){selected=-1;long position=editor.cursor();for(int i=0;i<musicClips.size();i++){AudioPipeline.MusicClip c=musicClips.get(i);if(position>=c.at&&position<c.end()){selected=i;break;}}}
+        if(audioFocus){long position=editor.editCursor();AudioPipeline.MusicClip chosen=musicClips.get(selected);if(position<chosen.at||position>=chosen.end()){selected=-1;for(int i=musicClips.size()-1;i>=0;i--){AudioPipeline.MusicClip c=musicClips.get(i);if(position>=c.at&&position<c.end()){selected=i;break;}}}}
         final int target=selected;
         final float base=audioFocus?musicVolume:originalVolume;
         final float current=target<0?base:audioFocus?musicClips.get(target).volumeOr(base):editor.clips.get(target).volumeOr(base);
@@ -7170,7 +7341,8 @@ public class MainActivity extends Activity {
             else if(rebuild||musicClips.isEmpty()){
                 long from=Math.max(0,Math.min(Math.max(0,musicDurationUs-10000),Math.round(newStart*1e6)));
                 musicStartSeconds=from/1e6;
-                musicClips=musicDurationUs>from?java.util.Collections.singletonList(new AudioPipeline.MusicClip(0,from,musicDurationUs,1,1)):java.util.Collections.emptyList();
+                long end=editor!=null&&editor.total()>0?AudioPipeline.initialMusicEnd(from,musicDurationUs,editor.total()):musicDurationUs;
+                musicClips=end>from?java.util.Collections.singletonList(new AudioPipeline.MusicClip(0,from,end,1,1)):java.util.Collections.emptyList();
             }
             if(rebuild&&movieEditor!=null)movieEditor.clearMusicSelection();
         };
@@ -14014,15 +14186,22 @@ final class VideoExporter {
                        File output,int width,int height,int requestedFps,int loops,
                        int bitrate,String mime,String label,AudioPipeline.Check check,
                        AudioPipeline.Progress progress,CaptionTrack titles,Inset inset)throws Exception {
+        export(context,segments,edits,output,width,height,requestedFps,loops,bitrate,mime,label,check,progress,titles,inset,0);
+    }
+    static void export(Context context,List<AudioPipeline.Segment> segments,AnimationEdits edits,
+                       File output,int width,int height,int requestedFps,int loops,
+                       int bitrate,String mime,String label,AudioPipeline.Check check,
+                       AudioPipeline.Progress progress,CaptionTrack titles,Inset inset,long endUs)throws Exception {
         double passDuration=0;
         for(AudioPipeline.Segment s:segments)passDuration+=(s.endUs-s.startUs)/1e6/s.speed;
         if(passDuration<=0)throw new IOException("没有保留的片段");
         double duration=passDuration*loops;
         if(!Double.isFinite(duration)||loops<1||requestedFps<1)throw new IOException("导出时长或帧率无效");
         long nominal=Math.round(duration*requestedFps);
-        long total=Math.max((long)segments.size()*loops,nominal);
+        long videoFrames=Math.max((long)segments.size()*loops,nominal);
         // Preserve even a cut shorter than one frame without extending the audio timeline.
-        double clockFps=total>nominal?total/duration:requestedFps;
+        double clockFps=videoFrames>nominal?videoFrames/duration:requestedFps;
+        long total=Math.max(videoFrames,Math.round(endUs/1e6*clockFps));
         Runtime r=Runtime.getRuntime();long available=r.maxMemory()-(r.totalMemory()-r.freeMemory());
         long safePixels=Math.max(65536,Math.min(r.maxMemory()/32,Math.max(65536,available/32)));
         if((long)width*height>safePixels){double scale=Math.sqrt(safePixels/((double)width*height));width=(int)(width*scale);height=(int)(height*scale);}
@@ -14040,7 +14219,7 @@ final class VideoExporter {
                     final double a=incoming==0?0:BoundaryEffect.half(prev.transitionSeconds,(prev.endUs-prev.startUs)/1e6/prev.speed,segmentDuration);
                     final double b=outgoing==0?0:BoundaryEffect.half(s.transitionSeconds,segmentDuration,(next.endUs-next.startUs)/1e6/next.speed);
                     long remaining=(long)(loops-pass)*segments.size()-i-1;
-                    long end=remaining==0 ? total : Math.min(total-remaining,Math.max(emitted+1,Math.round((elapsed+segmentDuration)*clockFps)));
+                    long end=remaining==0 ? videoFrames : Math.min(videoFrames-remaining,Math.max(emitted+1,Math.round((elapsed+segmentDuration)*clockFps)));
                     if(end-emitted>Integer.MAX_VALUE)throw new IOException("片段过长，无法索引全部画面");
                     int count=(int)(end-emitted);
                     final long cueBase=Math.round((elapsed-pass*passDuration)*1e6);
@@ -14071,6 +14250,10 @@ final class VideoExporter {
                         if(s.reverse)for(int n=0;n<count;n++){check.check();store.read(count-1-n,raw);pixels.clear();frame.copyPixelsFromBuffer(pixels);encoder.encodeFrame(effects.apply(frame,BoundaryEffect.color(incoming,outgoing,a,b,segmentDuration,(n+.5)*segmentDuration/count),titles,cueBase+Math.round(n*segmentDuration*1e6/count)),Math.round((startFrame+n)*1e6/clockFps));}
                     }finally{if(backing!=null)backing.delete();}
                     emitted+=count;
+                }
+                if(emitted<total){frame.eraseColor(0xFF000000);
+                    while(emitted<total){check.check();encoder.encodeFrame(frame,Math.round(emitted*1e6/clockFps));emitted++;
+                        if((emitted&15)==0||emitted==total)progress.update((int)(900L*emitted/total),"正在补齐黑屏画面");}
                 }
                 encoder.finish();
             }finally{frame.recycle();}
@@ -17794,6 +17977,7 @@ import java.util.List;
 final class TimelineScale {
     private final long[] start;
     private final float[] edge;
+    private long companionEnd;
     TimelineScale(long[] times) {
         start=times;
         edge=new float[times.length];
@@ -17811,10 +17995,19 @@ final class TimelineScale {
     int count(){return start.length-1;}
     private float zoom=1;
     float edge(int i){return edge[i]*zoom;}
-    float width(){return edge(count());}
+    float videoWidth(){return edge(count());}
+    long end(){return Math.max(start[count()],companionEnd);}
+    private double extensionRate(){return count()==0?0:edge[count()]/(double)Math.max(1,start[count()]);}
+    boolean companionEnd(long end){
+        long next=Math.max(start[count()],end);
+        if(companionEnd==next)return false;
+        companionEnd=next;zoom(zoom);return true;
+    }
+    private double baseWidth(){return edge[count()]+(end()-start[count()])*extensionRate();}
+    float width(){return (float)(baseWidth()*zoom);}
     float zoom(){return zoom;}
     void zoom(float factor){
-        float max=Math.max(1,Math.min(1024f,4000000f/Math.max(1,edge[count()])));
+        float max=(float)Math.max(1,Math.min(1024,4000000/Math.max(1,baseWidth())));
         zoom=Float.isFinite(factor)?Math.max(1,Math.min(max,factor)):1;
     }
     float anchoredScroll(long time,float focus,float viewport){
@@ -17851,14 +18044,17 @@ final class TimelineScale {
     }
     float x(long us){
         if(us<=0)return 0;
-        if(us>=start[count()])return width();
+        if(count()==0)return 0;
+        if(us>=start[count()])return videoWidth()+(float)((Math.min(us,end())-start[count()])*extensionRate()*zoom);
         int i=clamp(Arrays.binarySearch(start,us));
         double fraction=(us-start[i])/(double)(start[i+1]-start[i]);
         return edge(i)+(float)((edge(i+1)-edge(i))*fraction);
     }
     long time(float x){
         if(x<=0)return 0;
-        if(x>=width())return start[count()];
+        if(count()==0)return 0;
+        if(x>=width())return end();
+        if(x>=videoWidth())return Math.min(end(),start[count()]+Math.round((x-videoWidth())/(extensionRate()*zoom)));
         int i=clip(x);
         double fraction=(x-edge(i))/(double)(edge(i+1)-edge(i));
         return start[i]+Math.min(start[i+1]-start[i]-1,Math.round(fraction*(start[i+1]-start[i])));
@@ -18006,6 +18202,17 @@ public class TimelineScaleTest {
         List<Integer> clips=new ArrayList<>(Arrays.asList(1,2,3,4));
         assertEquals(79,s.move(clips,3,1,110));
         assertEquals(Arrays.asList(1,4,2,3),clips);
+    }
+    @Test public void audioBeyondVideoIsReachableAtEveryZoom(){
+        TimelineScale s=new TimelineScale(new long[]{0,2700000,6000000});
+        s.companionEnd(18300000);s.layout(360,42);
+        for(float z:new float[]{1,2,8}){
+            s.zoom(z);assertEquals(360*z,s.x(6000000),.01);
+            assertTrue(s.width()>s.videoWidth());
+            for(long t=6000000;t<=18300000;t+=100000)assertEquals(t,s.time(s.x(t)),5);
+            assertEquals(18300000,s.time(s.width()));
+        }
+        s.companionEnd(0);assertEquals(s.videoWidth(),s.width(),0);assertEquals(6000000,s.time(s.width()));
     }
     @Test public void singleImageAndNoMotion(){
         TimelineScale s=new TimelineScale(new long[]{0,3000000});
@@ -18950,6 +19157,39 @@ public class ClipGainTest {
         assertEquals(b.gain,order.get(0).gain,0);assertEquals(b.pitch,order.get(0).pitch,0);
         assertEquals(a.gain,order.get(1).rate(2,1).gain,0);
         assertEquals(b.gain,b.move(0).gain,0);
+    }
+    @Test public void movingLongTailBeforeShortCutsPreservesEveryPiece(){
+        AudioPipeline.MusicClip a=new AudioPipeline.MusicClip(0,0,1500000,1,1,.2f);
+        AudioPipeline.MusicClip b=new AudioPipeline.MusicClip(1500000,1500000,4100000,1,1,.5f);
+        AudioPipeline.MusicClip c=new AudioPipeline.MusicClip(4100000,4100000,18300000,1,1,1f);
+        List<AudioPipeline.MusicClip> old=Arrays.asList(a,b,c);
+        List<AudioPipeline.MusicClip> next=AudioPipeline.reorderMusic(old,2,0);
+        assertEquals(3,next.size());assertEquals(18300000,AudioPipeline.musicLength(next));
+        assertEquals(4100000,next.get(0).from);assertEquals(14200000,next.get(0).length());
+        assertEquals(14200000,next.get(1).at);assertEquals(1500000,next.get(1).length());
+        assertEquals(15700000,next.get(2).at);assertEquals(2600000,next.get(2).length());
+        assertEquals(.2f,next.get(1).gain,0);assertEquals(0,old.get(0).at);
+        TimelineScale scale=new TimelineScale(new long[]{0,2700000,6000000});
+        scale.companionEnd(AudioPipeline.musicLength(next));scale.layout(360,42);
+        assertTrue(scale.x(next.get(1).end())>scale.x(6000000));
+        assertTrue(scale.x(next.get(2).end())>scale.x(next.get(1).end()));
+        assertEquals(18300000,scale.time(scale.width()));
+        List<AudioPipeline.MusicClip> restored=AudioPipeline.reorderMusic(next,0,2);
+        for(int i=0;i<old.size();i++){
+            assertEquals(old.get(i).at,restored.get(i).at);assertEquals(old.get(i).from,restored.get(i).from);
+            assertEquals(old.get(i).to,restored.get(i).to);
+        }
+    }
+    @Test public void trimAndAudioTail(){
+        assertEquals(6000000L,AudioPipeline.initialMusicEnd(0,18300000,6000000));
+        AudioPipeline.MusicClip first=new AudioPipeline.MusicClip(0,0,6000000,1,1,.5f);
+        AudioPipeline.MusicClip expanded=AudioPipeline.trimMusic(first,false,12300000,18300000,0);
+        assertEquals(18300000L,expanded.to);assertEquals(18300000L,AudioPipeline.outputLength(6000000,Collections.singletonList(expanded)));
+        AudioPipeline.MusicClip second=new AudioPipeline.MusicClip(3000000,3000000,6000000,1,1,.7f);
+        AudioPipeline.MusicClip left=AudioPipeline.trimMusic(second,true,-2000000,18300000,0);
+        assertEquals(1000000L,left.at);assertEquals(1000000L,left.from);assertEquals(second.end(),left.end());
+        assertTrue(AudioPipeline.overlaps(Arrays.asList(expanded,left)));assertEquals(18300000L,AudioPipeline.musicLength(Arrays.asList(expanded,left)));
+        assertEquals(.7f,left.gain,0);
     }
     @Test public void originalGainAndPcmMix(){
         AudioPipeline.Segment a=new AudioPipeline.Segment(null,0,1000000,false,1);
