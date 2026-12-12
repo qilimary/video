@@ -23,7 +23,7 @@ SOURCES = {
 
 ## v8.2 构建 28
 
-- 加号提供封面、字幕、重叠。封面写入 MP4，可选择当前合成帧或相册图片。部分相册自行生成缩略图。
+- 加号提供封面、字幕；重叠从底部工具栏进入。封面写入 MP4，可选择当前合成帧或相册图片。部分相册自行生成缩略图。
 - 字幕使用系统字体，可手动设置时间、拖动、缩放、套用样式、导入 SRT / VTT。Android 13 及以上可以尝试本机离线音轨识别，需系统识别服务与语言包支持。无内置模型。
 - 重叠提供一层无声画中画，支持已导入或相册素材。字幕和画中画随 MP4 / GIF 输出，按成片时间定位，建议先剪辑后添加。
 - 时间轴双指缩放。调色新增色温。音量调至 0 关闭声音，选择/导入音乐可读取视频音轨。
@@ -5403,8 +5403,8 @@ public class MainActivity extends Activity {
         void addSources(){
             pause();
             new AlertDialog.Builder(MainActivity.this).setTitle("添加")
-                    .setItems(new String[]{"从已导入素材选择","从相册导入","封面","重叠（画中画）","字幕"},(d,w)->{
-                        if(w==0)chooseAdded();else if(w==1)openAlbum();else if(w==2)beginCover();else if(w==3)insetMenu();else captionOptions();
+                    .setItems(new String[]{"从已导入素材选择","从相册导入","封面","字幕"},(d,w)->{
+                        if(w==0)chooseAdded();else if(w==1)openAlbum();else if(w==2)beginCover();else if(w==3)captionOptions();
                     }).show();
         }
         void updateAspect(){
