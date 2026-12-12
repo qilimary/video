@@ -22,8 +22,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
 
           $csc = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe" | Select-Object -First 1
-          $ref = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
-          $libs = 'mscorlib,System,System.Core,System.Xml,System.Xaml,WindowsBase,PresentationCore,PresentationFramework,System.IO.Compression'.Split(',') | ForEach-Object { "/r:$ref\$_.dll" }
+          $ref = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Reference Assemblies\Microsoft\Framework\v4.8"
+          $libs = 'mscorlib,System,System.Core,System.Xml,System.Xaml,WindowsBase,PresentationCore,PresentationFramework,System.IO.Compression,System.Speech'.Split(',') | ForEach-Object { "/r:$ref\$_.dll" }
 
           & $csc.FullName /noconfig /nostdlib /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:app.ico /out:dist\FormatConverter.exe @libs windows.cs
           if ($LASTEXITCODE) { exit 1 }
