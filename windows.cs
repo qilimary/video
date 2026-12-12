@@ -1570,7 +1570,7 @@ sealed class Studio {
       <DockPanel><TextBlock Style='{StaticResource hint}'>格式</TextBlock><ComboBox x:Name='format'/></DockPanel>
 
       <StackPanel x:Name='parameters'>
-      <Button x:Name='plan' Padding='6,5'>按文件大小自适应</Button>
+      <Button x:Name='plan' Padding='6,5' FontWeight='Bold'>按文件大小自适应</Button>
       <UniformGrid Columns='2'><ComboBox x:Name='size' ToolTip='分辨率（按首段比例设置短边）'/><ComboBox x:Name='fps'/></UniformGrid>
       <TextBox x:Name='customSize' Visibility='Collapsed' ToolTip='短边像素 16–8192'/><TextBox x:Name='customFps' Visibility='Collapsed' ToolTip='1–120 FPS'/>
       <ComboBox x:Name='quality'/>
@@ -2557,7 +2557,12 @@ sealed class Studio {
         Get<StackPanel>("ratePanel").Visibility=movie?Visibility.Visible:Visibility.Collapsed;
         Get<TextBox>("mbps").Visibility=movie&&C("rateMode").SelectedIndex==1?Visibility.Visible:Visibility.Collapsed;
         B("plan").IsEnabled=Active!=null;
-        B("plan").Content=project.Target>0?(Flag("separate")&&project.Clips.Count>1&&project.AdaptiveTier>0?"逐个自适应 · "+new[]{"精简","一般","清晰","极致"}[project.AdaptiveTier-1]:"目标 "+Mb(project.Target)+(Flag("separate")?" / 个":"")):"按文件大小自适应";
+        string planTitle="按文件大小自适应";
+        if(project.Target>0){
+            string tier=project.AdaptiveTier>0&&project.AdaptiveTier<=4?new[]{"精简","一般","清晰","极致"}[project.AdaptiveTier-1]:"自定义";
+            planTitle+="："+tier+(Flag("separate")&&project.Clips.Count>1&&project.AdaptiveTier>0?"（逐个）":" · "+Mb(project.Target)+(Flag("separate")?" / 个":""));
+        }
+        B("plan").Content=new TextBlock{Text=planTitle,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center};
         var hint=T("estimate");hint.Text="";hint.Foreground=ColorOf("#A4ABC1");
         if(Active==null)return;
         try{

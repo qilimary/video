@@ -4491,7 +4491,7 @@ public class MainActivity extends Activity {
         batchBox.setVisibility(many&&f!=ORIGINAL&&((f>=3&&f<=6)||f==11)?View.VISIBLE:View.GONE);
         planButton.setVisibility(!selectedItems.isEmpty()&&canPlan(f)&&
                 !(isStaticOutputFormat(f)&&selectedItems.get(0).sourceFormat==SourceFormat.PDF)?View.VISIBLE:View.GONE);
-        planButton.setText(byteLimit>0?SizePlan.LABELS[planTier]+(split&&planTier<4?" · 逐个自适应":" · "+SizePlan.mb(byteLimit)+(split?" / 个":"")):"按文件大小自适应");
+        planButton.setText(byteLimit>0?"按文件大小自适应："+SizePlan.LABELS[planTier]+(split&&planTier<4?"（逐个）":" · "+SizePlan.mb(byteLimit)+(split?" / 个":"")):"按文件大小自适应");
         planButton.setEnabled(!busy&&sourcePlan!=null);
     }
     private void showEstimate(long bytes){
@@ -4896,16 +4896,26 @@ public class MainActivity extends Activity {
         exportFlags.addView(archiveBox);exportFlags.addView(batchBox);
         archiveBox.setTextSize(12);batchBox.setTextSize(12);
         exportFlags.setMinimumHeight(dp(42));
-        planButton=createButton("按文件大小自适应",false);planButton.setTextSize(14);
-        planButton.setMinHeight(dp(38));planButton.setMinimumHeight(dp(38));
-        planButton.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        planButton=new Button(this);
+        planButton.setText("按文件大小自适应");planButton.setAllCaps(false);
+        planButton.setMinHeight(dp(44));planButton.setMinimumHeight(dp(44));
+        planButton.setMinimumWidth(0);planButton.setMinWidth(0);
         planButton.setStateListAnimator(null);
         planButton.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-        planButton.setPadding(0,0,dp(14),0);planButton.setTextSize(15);
-        planButton.setTextColor(PRIMARY_TEXT);planButton.setTypeface(null,android.graphics.Typeface.NORMAL);
-        android.graphics.drawable.Drawable arrow=getDrawable(android.R.drawable.arrow_down_float).mutate();
-        arrow.setTint(SECONDARY_TEXT);
-        planButton.setCompoundDrawablesRelativeWithIntrinsicBounds(null,null,arrow,null);
+        planButton.setTextSize(15);planButton.setTextColor(PRIMARY_TEXT);
+        planButton.setTypeface(null,android.graphics.Typeface.BOLD);
+        // Use the very same themed Spinner background, not the legacy bitmap arrow.
+        android.graphics.drawable.Drawable spinnerBg=formatSpinner.getBackground();
+        if(spinnerBg!=null){
+            android.graphics.drawable.Drawable.ConstantState state=spinnerBg.getConstantState();
+            android.graphics.drawable.Drawable planBg=state!=null?state.newDrawable(getResources(),getTheme()):new Spinner(this).getBackground();
+            if(planBg!=null)planButton.setBackground(planBg.mutate());
+        }else planButton.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        planButton.setBackgroundTintList(formatSpinner.getBackgroundTintList());
+        if(formatSpinner.getBackgroundTintMode()!=null)planButton.setBackgroundTintMode(formatSpinner.getBackgroundTintMode());
+        planButton.setPaddingRelative(0,0,formatSpinner.getPaddingEnd(),0);
+        // Keep the full heading and selected value readable on narrow displays.
+        planButton.setSingleLine(false);planButton.setMaxLines(3);
         panel.addView(planButton,matchWrap());planButton.setOnClickListener(v->pickPlan());
         archiveBox.setOnCheckedChangeListener((b,on)->updateActionState());
         batchBox.setOnCheckedChangeListener((b,on)->updateControlStates());
