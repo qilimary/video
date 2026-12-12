@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public sealed class Clip {
@@ -306,6 +306,15 @@ static class Engine {
         }
         return hardware=Encoder(0);
     }
+    // Palette/framesync filters may negotiate a different time base on different FFmpeg builds.
+    // Rebuild the GIF timestamps in centiseconds after paletteuse, not before it.
+    static int GifFrames(double seconds,int fps){return Math.Max(1,(int)Math.Round(seconds*fps,MidpointRounding.AwayFromZero));}
+    static string GifClock(int fps){return ",settb=1/100,setpts=round(N*100/"+fps+")";}
+    static string GifMux(double seconds,int fps){
+        int count=GifFrames(seconds,fps);
+        int delay=Math.Max(1,(int)Math.Round(count*100.0/fps,MidpointRounding.AwayFromZero)-(int)Math.Round((count-1)*100.0/fps,MidpointRounding.AwayFromZero));
+        return "-loop -1 -final_delay "+delay+" -enc_time_base 1:100 -frames:v "+count;
+    }
     static void Graph(List<Clip> clips,int w,int h,int fps,bool gif,bool audio,string music,double gain,
                      string output,string encoder,bool partial,CancellationToken ct,Action<double> progress){
         var args=new StringBuilder("-filter_complex_threads 4 ");
@@ -320,7 +329,7 @@ static class Engine {
                "format="+fmt+",pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"+
                (c.Reverse&&!c.Photo?"reverse,":"")+"settb=AVTB,setpts=(PTS-STARTPTS)/"+N(c.Rate)+
                (c.Photo?",loop=loop=-1:size=1:start=0,setpts=N/("+fps+"*TB)":"")+
-               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+SharpFilter(c.Sharpness)+BoundaryEffect.Filters(c)+",format="+fmt+"[v"+i+"];");
+               ",tpad=stop_mode=clone:stop_duration="+span+",fps="+fps+":round=near,trim=duration="+span+",setpts=PTS-STARTPTS"+SharpFilter(c.Sharpness)+BoundaryEffect.Filters(c)+",format="+fmt+(gif?",settb=1/"+fps+",setpts=N":"")+"[v"+i+"];");
             join.Append("[v"+i+"]");
             if(audio){
                 graph.Append(c.Audio&&c.Volume>0?
@@ -331,11 +340,11 @@ static class Engine {
             }
         }
         graph.Append(join+"concat=n="+clips.Count+":v=1:a="+(audio?1:0)+"[vid]"+(audio?"[aud]":""));
-        graph.Append(";[vid]tpad=stop_mode=clone:stop_duration=0.25,fps="+fps+",trim=end_frame="+Math.Max(1,(int)Math.Round(duration*fps,MidpointRounding.AwayFromZero))+",setpts=N[cfr]");
+        graph.Append(";[vid]tpad=stop_mode=clone:stop_duration=0.25,fps="+fps+",trim=end_frame="+GifFrames(duration,fps)+",setpts=N[cfr]");
         string map=" -map [cfr] ";
         if(gif&&!partial){
             // Per-frame palettes avoid buffering a whole film during palette generation.
-            graph.Append(";[cfr]split[g0][g1];[g0]palettegen=stats_mode=single:reserve_transparent=1[pal];[g1][pal]paletteuse=new=1:dither=sierra2_4a[out]");
+            graph.Append(";[cfr]split[g0][g1];[g0]palettegen=stats_mode=single:reserve_transparent=1[pal];[g1][pal]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps)+"[out]");
             map=" -map [out] ";
         }
         if(audio){
@@ -346,7 +355,7 @@ static class Engine {
             }else map+=" -map [aud] ";
         }
         string codec=partial?(gif?"-c:v ffv1 -level 3 -threads 4 ":encoder+" -pix_fmt yuv420p ")+(audio?"-c:a pcm_s16le":"-an"):
-            gif?"-loop -1 -final_delay "+(int)Math.Round(100.0/fps):encoder+" -pix_fmt yuv420p -movflags +faststart "+(audio?"-c:a aac -b:a 224k":"-an");
+            gif?GifMux(duration,fps):encoder+" -pix_fmt yuv420p -movflags +faststart "+(audio?"-c:a aac -b:a 224k":"-an");
         string script=Path.GetTempFileName();
         try{
             File.WriteAllText(script,graph.ToString(),new UTF8Encoding(false));
@@ -392,7 +401,7 @@ static class Engine {
         }
         string list=Path.Combine(work,"list.txt");File.WriteAllText(list,manifest.ToString(),new UTF8Encoding(false));
         string cmd="-filter_complex_threads 4 -f concat -safe 1 "+Input(list);
-        if(gif)cmd+="-filter_complex \"[0:v]settb=AVTB,setpts=N/("+fps+"*TB),tpad=stop_mode=clone:stop_duration=1,fps="+fps+",trim=end_frame="+Math.Max(1,(int)Math.Round(total*fps))+",split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=sierra2_4a\" -an -loop -1 -final_delay "+(int)Math.Round(100.0/fps)+" ";
+        if(gif)cmd+="-filter_complex \"[0:v]settb=AVTB,setpts=N/("+fps+"*TB),tpad=stop_mode=clone:stop_duration=1,fps="+fps+",trim=end_frame="+GifFrames(total,fps)+",split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps)+"\" -an "+GifMux(total,fps)+" ";
         else{
             if(!string.IsNullOrEmpty(p.Music))cmd+="-stream_loop -1 "+Input(p.Music)+"-filter_complex \"[1:a]volume="+N(p.Gain)+"[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[m]\" -map 0:v -map [m] ";
             cmd+="-c:v copy "+(p.Quality==3?"-tag:v hvc1 ":"")+(sound?"-c:a aac -b:a 224k ":"-an ")+"-movflags +faststart ";
@@ -464,7 +473,8 @@ static class Engine {
             Export(movie,effect,ct,x=>{});var checkedEffect=Probe(effect,ct);
             if(!checkedEffect.Audio||Math.Abs(checkedEffect.Length-1.5)>.06)throw new IOException("转场音画时长异常");
             Export(movie,effectGif,ct,x=>{});
-            if(Math.Abs(Probe(effectGif,ct).Length-1.5)>.06)throw new IOException("转场 GIF 时长异常");
+            double actualGif=Probe(effectGif,ct).Length;
+            if(Math.Abs(actualGif-1.5)>.06)throw new IOException("转场 GIF 时长异常：预期 1.5 秒，实际 "+N(actualGif)+" 秒");
         }finally{Directory.Delete(root,true);}
     }
     public static void Snapshot(Clip c,double offset,string path,CancellationToken ct){
