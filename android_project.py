@@ -4456,18 +4456,19 @@ public class MainActivity extends Activity {
         dialog.setOnDismissListener(d->resolutionPromptOpen=false);dialog.show();
     }
     private void watchPlanSpinner(Spinner spinner,int adaptive,String label,AdapterView.OnItemSelectedListener refresh){
+        java.util.function.IntConsumer propose=pos->{
+            if(pos==adaptive)return;
+            confirmResolutionChange(label,()->{
+                if(spinner==resolutionSpinner&&pos==7){customWidthEdit.setText("");customHeightEdit.setText("");}
+                if(spinner==fpsSpinner&&pos==6)customFpsEdit.setText("");
+                if(spinner==bitrateSpinner&&pos==7)customBitrateEdit.setText("");
+                spinner.setSelection(pos);
+            });
+        };
+        ((PlanChoiceSpinner)spinner).guard(()->byteLimit>0&&spinner.getCount()>adaptive&&spinner.getSelectedItemPosition()==adaptive,propose);
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
             @Override public void onItemSelected(AdapterView<?> parent,View view,int pos,long id){
                 if(pos!=spinner.getSelectedItemPosition())return;
-                if(byteLimit>0&&spinner.getCount()>adaptive&&pos!=adaptive){
-                    spinner.setSelection(adaptive);
-                    confirmResolutionChange(label,()->{
-                        if(spinner==resolutionSpinner&&pos==7){customWidthEdit.setText("");customHeightEdit.setText("");}
-                        if(spinner==fpsSpinner&&pos==6)customFpsEdit.setText("");
-                        if(spinner==bitrateSpinner&&pos==7)customBitrateEdit.setText("");
-                        spinner.setSelection(pos);
-                    });return;
-                }
                 refresh.onItemSelected(parent,view,pos,id);
             }
             @Override public void onNothingSelected(AdapterView<?> parent){}
@@ -4556,33 +4557,44 @@ public class MainActivity extends Activity {
         }
         names[4]="自定义";if(names.length>5)names[5]="不使用自适应";
         final int[] chosen={byteLimit>0&&planTier>=0?planTier:1};
-        new AlertDialog.Builder(this).setTitle(separate()?"按文件大小自适应 · 每个文件":"按文件大小自适应")
-            .setSingleChoiceItems(new android.widget.ArrayAdapter<String>(this,android.R.layout.simple_list_item_single_choice,names){
-                @Override public View getView(int position,View convert,ViewGroup parent){
-                    TextView v=(TextView)super.getView(position,convert,parent);
-                    v.setSingleLine(false);v.setMaxLines(3);v.setTextSize(16);v.setMinHeight(dp(52));
-                    v.setPadding(dp(22),dp(8),dp(16),dp(8));
-                    android.text.SpannableString label=new android.text.SpannableString(names[position]);
-                    int line=names[position].indexOf('（');
-                    if(line>=0){label.setSpan(new android.text.style.RelativeSizeSpan(.87f),line,label.length(),33);
-                        label.setSpan(new android.text.style.ForegroundColorSpan(SECONDARY_TEXT),line,label.length(),33);}
-                    v.setText(label);return v;
-                }
-            },chosen[0],(d,i)->chosen[0]=i)
-            .setPositiveButton("应用",(d,which)->{
-                int i=chosen[0];
-                if(i<4){applyPlan(base,format,base.suggested(i),i);return;}
-                if(i==5){clearSizePlan();updateControlStates();return;}
-                EditText field=numberField("大小上限（M）","",true);
-                LinearLayout box=horizontalRow();box.setPadding(dp(20),0,dp(20),0);box.addView(field,fieldParams());
-                AlertDialog custom=new AlertDialog.Builder(this).setTitle("自定义大小").setView(box)
-                        .setNegativeButton("取消",null).setPositiveButton("应用",null).show();
-                custom.getButton(-1).setOnClickListener(v->{
-                    long n=SizePlan.parse(field.getText().toString());
-                    if(n==0){field.setError("请输入有效大小");return;}
-                    applyPlan(base,format,n,4);custom.dismiss();
-                });
-            }).setNegativeButton("取消",null).show();
+        // One dialog: the size field is inserted directly below the custom option.
+        RadioGroup choices=new RadioGroup(this);choices.setOrientation(RadioGroup.VERTICAL);
+        choices.setPadding(dp(20),dp(4),dp(20),dp(4));
+        EditText field=numberField("大小上限（M）","",true);
+        int[] ids=new int[names.length];
+        for(int i=0;i<names.length;i++){
+            RadioButton row=new RadioButton(this);ids[i]=View.generateViewId();row.setId(ids[i]);
+            row.setTextSize(16);row.setMinHeight(dp(i<4?48:46));
+            row.setPadding(dp(4),dp(5),dp(8),dp(5));
+            android.text.SpannableString label=new android.text.SpannableString(names[i]);
+            int line=names[i].indexOf('（');
+            if(line>=0){label.setSpan(new android.text.style.RelativeSizeSpan(.87f),line,label.length(),33);
+                label.setSpan(new android.text.style.ForegroundColorSpan(SECONDARY_TEXT),line,label.length(),33);}
+            row.setText(label);choices.addView(row,new RadioGroup.LayoutParams(-1,-2));
+            if(i==4){RadioGroup.LayoutParams fieldLayout=new RadioGroup.LayoutParams(-1,dp(48));
+                fieldLayout.setMargins(dp(8),dp(2),dp(8),dp(5));choices.addView(field,fieldLayout);}
+        }
+        choices.check(ids[chosen[0]]);
+        field.setVisibility(chosen[0]==4?View.VISIBLE:View.GONE);
+        choices.setOnCheckedChangeListener((group,id)->{
+            for(int i=0;i<ids.length;i++)if(ids[i]==id){chosen[0]=i;break;}
+            field.setVisibility(chosen[0]==4?View.VISIBLE:View.GONE);
+            if(chosen[0]!=4){field.clearFocus();
+                android.view.inputmethod.InputMethodManager ime=(android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+                if(ime!=null&&field.getWindowToken()!=null)ime.hideSoftInputFromWindow(field.getWindowToken(),0);}
+        });
+        ScrollView content=new ScrollView(this);content.setFillViewport(false);content.addView(choices);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(separate()?"按文件大小自适应 · 每个文件":"按文件大小自适应")
+            .setView(content).setPositiveButton("应用",null).setNegativeButton("取消",null).create();
+        dialog.show();dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN|WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            int i=chosen[0];
+            if(i<4){applyPlan(base,format,base.suggested(i),i);dialog.dismiss();return;}
+            if(i==5){clearSizePlan();updateControlStates();dialog.dismiss();return;}
+            long n=SizePlan.parse(field.getText().toString());
+            if(n==0){field.setError("请输入有效大小");field.requestFocus();return;}
+            applyPlan(base,format,n,4);dialog.dismiss();
+        });
     }
     private void applyPlan(SizePlan base,int f,long bytes,int tier){
         SizePlan p=base.plan(f,bytes,tier);
@@ -4612,13 +4624,13 @@ public class MainActivity extends Activity {
             "GIF",
             "MP4（H.264/AVC，兼容优先）",
             "MP4（H.265/HEVC，省空间）",
-            "MP4（AV1，新设备高压缩）",
+            "MP4（AV1）",
             "WebP（有损）",
             "WebP（无损）",
-            "MP3（音频转换 / 视频提取）",
-            "M4A（AAC 原样提取 / 兼容转码）",
+            "MP3（音频提取）",
+            "M4A（AAC）",
             "PDF",
-            "ICO 图标（Windows 多尺寸图标）",
+            "ICO（多尺寸图标）",
             "TXT 纯文本（含 PDF / DOCX / EPUB / ODT）",
             "HTML 网页（Markdown/CSV/TSV/JSON）",
             "CSV 表格（JSON/MD/TSV/YAML）",
@@ -4800,13 +4812,13 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(18), dp(22), dp(18), dp(32));
+        root.setPadding(dp(17), dp(21), dp(17), dp(30));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView title = text("格式转换器", 28, PRIMARY_TEXT, true);
-        title.setPadding(0, 0, 0, dp(16));
+        title.setPadding(0, 0, 0, dp(15));
         title.setContentDescription("格式转换器，点按查看使用说明");
         title.setOnClickListener(v->showGuide());
         root.addView(title);
@@ -4814,7 +4826,7 @@ public class MainActivity extends Activity {
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(15), dp(15), dp(15), dp(17));
+        panel.setPadding(dp(14), dp(14), dp(14), dp(16));
         panel.setBackground(roundRect(card, 18));
         root.addView(panel, matchWrap());
 
@@ -4823,12 +4835,13 @@ public class MainActivity extends Activity {
         addButton = createButton("添加文件", true);
         clearButton = createButton("清空", false);
         addTwoButtons(fileButtons, addButton, clearButton);
+        for(View button:new View[]{addButton,clearButton}){button.getLayoutParams().height=dp(48);((Button)button).setMinHeight(dp(48));}
         panel.addView(fileButtons, matchWrap());
         addButton.setOnClickListener(v -> openFilePicker());
         clearButton.setOnClickListener(v -> confirmClearSelection());
 
         selectionSummary = text("尚未选择文件", 14, SECONDARY_TEXT, false);
-        selectionSummary.setPadding(0, dp(10), 0, dp(8));
+        selectionSummary.setPadding(0, dp(9), 0, dp(7));
         panel.addView(selectionSummary);
 
         selectedRecycler = new RecyclerView(this);
@@ -4875,16 +4888,16 @@ public class MainActivity extends Activity {
         visibleOutputFormats.clear();
         for (int i = 0; i < OUTPUT_FORMATS.length; i++) visibleOutputFormats.add(i);
         formatSpinner = createSpinner(OUTPUT_FORMATS);
-        panel.addView(formatSpinner, matchWrap());
+        panel.addView(formatSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
 
         LinearLayout exportFlags=new LinearLayout(this);exportFlags.setGravity(Gravity.CENTER_VERTICAL);
         archiveBox=new CheckBox(this);archiveBox.setText("ZIP 压缩");archiveBox.setTextSize(13);
         batchBox=new CheckBox(this);batchBox.setText("批量导出");batchBox.setTextSize(13);
         exportFlags.addView(archiveBox);exportFlags.addView(batchBox);
         archiveBox.setTextSize(12);batchBox.setTextSize(12);
-        exportFlags.setMinimumHeight(dp(44));
+        exportFlags.setMinimumHeight(dp(42));
         planButton=createButton("按文件大小自适应",false);planButton.setTextSize(14);
-        planButton.setMinHeight(dp(40));planButton.setMinimumHeight(dp(40));
+        planButton.setMinHeight(dp(38));planButton.setMinimumHeight(dp(38));
         planButton.setBackgroundColor(android.graphics.Color.TRANSPARENT);
         planButton.setStateListAnimator(null);
         planButton.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
@@ -4898,7 +4911,7 @@ public class MainActivity extends Activity {
         batchBox.setOnCheckedChangeListener((b,on)->updateControlStates());
 
         qualityText = text("图片质量：92", 15, PRIMARY_TEXT, false);
-        qualityText.setPadding(0, dp(17), 0, 0);
+        qualityText.setPadding(0, dp(16), 0, 0);
         panel.addView(qualityText);
         qualitySeek = new SeekBar(this);
         qualitySeek.setMin(1);
@@ -4919,11 +4932,11 @@ public class MainActivity extends Activity {
         panel.addView(qualityHint, matchWrap());
 
         resolutionLabel = addLabelWithTop(panel, "分辨率", PRIMARY_TEXT);
-        resolutionSpinner = createSpinner(RESOLUTION_OPTIONS);
+        resolutionSpinner = createPlanChoiceSpinner(RESOLUTION_OPTIONS);
         resolutionSpinner.setSelection(0);
-        panel.addView(resolutionSpinner, matchWrap());
+        panel.addView(resolutionSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         recommendationText = text("添加文件后显示推荐尺寸", 13, SECONDARY_TEXT, false);
-        recommendationText.setPadding(dp(4), dp(8), dp(4), dp(10));
+        recommendationText.setPadding(dp(4), dp(7), dp(4), dp(9));
         recommendationText.setTextIsSelectable(true);
         panel.addView(recommendationText, matchWrap());
 
@@ -4931,48 +4944,48 @@ public class MainActivity extends Activity {
         customWidthEdit = numberField("自定义宽度", "", false);
         customHeightEdit = numberField("自定义高度", "", false);
         addTwoFields(resolutionRow, customWidthEdit, customHeightEdit);
-        customWidthEdit.getLayoutParams().height=customHeightEdit.getLayoutParams().height=dp(42);
-        resolutionRow.setPadding(0,dp(6),0,dp(12));
+        customWidthEdit.getLayoutParams().height=customHeightEdit.getLayoutParams().height=dp(38);
+        resolutionRow.setPadding(0,dp(5),0,dp(11));
         panel.addView(resolutionRow, matchWrap());
         resolutionCustomRow = resolutionRow;
 
         fpsLabel = addLabelWithTop(panel, "帧率", PRIMARY_TEXT);
-        fpsSpinner = createSpinner(FPS_OPTIONS);
+        fpsSpinner = createPlanChoiceSpinner(FPS_OPTIONS);
         fpsSpinner.setSelection(2);
-        panel.addView(fpsSpinner, matchWrap());
+        panel.addView(fpsSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         customFpsEdit = numberField("自定义 FPS（1–120）", "", true);
-        panel.addView(customFpsEdit, fieldParams());
+        panel.addView(customFpsEdit, mainFieldParams());
 
         bitrateLabel = addLabelWithTop(panel, "视频码率", PRIMARY_TEXT);
-        bitrateSpinner = createSpinner(BITRATE_OPTIONS);
-        panel.addView(bitrateSpinner, matchWrap());
+        bitrateSpinner = createPlanChoiceSpinner(BITRATE_OPTIONS);
+        panel.addView(bitrateSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         customBitrateEdit = numberField("自定义码率 Mbps", "", true);
-        panel.addView(customBitrateEdit, fieldParams());
+        panel.addView(customBitrateEdit, mainFieldParams());
 
         loopLabel = addLabelWithTop(panel, "整片播放次数", PRIMARY_TEXT);
         loopSpinner = createSpinner(LOOP_OPTIONS);
-        panel.addView(loopSpinner, matchWrap());
+        panel.addView(loopSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         customLoopEdit = numberField("自定义次数（1–100）", "3", false);
-        panel.addView(customLoopEdit, fieldParams());
+        panel.addView(customLoopEdit, mainFieldParams());
 
 
         videoLoopLabel = addLabelWithTop(panel, "动画内容重复次数", PRIMARY_TEXT);
         videoLoopSpinner = createSpinner(LOOP_OPTIONS);
         videoLoopSpinner.setSelection(0);
-        panel.addView(videoLoopSpinner, matchWrap());
+        panel.addView(videoLoopSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         customVideoLoopEdit = numberField("自定义次数（1–100）", "3", false);
-        panel.addView(customVideoLoopEdit, fieldParams());
+        panel.addView(customVideoLoopEdit, mainFieldParams());
 
         reverseLoopLabel = addLabelWithTop(panel, "倒放方式", PRIMARY_TEXT);
         reverseLoopSpinner = createSpinner(REVERSE_LOOP_OPTIONS);
         reverseLoopSpinner.setSelection(0);
-        panel.addView(reverseLoopSpinner, matchWrap());
+        panel.addView(reverseLoopSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         customReverseLoopEdit = numberField("倒放轮次（1–100）", "3", false);
-        panel.addView(customReverseLoopEdit, fieldParams());
+        panel.addView(customReverseLoopEdit, mainFieldParams());
 
         gifReplayLabel = addLabelWithTop(panel, "成品 GIF 播放", PRIMARY_TEXT);
         gifReplaySpinner = createSpinner(new String[]{"无限循环", "播放一次"});
-        panel.addView(gifReplaySpinner, matchWrap());
+        panel.addView(gifReplaySpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         editButton = createButton("视频剪辑", false);
         panel.addView(editButton,matchWrap());
         editButton.setOnClickListener(v -> {
@@ -4994,6 +5007,7 @@ public class MainActivity extends Activity {
         });
 
         convertButton = createButton("开始转换", true);
+        convertButton.setMinHeight(dp(48));convertButton.setMinimumHeight(dp(48));
         LinearLayout.LayoutParams convertParams = matchWrap();
         convertParams.topMargin = dp(8);
         panel.addView(convertButton, convertParams);
@@ -5075,6 +5089,8 @@ public class MainActivity extends Activity {
         if (position < 0 || position >= visibleOutputFormats.size()) return -1;
         return visibleOutputFormats.get(position);
     }
+
+    private int preferredVideoFormat(){return av1Supported?6:h264Supported?4:h265Supported?5:3;}
 
     private void setSelectedOutputFormat(int format) {
         if (formatSpinner == null) return;
@@ -5211,6 +5227,7 @@ public class MainActivity extends Activity {
         setViewsVisible(imageQuality, qualityText, qualitySeek, qualityHint);
         if(!pdfOut)qualityHint.setText("质量越高，保留的细节越多，文件通常越大。");
         setViewsVisible(!hideMediaControls, resolutionLabel, resolutionSpinner);
+        setViewsVisible(format!=ORIGINAL&&(hideMediaControls||resolutionPosition==0),recommendationText);
         setViewsVisible(!hideMediaControls && resolutionPosition == 7, resolutionCustomRow);
         setViewsVisible(animated, fpsLabel, fpsSpinner);
         setViewsVisible(animated && fpsPosition == 6, customFpsEdit);
@@ -5440,7 +5457,7 @@ public class MainActivity extends Activity {
                 if(samePdf&&pdfKind==3)extra+=" · 混合扫描：质量主要影响非二值图片";
                 if(samePdf&&model.vectorOnly)extra+=" · 文字/矢量内容不受图片质量影响";
                 final long expected=predicted;
-                String message=(resolution==0?"智能推荐（预计）：":"当前设置（预计）：")+size[0]+"×"+size[1];
+                String message="智能推荐（预计）："+size[0]+"×"+size[1];
                 if(format==0||format==7||format==11)message+=" · 质量 "+q+"/100";
                 if(format==3||(format>=4&&format<=6)) {
                     double actual=format==3?Math.min(100,seconds>0?fps:fps*edits.speed):fps;
@@ -5456,7 +5473,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration){
                     planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;planControls(format);
                     if(split&&limit>0){showAdaptiveBatch(estimates,items,models);recommendationText.setText("");}
-                    else {if(split)showBatchEstimate(estimates.subList(0,Math.min(3,estimates.size())),items.size());else showEstimate(estimates.get(0));recommendationText.setText(result);}
+                    else {if(split)showBatchEstimate(estimates.subList(0,Math.min(3,estimates.size())),items.size());else showEstimate(estimates.get(0));recommendationText.setText(resolution==0?result:"");}
                     if(format==11&&resultModel!=null){
                         qualityHint.setText(resultModel.vectorOnly?"文字与矢量内容不受图片质量影响。":
                             resultModel.scan?"黑白扫描页主要受分辨率影响，质量通常不改变体积。":
@@ -5508,6 +5525,7 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        int previousCount=selectedItems.size(),previousFormat=selectedOutputFormat();
         int added = 0;
         int flags = intent.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -5517,9 +5535,10 @@ public class MainActivity extends Activity {
         if (added <= 0) return;
 
         updateSelectionUi();
-        if (hasOnlyVideosSelected() && formatSpinner != null) {
+        if (hasOnlyVideosSelected() && formatSpinner != null &&
+                !(previousCount>0&&previousFormat>=4&&previousFormat<=6&&isOutputFormatCompatible(previousFormat))) {
             // Gallery -> app should land on a useful video conversion mode immediately.
-            setSelectedOutputFormat(h264Supported?4:3);
+            setSelectedOutputFormat(preferredVideoFormat());
         }
         toast(added == 1 ? "已从相册接收文件" : "已从相册接收 " + added + " 个文件");
     }
@@ -5602,6 +5621,7 @@ public class MainActivity extends Activity {
 
     private void receivePickedFiles(Intent data) {
         int firstNewIndex = selectedItems.size();
+        int previousFormat=selectedOutputFormat();
         int added = 0;
         int duplicates = 0;
         ClipData clips = data.getClipData();
@@ -5617,7 +5637,7 @@ public class MainActivity extends Activity {
         updateSelectionUi();
         if (added > 0) {
             if(selectedItems.stream().allMatch(i->i.sourceFormat==SourceFormat.PDF))setSelectedOutputFormat(11);
-            else if(allTimed(selectedItems))setSelectedOutputFormat(selectedItems.stream().anyMatch(SelectedItem::isVideo)&&h264Supported?4:3);
+            else if(allTimed(selectedItems)&&!(firstNewIndex>0&&previousFormat>=4&&previousFormat<=6&&isOutputFormatCompatible(previousFormat)))setSelectedOutputFormat(selectedItems.stream().anyMatch(SelectedItem::isVideo)?preferredVideoFormat():3);
             toast("已新增 " + added + " 个文件" + (duplicates > 0 ? "，跳过重复 " + duplicates + " 个" : ""));
             boolean importedVideo = false;
             for (int i = firstNewIndex; i < selectedItems.size(); i++) {
@@ -7505,7 +7525,7 @@ public class MainActivity extends Activity {
             Spinner format=createSpinner(labels.toArray(new String[0]));
             boolean video=false;for(SelectedItem clip:clips)if(clip.isVideo()||clip.still())video=true;
             int previous=selectedOutputFormat();
-            format.setSelection(Math.max(0,ids.indexOf(previous>=4 && previous<=6?previous:video?4:3)));
+            format.setSelection(Math.max(0,ids.indexOf(previous>=4 && previous<=6&&ids.contains(previous)?previous:video?preferredVideoFormat():3)));
             options.addView(format,matchWrap());
             CheckBox zip=new CheckBox(MainActivity.this);zip.setText("ZIP 压缩");zip.setChecked(archiveBox.isChecked());
             CheckBox batch=new CheckBox(MainActivity.this);batch.setText("批量导出");
@@ -7515,18 +7535,18 @@ public class MainActivity extends Activity {
             flags.setGravity(Gravity.CENTER_VERTICAL);zip.setTextSize(12);batch.setTextSize(12);
             if(cover!=null)options.addView(text("已选封面仅写入 MP4。部分相册会自行选取缩略图。",12,SECONDARY_TEXT,false));
             addLabelWithTop(options,"分辨率",PRIMARY_TEXT);
-            Spinner size=createSpinner(planOptions(RESOLUTION_OPTIONS,byteLimit>0));
+            Spinner size=createPlanChoiceSpinner(planOptions(RESOLUTION_OPTIONS,byteLimit>0));
             size.setSelection(resolutionSpinner.getSelectedItemPosition());options.addView(size,matchWrap());
             LinearLayout dimensions=horizontalRow();
             EditText width=numberField("宽",customWidthEdit.getText().toString(),false);
             EditText height=numberField("高",customHeightEdit.getText().toString(),false);
             addTwoFields(dimensions,width,height);options.addView(dimensions,matchWrap());
             addLabelWithTop(options,"帧率",PRIMARY_TEXT);
-            Spinner fps=createSpinner(planOptions(FPS_OPTIONS,byteLimit>0&&fpsSpinner.getSelectedItemPosition()==ADAPT_FPS));fps.setSelection(fpsSpinner.getSelectedItemPosition());options.addView(fps,matchWrap());
+            Spinner fps=createPlanChoiceSpinner(planOptions(FPS_OPTIONS,byteLimit>0&&fpsSpinner.getSelectedItemPosition()==ADAPT_FPS));fps.setSelection(fpsSpinner.getSelectedItemPosition());options.addView(fps,matchWrap());
             EditText custom=numberField("1–120 FPS",customFpsEdit.getText().toString(),false);
             options.addView(custom,fieldParams());
             TextView bitrateTitle=addLabelWithTop(options,"视频码率",PRIMARY_TEXT);
-            Spinner bitrate=createSpinner(planOptions(BITRATE_OPTIONS,byteLimit>0&&bitrateSpinner.getSelectedItemPosition()==ADAPT_RATE));bitrate.setSelection(bitrateSpinner.getSelectedItemPosition());options.addView(bitrate,matchWrap());
+            Spinner bitrate=createPlanChoiceSpinner(planOptions(BITRATE_OPTIONS,byteLimit>0&&bitrateSpinner.getSelectedItemPosition()==ADAPT_RATE));bitrate.setSelection(bitrateSpinner.getSelectedItemPosition());options.addView(bitrate,matchWrap());
             EditText customRate=numberField("Mbps",customBitrateEdit.getText().toString(),true);options.addView(customRate,fieldParams());
             TextView repeatLabel=addLabelWithTop(options,"重复次数",PRIMARY_TEXT);
             Spinner gifTimes=createSpinner(LOOP_OPTIONS),movieTimes=createSpinner(LOOP_OPTIONS);
@@ -7597,32 +7617,32 @@ public class MainActivity extends Activity {
                 estimate.setText(over?summary+"（部分超过目标）":summary);
                 estimate.setTextColor(over?0xffc93030:SECONDARY_TEXT);
             };
+            for(Spinner changed:new Spinner[]{size,fps,bitrate}){
+                int adaptive=changed==size?ADAPT_RES:changed==fps?ADAPT_FPS:ADAPT_RATE;
+                String label=changed==size?"分辨率":changed==fps?"帧率":"码率";
+                ((PlanChoiceSpinner)changed).guard(()->byteLimit>0&&!manualOverride[0]&&changed.getSelectedItemPosition()==adaptive,pos->{
+                    if(pos==adaptive||localPrompt[0])return;
+                    localPrompt[0]=true;
+                    AlertDialog prompt=new AlertDialog.Builder(MainActivity.this).setTitle("调整"+label)
+                        .setMessage("修改"+label+"将影响自适应已计算好的分配。是否继续？")
+                        .setNegativeButton("取消",null).setPositiveButton("应用",(d,i)->{
+                            manualOverride[0]=true;
+                            int r=actualResolution(size.getSelectedItemPosition());
+                            int f=fps.getSelectedItemPosition(),b=bitrate.getSelectedItemPosition();
+                            planSpinner(size,RESOLUTION_OPTIONS,false,r);
+                            planSpinner(fps,FPS_OPTIONS,false,f==ADAPT_FPS?6:f);
+                            planSpinner(bitrate,BITRATE_OPTIONS,false,b==ADAPT_RATE?7:b);
+                            if(changed==size&&pos==7){width.setText("");height.setText("");}
+                            if(changed==fps&&pos==6)custom.setText("");
+                            if(changed==bitrate&&pos==7)customRate.setText("");
+                            changed.setSelection(pos);refresh.run();
+                        }).create();
+                    prompt.setOnDismissListener(d->localPrompt[0]=false);prompt.show();
+                });
+            }
             AdapterView.OnItemSelectedListener watch=new AdapterView.OnItemSelectedListener(){
                 @Override public void onItemSelected(AdapterView<?> a,View v,int pos,long id){
-                    if(a.getSelectedItemPosition()!=pos)return;
-                    int adaptive=a==size?ADAPT_RES:a==fps?ADAPT_FPS:a==bitrate?ADAPT_RATE:-1;
-                    if(byteLimit>0&&!manualOverride[0]&&adaptive>=0&&a.getCount()>adaptive&&pos!=adaptive){
-                        Spinner changed=(Spinner)a;changed.setSelection(adaptive);
-                        if(localPrompt[0])return;
-                        localPrompt[0]=true;
-                        String label=a==size?"分辨率":a==fps?"帧率":"码率";
-                        AlertDialog prompt=new AlertDialog.Builder(MainActivity.this).setTitle("调整"+label)
-                            .setMessage("修改"+label+"将影响自适应已计算好的分配。是否继续？")
-                            .setNegativeButton("取消",null).setPositiveButton("应用",(d,i)->{
-                                manualOverride[0]=true;
-                                int r=actualResolution(size.getSelectedItemPosition());
-                                int f=fps.getSelectedItemPosition(),b=bitrate.getSelectedItemPosition();
-                                planSpinner(size,RESOLUTION_OPTIONS,false,r);
-                                planSpinner(fps,FPS_OPTIONS,false,f==ADAPT_FPS?6:f);
-                                planSpinner(bitrate,BITRATE_OPTIONS,false,b==ADAPT_RATE?7:b);
-                                if(changed==size&&pos==7){width.setText("");height.setText("");}
-                                if(changed==fps&&pos==6)custom.setText("");
-                                if(changed==bitrate&&pos==7)customRate.setText("");
-                                changed.setSelection(pos);refresh.run();
-                            }).create();
-                        prompt.setOnDismissListener(d->localPrompt[0]=false);prompt.show();return;
-                    }
-                    refresh.run();
+                    if(a.getSelectedItemPosition()==pos)refresh.run();
                 }
                 @Override public void onNothingSelected(AdapterView<?> a){}
             };
@@ -7705,7 +7725,7 @@ public class MainActivity extends Activity {
             selectedAdapter.notifyDataSetChanged();updateSelectionUi();
             if(format<0){
                 if(selectedOutputFormat()<3 || selectedOutputFormat()>6)setSelectedOutputFormat(
-                        h264Supported && clips.stream().anyMatch(c->c.isVideo() || c.still())?4:3);
+                        clips.stream().anyMatch(c->c.isVideo() || c.still())?preferredVideoFormat():3);
                 if(afterSave!=null)afterSave.run();return;
             }
             selectedRecycler.post(()->{
@@ -10802,7 +10822,7 @@ public class MainActivity extends Activity {
 
     private TextView addLabelWithTop(LinearLayout parent, String label, int color) {
         TextView view = text(label, 15, color, true);
-        view.setPadding(0, dp(17), 0, dp(5));
+        view.setPadding(0, dp(16), 0, dp(4));
         parent.addView(view);
         return view;
     }
@@ -10816,8 +10836,39 @@ public class MainActivity extends Activity {
         }
     }
 
-    private Spinner createSpinner(String[] values) {
-        Spinner spinner = new Spinner(this);
+    private final class PlanChoiceSpinner extends Spinner {
+        private java.util.function.BooleanSupplier guarded=()->false;
+        private java.util.function.IntConsumer propose;
+        private android.widget.ListPopupWindow choices;
+        PlanChoiceSpinner(){super(MainActivity.this,Spinner.MODE_DIALOG);}
+        void guard(java.util.function.BooleanSupplier active,java.util.function.IntConsumer choice){guarded=active;propose=choice;}
+        @Override public boolean performClick(){
+            if(!isEnabled()||getAdapter()==null||getCount()==0)return false;
+            if(choices!=null&&choices.isShowing())return true;
+            final android.widget.ListPopupWindow popup=new android.widget.ListPopupWindow(getContext());
+            choices=popup;popup.setAnchorView(this);popup.setWidth(getWidth());popup.setModal(true);
+            popup.setInputMethodMode(android.widget.ListPopupWindow.INPUT_METHOD_NOT_NEEDED);
+            popup.setAdapter((android.widget.ListAdapter)getAdapter());
+            popup.setOnItemClickListener((parent,view,position,id)->{
+                popup.dismiss();
+                if(position==getSelectedItemPosition())return;
+                // The menu is a proposal, not the Spinner's committed selection.
+                if(guarded.getAsBoolean()&&propose!=null)propose.accept(position);
+                else setSelection(position);
+            });
+            popup.setOnDismissListener(()->{if(choices==popup)choices=null;});
+            popup.show();popup.setSelection(getSelectedItemPosition());return true;
+        }
+        @Override public boolean onKeyDown(int key,android.view.KeyEvent event){
+            if(guarded.getAsBoolean()&&(key==android.view.KeyEvent.KEYCODE_DPAD_UP||key==android.view.KeyEvent.KEYCODE_DPAD_DOWN))return performClick();
+            return super.onKeyDown(key,event);
+        }
+        @Override protected void onDetachedFromWindow(){if(choices!=null)choices.dismiss();super.onDetachedFromWindow();}
+    }
+    private Spinner createPlanChoiceSpinner(String[] values){return createSpinner(values,true);}
+    private Spinner createSpinner(String[] values){return createSpinner(values,false);}
+    private Spinner createSpinner(String[] values,boolean planned) {
+        Spinner spinner = planned?new PlanChoiceSpinner():new Spinner(this);
         ArrayAdapter<String> adapter = new ArrayAdapter<>(
                 this, android.R.layout.simple_spinner_dropdown_item, values);
         spinner.setAdapter(adapter);
@@ -10909,6 +10960,11 @@ public class MainActivity extends Activity {
         right.setMarginStart(dp(5));
         row.addView(first, left);
         row.addView(second, right);
+    }
+
+    private LinearLayout.LayoutParams mainFieldParams(){
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,dp(48));
+        params.topMargin=dp(6);return params;
     }
 
     private LinearLayout.LayoutParams fieldParams() {

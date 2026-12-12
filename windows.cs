@@ -1459,7 +1459,7 @@ sealed class Studio {
  <Window.Resources>
   <Style TargetType='Button'>
    <Setter Property='Background' Value='#30323C'/><Setter Property='Foreground' Value='#F2F2F6'/>
-   <Setter Property='Padding' Value='12,7'/><Setter Property='Margin' Value='3'/><Setter Property='Cursor' Value='Hand'/>
+   <Setter Property='Padding' Value='11,6'/><Setter Property='Margin' Value='3'/><Setter Property='Cursor' Value='Hand'/>
    <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='Button'>
     <Border x:Name='base' Background='{TemplateBinding Background}' CornerRadius='6' Padding='{TemplateBinding Padding}'>
      <ContentPresenter HorizontalAlignment='Center' VerticalAlignment='Center'/>
@@ -1471,13 +1471,13 @@ sealed class Studio {
     </ControlTemplate.Triggers>
    </ControlTemplate></Setter.Value></Setter>
   </Style>
-  <Style TargetType='ComboBox'><Setter Property='Height' Value='29'/><Setter Property='Margin' Value='3'/>
+  <Style TargetType='ComboBox'><Setter Property='Height' Value='27'/><Setter Property='Margin' Value='3'/>
    <Setter Property='VerticalContentAlignment' Value='Center'/><Setter Property='Padding' Value='6,2'/></Style>
   <Style TargetType='TextBox'><Setter Property='Background' Value='#111218'/><Setter Property='Foreground' Value='White'/>
-   <Setter Property='BorderBrush' Value='#393B47'/><Setter Property='Padding' Value='6,5'/><Setter Property='Margin' Value='3'/></Style>
-  <Style TargetType='CheckBox'><Setter Property='Foreground' Value='#D3D5DE'/><Setter Property='Margin' Value='6,7'/><Setter Property='VerticalContentAlignment' Value='Center'/></Style>
-  <Style x:Key='head' TargetType='TextBlock'><Setter Property='FontSize' Value='14'/><Setter Property='FontWeight' Value='Bold'/><Setter Property='Margin' Value='5,11,4,9'/></Style>
-  <Style x:Key='hint' TargetType='TextBlock'><Setter Property='Foreground' Value='#A8AABB'/><Setter Property='Margin' Value='5,7,4,5'/><Setter Property='TextTrimming' Value='CharacterEllipsis'/></Style>
+   <Setter Property='BorderBrush' Value='#393B47'/><Setter Property='Padding' Value='6,4'/><Setter Property='Margin' Value='3'/></Style>
+  <Style TargetType='CheckBox'><Setter Property='Foreground' Value='#D3D5DE'/><Setter Property='Margin' Value='6,6'/><Setter Property='VerticalContentAlignment' Value='Center'/></Style>
+  <Style x:Key='head' TargetType='TextBlock'><Setter Property='FontSize' Value='14'/><Setter Property='FontWeight' Value='Bold'/><Setter Property='Margin' Value='5,10,4,8'/></Style>
+  <Style x:Key='hint' TargetType='TextBlock'><Setter Property='Foreground' Value='#A8AABB'/><Setter Property='Margin' Value='5,6,4,4'/><Setter Property='TextTrimming' Value='CharacterEllipsis'/></Style>
   <Style TargetType='ListBoxItem'><Setter Property='Padding' Value='4,6'/><Setter Property='Margin' Value='0,2'/><Setter Property='Foreground' Value='#E3E6F1'/>
    <Setter Property='HorizontalContentAlignment' Value='Stretch'/><Setter Property='Template'><Setter.Value>
     <ControlTemplate TargetType='ListBoxItem'><Border x:Name='item' CornerRadius='5' Background='#242630' Padding='{TemplateBinding Padding}'><ContentPresenter/></Border>
@@ -1555,12 +1555,12 @@ sealed class Studio {
       <UniformGrid Columns='2'><Button x:Name='crop'>自由裁剪</Button><Button x:Name='uncrop'>复位画面</Button></UniformGrid>
       <DockPanel><Button DockPanel.Dock='Right' x:Name='trim' Padding='10,6'>截取</Button>
        <UniformGrid Columns='2'><TextBox x:Name='start' ToolTip='起点（原片秒数）'/><TextBox x:Name='length' ToolTip='时长（变速后秒数）'/></UniformGrid></DockPanel>
-      <Separator Margin='5,9,5,0' Background='#363947'/>
+      <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>调色（全片）</TextBlock>
       <DockPanel><TextBlock x:Name='tempText' Style='{StaticResource hint}' Width='94'>色温 0</TextBlock><Slider x:Name='temp' Minimum='-100' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94'>锐度 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='captions' Padding='3,6'>字幕</Button><Button x:Name='pip' Padding='3,6'>重叠</Button><Button x:Name='poster' Padding='3,6'>封面</Button></UniformGrid>
-      <Separator Margin='5,9,5,0' Background='#363947'/>
+      <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>背景音乐</TextBlock>
       <DockPanel><Button x:Name='noMusic' DockPanel.Dock='Right' Padding='10,5'>移除</Button><Button x:Name='music' Padding='6,5'><TextBlock x:Name='musicTitle' MaxWidth='125' TextTrimming='CharacterEllipsis'>选择/导入音乐</TextBlock></Button></DockPanel>
       <DockPanel><TextBlock x:Name='gainText' Width='90' Style='{StaticResource hint}'>音量 35%</TextBlock>
@@ -1688,24 +1688,42 @@ sealed class Studio {
             Refresh(current,at);
         }};
         foreach(var parameter in new[]{new[]{"size","分辨率"},new[]{"fps","帧率"},new[]{"rateMode","码率"}}){
-            string name=parameter[0],label=parameter[1];
-            C(name).SelectionChanged+=(s,e)=>{
-                if(updating||project.Target<=0||C(name).SelectedIndex<0||Equals(C(name).SelectedItem,"自适应"))return;
-                string selected=C(name).SelectedItem.ToString();
+            string name=parameter[0],label=parameter[1];var box=C(name);
+            Func<bool> active=()=>!updating&&project.Target>0&&Equals(box.SelectedItem,"自适应");
+            Action<string> propose=selected=>{
+                if(!active()||selected=="自适应")return;
+                var form=Form();form.Children.Add(new TextBlock{Text="修改"+label+"将影响自适应已计算好的分配。是否继续？",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,6)});
+                if(Dialog("调整"+label,form,()=>{},null,"应用").ShowDialog()!=true)return;
                 updating=true;
                 try{
-                    C(name).SelectedItem="自适应";
-                    var form=Form();form.Children.Add(new TextBlock{Text="修改"+label+"将影响自适应已计算好的分配。是否继续？",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,6)});
-                    if(Dialog("调整"+label,form,()=>{},null,"应用").ShowDialog()!=true)return;
                     project.Target=0;project.OriginalTier=false;project.AdaptiveTier=0;
-                    SetManualOptions();
-                    C(name).SelectedItem=selected;
+                    SetManualOptions();box.SelectedItem=selected;
                     if(name=="size"&&selected=="自定义")Get<TextBox>("customSize").Text="";
                     if(name=="fps"&&selected=="自定义")Get<TextBox>("customFps").Text="";
                     if(name=="rateMode"&&selected=="自定义")Get<TextBox>("mbps").Text="";
                 }finally{updating=false;}
                 dirty=true;UpdateEstimate();
             };
+            Action open=()=>{
+                var menu=new ContextMenu{PlacementTarget=box,Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom,MinWidth=box.ActualWidth};
+                foreach(var option in box.Items.Cast<object>()){
+                    string value=option.ToString();
+                    var item=new MenuItem{Header=value,IsCheckable=true,IsChecked=value=="自适应"};
+                    item.Click+=(sender,args)=>{menu.IsOpen=false;if(value!="自适应")box.Dispatcher.BeginInvoke(new Action(()=>propose(value)));};
+                    menu.Items.Add(item);
+                }
+                menu.IsOpen=true;
+            };
+            box.PreviewMouseLeftButtonDown+=(sender,args)=>{if(active()){args.Handled=true;open();}};
+            box.PreviewKeyDown+=(sender,args)=>{
+                if(active()&&(args.Key==Key.Up||args.Key==Key.Down||args.Key==Key.Left||args.Key==Key.Right||args.Key==Key.Enter||args.Key==Key.Space||args.Key==Key.F4||args.Key==Key.System||args.Key==Key.Home||args.Key==Key.End||args.Key==Key.PageUp||args.Key==Key.PageDown)){
+                    args.Handled=true;open();
+                }
+            };
+            box.PreviewMouseWheel+=(sender,args)=>{if(active())args.Handled=true;};
+            box.PreviewTextInput+=(sender,args)=>{if(active())args.Handled=true;};
+            // Also intercept automation or touch that opens the standard ComboBox popup.
+            box.DropDownOpened+=(sender,args)=>{if(active()){box.IsDropDownOpen=false;box.Dispatcher.BeginInvoke(open);}};
         }
         foreach(string n in new[]{"size","fps","quality","format","times","rateMode"})C(n).SelectionChanged+=(s,e)=>{if(!updating)dirty=true;};
         Bind("plan",PickPlan);
