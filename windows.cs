@@ -1571,17 +1571,17 @@ sealed class Studio {
        <Slider x:Name='volume' Minimum='0' Maximum='200' TickFrequency='5' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='reverse'>倒放</Button><Button x:Name='rotate'>旋转</Button><Button x:Name='mirror'>镜像</Button></UniformGrid>
       <Button x:Name='crop'>自由裁剪</Button>
-      <DockPanel LastChildFill='True'><Button x:Name='confirmGeometry' DockPanel.Dock='Right' ToolTip='完成画面调整' Width='34' Padding='2,5'>✓</Button><Button x:Name='uncrop' DockPanel.Dock='Left' Padding='6,5'>还原</Button><CheckBox x:Name='allGeometry' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
+      <DockPanel LastChildFill='True'><Button x:Name='confirmGeometry' DockPanel.Dock='Right' ToolTip='完成画面调整' Width='34' Padding='2,4'>✓</Button><Button x:Name='uncrop' DockPanel.Dock='Left' Padding='6,4'>还原</Button><CheckBox x:Name='allGeometry' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
       <DockPanel><Button DockPanel.Dock='Right' x:Name='trim' Padding='10,6'>截取</Button>
        <UniformGrid Columns='2'><TextBox x:Name='start' ToolTip='起点（原片秒数）'/><TextBox x:Name='length' ToolTip='时长（变速后秒数）'/></UniformGrid></DockPanel>
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>调色（当前片段）</TextBlock>
-      <DockPanel><TextBlock x:Name='brightText' Style='{StaticResource hint}' Width='94'>亮度 0</TextBlock><Slider x:Name='bright' Minimum='-50' Maximum='50' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel><TextBlock x:Name='contrastText' Style='{StaticResource hint}' Width='94'>对比度 100</TextBlock><Slider x:Name='contrast' Minimum='50' Maximum='150' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel><TextBlock x:Name='satText' Style='{StaticResource hint}' Width='94'>饱和度 100</TextBlock><Slider x:Name='sat' Minimum='0' Maximum='200' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel><TextBlock x:Name='tempText' Style='{StaticResource hint}' Width='94'>色温 0</TextBlock><Slider x:Name='temp' Minimum='-100' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94'>锐化 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <DockPanel LastChildFill='True'><Button x:Name='confirmColor' DockPanel.Dock='Right' ToolTip='完成调色' Width='34' Padding='2,5'>✓</Button><Button x:Name='resetColor' DockPanel.Dock='Left' Padding='6,5'>还原</Button><CheckBox x:Name='allColor' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
+      <DockPanel><TextBlock x:Name='brightText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>亮度 0</TextBlock><Slider x:Name='bright' Minimum='-50' Maximum='50' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='contrastText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>对比度 100</TextBlock><Slider x:Name='contrast' Minimum='50' Maximum='150' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='satText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>饱和度 100</TextBlock><Slider x:Name='sat' Minimum='0' Maximum='200' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='tempText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>色温 0</TextBlock><Slider x:Name='temp' Minimum='-100' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>锐化 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
+      <DockPanel LastChildFill='True'><Button x:Name='confirmColor' DockPanel.Dock='Right' ToolTip='完成调色' Width='34' Padding='2,4'>✓</Button><Button x:Name='resetColor' DockPanel.Dock='Left' Padding='6,4'>还原</Button><CheckBox x:Name='allColor' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='captions' Padding='3,6'>字幕</Button><Button x:Name='pip' Padding='3,6'>重叠</Button><Button x:Name='poster' Padding='3,6'>封面</Button></UniformGrid>
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>背景音乐</TextBlock>

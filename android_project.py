@@ -5850,6 +5850,7 @@ public class MainActivity extends Activity {
         final LinearLayout[] pages={column(),column(),column()};
         final LinearLayout tools=new LinearLayout(MainActivity.this);
         final LinearLayout inspector=new LinearLayout(MainActivity.this);
+        final LinearLayout geometryActions=horizontalRow(),colorActions=horizontalRow();
         final LinearLayout body=column(),stage=column(),controls=column();
         int panel=-1;
         final Spinner crop=darkSpinner(EDIT_CROP_OPTIONS),rotation=darkSpinner(EDIT_ROTATION_OPTIONS);
@@ -6008,9 +6009,17 @@ public class MainActivity extends Activity {
             ScrollView scroll=new ScrollView(MainActivity.this);
             scroll.addView(content);
             inspector.setBackgroundColor(0xFF24252E);
-            inspector.setPadding(dp(9),dp(4),dp(3),dp(4));
-            inspector.addView(scroll,new LinearLayout.LayoutParams(0,-1,1));
-            inspector.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(48),dp(48)));
+            inspector.setOrientation(LinearLayout.VERTICAL);
+            inspector.setPadding(dp(9),dp(3),dp(9),dp(3));
+            inspector.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+            LinearLayout footer=horizontalRow();footer.setGravity(Gravity.CENTER_VERTICAL);
+            footer.addView(geometryActions,new LinearLayout.LayoutParams(0,dp(36),1));
+            footer.addView(colorActions,new LinearLayout.LayoutParams(0,dp(36),1));
+            // Weighted space also keeps the speed-panel confirmation at the right edge.
+            View spacer=new View(MainActivity.this);spacer.setTag("speedFooterSpace");
+            footer.addView(spacer,new LinearLayout.LayoutParams(0,dp(36),1));
+            footer.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(44),dp(36)));
+            inspector.addView(footer,new LinearLayout.LayoutParams(-1,dp(36)));
             inspector.setVisibility(View.GONE);controls.addView(inspector,new LinearLayout.LayoutParams(-1,dp(172)));
             controls.addView(rail,new LinearLayout.LayoutParams(-1,dp(68)));
         }
@@ -6032,6 +6041,9 @@ public class MainActivity extends Activity {
                 panels[i].setSelected(i==panel);
                 pages[i].setVisibility(i==panel?View.VISIBLE:View.GONE);
             }
+            geometryActions.setVisibility(panel==1?View.VISIBLE:View.GONE);
+            colorActions.setVisibility(panel==2?View.VISIBLE:View.GONE);
+            inspector.findViewWithTag("speedFooterSpace").setVisibility(panel==0?View.VISIBLE:View.GONE);
             ((ScrollView)inspector.getChildAt(0)).scrollTo(0,0);
             inspector.setVisibility(panel<0?View.GONE:View.VISIBLE);
             sizeEditor();
@@ -6065,8 +6077,8 @@ public class MainActivity extends Activity {
                 b.getLayoutParams().width="音视频分离".contentEquals(b.getText())?dp(80):buttonWidth;
             }
             int reserve=landscape?dp(58):dp(168);
-            inspector.getLayoutParams().height=Math.min(dp(panel==1?132:panel==2?236:170),
-                    Math.max(dp(60),height-track-bar-reserve));
+            inspector.getLayoutParams().height=Math.min(dp(panel==1?122:panel==2?216:180),
+                    Math.max(dp(78),height-track-bar-reserve));
             body.requestLayout();
         }
         void open(List<SelectedItem> inputs){
@@ -6490,12 +6502,12 @@ public class MainActivity extends Activity {
         void setupSpeed(){
             LinearLayout page=pages[0],head=new LinearLayout(MainActivity.this);
             head.setGravity(Gravity.CENTER_VERTICAL);
-            head.addView(localSpeed,new LinearLayout.LayoutParams(dp(76),dp(38)));
-            head.addView(allSpeed,new LinearLayout.LayoutParams(dp(62),dp(38)));
+            head.addView(localSpeed,new LinearLayout.LayoutParams(dp(76),dp(34)));
+            head.addView(allSpeed,new LinearLayout.LayoutParams(dp(62),dp(34)));
             speedLabel.setGravity(Gravity.CENTER);
-            head.addView(speedLabel,new LinearLayout.LayoutParams(0,dp(38),1));page.addView(head);
+            head.addView(speedLabel,new LinearLayout.LayoutParams(0,dp(34),1));page.addView(head);
             rate.setMin(25);rate.setMax(1000);rate.setContentDescription("播放速度");
-            page.addView(rate,new LinearLayout.LayoutParams(-1,dp(40)));
+            page.addView(rate,new LinearLayout.LayoutParams(-1,dp(36)));
             rate.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
                 @Override public void onStartTrackingTouch(SeekBar b){pause();}
                 @Override public void onProgressChanged(SeekBar b,int pos,boolean fromUser){
@@ -6506,13 +6518,13 @@ public class MainActivity extends Activity {
             LinearLayout choices=new LinearLayout(MainActivity.this);
             for(int value:new int[]{50,100,150,200,400,1000}){
                 Button b=tool(formatSpeedMultiplier(value/100.0),()->changeSpeed(value/100.0));
-                LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(36),1);
+                LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(32),1);
                 params.setMarginEnd(dp(3));choices.addView(b,params);
             }
             page.addView(choices,matchWrap());
             pitchBar.setMax(24);pitchBar.setProgress(12);pitchBar.setContentDescription("变调（半音）");
-            LinearLayout pitchRow=horizontalRow();pitchRow.addView(pitchLabel,new LinearLayout.LayoutParams(dp(92),dp(36)));
-            pitchRow.addView(pitchBar,new LinearLayout.LayoutParams(0,dp(36),1));pitchRow.addView(tool("复位",()->changePitch(1)),new LinearLayout.LayoutParams(dp(48),dp(36)));page.addView(pitchRow,matchWrap());
+            LinearLayout pitchRow=horizontalRow();pitchRow.addView(pitchLabel,new LinearLayout.LayoutParams(dp(92),dp(32)));
+            pitchRow.addView(pitchBar,new LinearLayout.LayoutParams(0,dp(32),1));pitchRow.addView(tool("复位",()->changePitch(1)),new LinearLayout.LayoutParams(dp(48),dp(32)));page.addView(pitchRow,matchWrap());
             pitchBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
                 public void onStartTrackingTouch(SeekBar b){pause();}
                 public void onProgressChanged(SeekBar b,int pos,boolean user){if(user)pitchLabel.setText("变调 "+(pos-12)+" 半音");}
@@ -6574,38 +6586,41 @@ public class MainActivity extends Activity {
                 }
                 public void onStopTrackingTouch(SeekBar b){visualGesture=false;}
             });
-            line.addView(bar,new LinearLayout.LayoutParams(0,dp(38),1));pages[2].addView(line,matchWrap());
+            line.addView(bar,new LinearLayout.LayoutParams(0,dp(34),1));pages[2].addView(line,matchWrap());
         }
         void setupVisuals(){
             updating=true;
             crop.setSelection(initial.cropMode);rotation.setSelection(initial.rotationDegrees/90);
             LinearLayout choices=new LinearLayout(MainActivity.this);
-            choices.addView(crop,new LinearLayout.LayoutParams(0,dp(44),1));
-            choices.addView(rotation,new LinearLayout.LayoutParams(0,dp(44),1));
+            choices.addView(crop,new LinearLayout.LayoutParams(0,dp(40),1));
+            choices.addView(rotation,new LinearLayout.LayoutParams(0,dp(40),1));
             pages[1].addView(choices,matchWrap());
             crop.setContentDescription("裁剪画面");rotation.setContentDescription("旋转画面");
             mirrorX.setText("水平镜像");mirrorY.setText("垂直镜像");
             mirrorX.setTextSize(13);mirrorY.setTextSize(13);
             mirrorX.setChecked(initial.flipHorizontal);mirrorY.setChecked(initial.flipVertical);
             LinearLayout mirrors=new LinearLayout(MainActivity.this);
-            mirrors.addView(mirrorX,new LinearLayout.LayoutParams(0,dp(42),1));
-            mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(42),1));
-            mirrors.addView(resetCrop,new LinearLayout.LayoutParams(dp(48),dp(40)));
+            mirrors.addView(mirrorX,new LinearLayout.LayoutParams(0,dp(38),1));
+            mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(38),1));
             pages[1].addView(mirrors,matchWrap());
             allGeometry.setText("应用到全片");allGeometry.setTextSize(13);
             allGeometry.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
-            pages[1].addView(allGeometry,new LinearLayout.LayoutParams(-1,dp(36)));
+            geometryActions.setGravity(Gravity.CENTER_VERTICAL);
+            resetCrop.setText("裁剪复位");resetCrop.setBackground(touch(0xFF353642,10));
+            geometryActions.addView(resetCrop,new LinearLayout.LayoutParams(dp(76),dp(34)));
+            LinearLayout.LayoutParams geometryScope=new LinearLayout.LayoutParams(-2,dp(36));geometryScope.setMarginStart(dp(8));
+            geometryActions.addView(allGeometry,geometryScope);
             colorBar(brightness,"亮度",100,initial.brightness+50,-50);
             colorBar(contrast,"对比度",100,initial.contrast-50,50);
             colorBar(saturation,"饱和度",200,initial.saturation,0);
             colorBar(temperature,"色温",200,initial.temperature+100,-100);
             colorBar(sharpness,"锐化",100,initial.sharpness,0);
-            LinearLayout colorActions=horizontalRow();colorActions.setGravity(Gravity.CENTER_VERTICAL);
-            colorActions.addView(tool("还原",this::neutral),new LinearLayout.LayoutParams(dp(64),dp(36)));
+            colorActions.setGravity(Gravity.CENTER_VERTICAL);
+            colorActions.addView(tool("还原",this::neutral),new LinearLayout.LayoutParams(dp(60),dp(34)));
             allColor.setText("应用到全片");allColor.setTextSize(13);
             allColor.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
             LinearLayout.LayoutParams scopeParams=new LinearLayout.LayoutParams(-2,dp(36));scopeParams.setMarginStart(dp(8));
-            colorActions.addView(allColor,scopeParams);pages[2].addView(colorActions,matchWrap());
+            colorActions.addView(allColor,scopeParams);
             AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){
                 @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){visual(false);}
                 @Override public void onNothingSelected(AdapterView<?> parent){}
