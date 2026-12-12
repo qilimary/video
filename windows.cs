@@ -1570,8 +1570,8 @@ sealed class Studio {
       <DockPanel><TextBlock x:Name='volText' Style='{StaticResource hint}' Width='94'>音量 100%</TextBlock>
        <Slider x:Name='volume' Minimum='0' Maximum='200' TickFrequency='5' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='reverse'>倒放</Button><Button x:Name='rotate'>旋转</Button><Button x:Name='mirror'>镜像</Button></UniformGrid>
-      <UniformGrid Columns='2'><Button x:Name='crop'>自由裁剪</Button><Button x:Name='uncrop'>复位画面</Button></UniformGrid>
-      <Button x:Name='allGeometry'>应用画面设置到全片</Button>
+      <Button x:Name='crop'>自由裁剪</Button>
+      <DockPanel LastChildFill='True'><Button x:Name='confirmGeometry' DockPanel.Dock='Right' ToolTip='完成画面调整' Width='34' Padding='2,5'>✓</Button><Button x:Name='uncrop' DockPanel.Dock='Left' Padding='6,5'>还原</Button><CheckBox x:Name='allGeometry' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
       <DockPanel><Button DockPanel.Dock='Right' x:Name='trim' Padding='10,6'>截取</Button>
        <UniformGrid Columns='2'><TextBox x:Name='start' ToolTip='起点（原片秒数）'/><TextBox x:Name='length' ToolTip='时长（变速后秒数）'/></UniformGrid></DockPanel>
       <Separator Margin='5,8,5,0' Background='#363947'/>
@@ -1581,7 +1581,7 @@ sealed class Studio {
       <DockPanel><TextBlock x:Name='satText' Style='{StaticResource hint}' Width='94'>饱和度 100</TextBlock><Slider x:Name='sat' Minimum='0' Maximum='200' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <DockPanel><TextBlock x:Name='tempText' Style='{StaticResource hint}' Width='94'>色温 0</TextBlock><Slider x:Name='temp' Minimum='-100' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
       <DockPanel><TextBlock x:Name='sharpText' Style='{StaticResource hint}' Width='94'>锐化 0</TextBlock><Slider x:Name='sharp' Minimum='0' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <UniformGrid Columns='2'><Button x:Name='resetColor'>恢复原色</Button><Button x:Name='allColor'>应用调色到全片</Button></UniformGrid>
+      <DockPanel LastChildFill='True'><Button x:Name='confirmColor' DockPanel.Dock='Right' ToolTip='完成调色' Width='34' Padding='2,5'>✓</Button><Button x:Name='resetColor' DockPanel.Dock='Left' Padding='6,5'>还原</Button><CheckBox x:Name='allColor' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
       <UniformGrid Columns='3'><Button x:Name='captions' Padding='3,6'>字幕</Button><Button x:Name='pip' Padding='3,6'>重叠</Button><Button x:Name='poster' Padding='3,6'>封面</Button></UniformGrid>
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>背景音乐</TextBlock>
@@ -1767,8 +1767,8 @@ sealed class Studio {
         Bind("rotate",()=>Edit(c=>c.Rotation=(c.Rotation+90)%360));Bind("mirror",()=>Edit(c=>c.Mirror=!c.Mirror));
         Bind("uncrop",()=>Edit(c=>{c.Left=c.Top=0;c.Right=c.Bottom=1;c.Rotation=0;c.Mirror=false;}));
         Bind("crop",()=>{Pause();cropping=!cropping;LayoutImage();});
-        Bind("allGeometry",()=>{if(Active==null)return;Remember();var selected=Active.Clone();foreach(var c in project.Clips)c.CopyGeometry(selected);heldClip=null;Refresh(current,position);});
-        Bind("allColor",()=>{if(Active==null)return;Remember();var selected=Active.Clone();foreach(var c in project.Clips)c.CopyColor(selected);heldClip=null;Refresh(current,position);});
+        Bind("confirmGeometry",()=>ConfirmVisualScope(false));
+        Bind("confirmColor",()=>ConfirmVisualScope(true));
         Bind("resetColor",()=>Edit(c=>c.CopyColor(new Clip())));
         Bind("expand",Expand);
         Bind("music",ChooseMusic);
@@ -2384,7 +2384,7 @@ sealed class Studio {
     }
     void Reset(Project p,string path){
         Pause();StopFrames();ClearPip();photos.Clear();pipFallback.Clear();failed.Clear();
-        player.Close();source=bgm=null;bg.Close();current=-1;
+        player.Close();source=bgm=null;bg.Close();current=-1;ClearVisualScope();
         project=p;projectPath=path;undo.Clear();redo.Clear();library.Clear();items.Items.Clear();
         foreach(var c in p.Clips.GroupBy(x=>x.FileName).Select(x=>x.First())){
             var original=new Clip{W=c.W,H=c.H,Fps=c.Fps,Original=c.Original,Length=c.Original,Photo=c.Photo,Gif=c.Gif,H264=c.H264,Audio=c.Audio,FileName=c.FileName};
@@ -2771,7 +2771,16 @@ sealed class Studio {
     }
     void Restore(List<State> from,List<State> to){
         if(from.Count==0)return;Pause();to.Add(Capture());var state=from.Last();from.RemoveAt(from.Count-1);
-        project=state.data;dirty=true;Refresh(state.index,state.at);
+        project=state.data;dirty=true;ClearVisualScope();Refresh(state.index,state.at);
+    }
+    void ClearVisualScope(){Check("allGeometry").IsChecked=false;Check("allColor").IsChecked=false;}
+    void ConfirmVisualScope(bool colors){
+        if(Active==null)return;
+        var scope=Check(colors?"allColor":"allGeometry");
+        bool whole=scope.IsChecked==true;scope.IsChecked=false;
+        if(whole){Remember();var selected=Active.Clone();foreach(var c in project.Clips){if(colors)c.CopyColor(selected);else c.CopyGeometry(selected);}heldClip=null;Refresh(current,position);}
+        else if(!colors&&cropping){cropping=false;LayoutImage();}
+        T("status").Text=whole?(colors?"已应用调色到全片":"已应用画面设置到全片"):(colors?"已完成调色":"已完成画面调整");
     }
     void Edit(Action<Clip> act){if(Active==null)return;Remember();act(Active);heldClip=null;Refresh(current,position);}
     void Copy(){if(Active==null)return;Remember();var copy=Active.Clone();Active.Transition=0;project.Clips.Insert(current+1,copy);Refresh(current+1,0);}
@@ -2793,7 +2802,7 @@ sealed class Studio {
         Remember();Active.Start=Active.Photo?0:a;Active.Length=Active.Photo?b*Active.Rate:Math.Min(Active.Original-a,b*Active.Rate);Refresh(current,0);
     }
     void Refresh(int index,double offset){
-        if(index!=current)Check("all").IsChecked=false;
+        if(index!=current){Check("all").IsChecked=false;ClearVisualScope();}
         current=index;position=Active==null?0:Limit(offset,0,Active.Duration);cropping=false;
         starts=new double[project.Clips.Count+1];
         for(int i=0;i<project.Clips.Count;i++)starts[i+1]=starts[i]+project.Clips[i].Duration;
@@ -2809,7 +2818,7 @@ sealed class Studio {
         S("bright").Value=has?c.Brightness:0;S("bright").IsEnabled=has;T("brightText").Text="亮度 "+S("bright").Value;
         S("contrast").Value=has?c.Contrast:100;S("contrast").IsEnabled=has;T("contrastText").Text="对比度 "+S("contrast").Value;
         S("sat").Value=has?c.Saturation:100;S("sat").IsEnabled=has;T("satText").Text="饱和度 "+S("sat").Value;
-        B("allGeometry").IsEnabled=B("allColor").IsEnabled=B("resetColor").IsEnabled=has;
+        Check("allGeometry").IsEnabled=Check("allColor").IsEnabled=B("confirmGeometry").IsEnabled=B("confirmColor").IsEnabled=B("resetColor").IsEnabled=has;
         S("gain").Value=project.Gain*100;T("gainText").Text="音量 "+S("gain").Value+"%";
         Get<StackPanel>("empty").Visibility=has?Visibility.Collapsed:Visibility.Visible;
         B("undo").IsEnabled=undo.Count>0;B("redo").IsEnabled=redo.Count>0;
@@ -2960,7 +2969,7 @@ sealed class Studio {
         bool changed=index!=current;
         if(changed){
             if(current>=0&&current<cells.Count)cells[current].BorderBrush=plain;
-            current=index;cells[index].BorderBrush=accent;cropping=false;Check("all").IsChecked=false;Inspector();
+            current=index;cells[index].BorderBrush=accent;cropping=false;Check("all").IsChecked=false;ClearVisualScope();Inspector();
         }
         position=Limit(at,0,current==project.Clips.Count-1?Total-starts[current]:Active.Duration);Display();
         if(drag){if(!seekTimer.IsEnabled)seekTimer.Start();}

@@ -5854,6 +5854,7 @@ public class MainActivity extends Activity {
         int panel=-1;
         final Spinner crop=darkSpinner(EDIT_CROP_OPTIONS),rotation=darkSpinner(EDIT_ROTATION_OPTIONS);
         final CheckBox mirrorX=new CheckBox(dark),mirrorY=new CheckBox(dark);
+        final CheckBox allGeometry=new CheckBox(dark),allColor=new CheckBox(dark);
         final SeekBar brightness=new SeekBar(dark),contrast=new SeekBar(dark),
                 saturation=new SeekBar(dark),temperature=new SeekBar(dark),sharpness=new SeekBar(dark),rate=new SeekBar(dark);
         final TextView speedLabel=text("",14,ink,true);
@@ -6009,11 +6010,18 @@ public class MainActivity extends Activity {
             inspector.setBackgroundColor(0xFF24252E);
             inspector.setPadding(dp(9),dp(4),dp(3),dp(4));
             inspector.addView(scroll,new LinearLayout.LayoutParams(0,-1,1));
-            inspector.addView(transportButton("完成调整",Kind.DONE,()->showPanel(-1)),new LinearLayout.LayoutParams(dp(48),dp(48)));
+            inspector.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(48),dp(48)));
             inspector.setVisibility(View.GONE);controls.addView(inspector,new LinearLayout.LayoutParams(-1,dp(172)));
             controls.addView(rail,new LinearLayout.LayoutParams(-1,dp(68)));
         }
+        void finishVisualPanel(){
+            if(panel==1&&allGeometry.isChecked())applyVisualAll(false);
+            else if(panel==2&&allColor.isChecked())applyVisualAll(true);
+            showPanel(-1);
+        }
+        void clearVisualScope(){allGeometry.setChecked(false);allColor.setChecked(false);}
         void showPanel(int wanted){
+            clearVisualScope();
             panel=panel==wanted?-1:wanted;
             if(panel>0)clearMusicSelection();
             if(panel==0)speedScope(false);
@@ -6057,7 +6065,7 @@ public class MainActivity extends Activity {
                 b.getLayoutParams().width="音视频分离".contentEquals(b.getText())?dp(80):buttonWidth;
             }
             int reserve=landscape?dp(58):dp(168);
-            inspector.getLayoutParams().height=Math.min(dp(panel==1?96:panel==2?236:170),
+            inspector.getLayoutParams().height=Math.min(dp(panel==1?132:panel==2?236:170),
                     Math.max(dp(60),height-track-bar-reserve));
             body.requestLayout();
         }
@@ -6584,14 +6592,20 @@ public class MainActivity extends Activity {
             mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(42),1));
             mirrors.addView(resetCrop,new LinearLayout.LayoutParams(dp(48),dp(40)));
             pages[1].addView(mirrors,matchWrap());
-            pages[1].addView(tool("应用画面设置到全片",()->applyVisualAll(false)),new LinearLayout.LayoutParams(-1,dp(36)));
+            allGeometry.setText("应用到全片");allGeometry.setTextSize(13);
+            allGeometry.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
+            pages[1].addView(allGeometry,new LinearLayout.LayoutParams(-1,dp(36)));
             colorBar(brightness,"亮度",100,initial.brightness+50,-50);
             colorBar(contrast,"对比度",100,initial.contrast-50,50);
             colorBar(saturation,"饱和度",200,initial.saturation,0);
             colorBar(temperature,"色温",200,initial.temperature+100,-100);
             colorBar(sharpness,"锐化",100,initial.sharpness,0);
-            pages[2].addView(tool("恢复原色",this::neutral),new LinearLayout.LayoutParams(-1,dp(36)));
-            pages[2].addView(tool("应用调色到全片",()->applyVisualAll(true)),new LinearLayout.LayoutParams(-1,dp(36)));
+            LinearLayout colorActions=horizontalRow();colorActions.setGravity(Gravity.CENTER_VERTICAL);
+            colorActions.addView(tool("还原",this::neutral),new LinearLayout.LayoutParams(dp(64),dp(36)));
+            allColor.setText("应用到全片");allColor.setTextSize(13);
+            allColor.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
+            LinearLayout.LayoutParams scopeParams=new LinearLayout.LayoutParams(-2,dp(36));scopeParams.setMarginStart(dp(8));
+            colorActions.addView(allColor,scopeParams);pages[2].addView(colorActions,matchWrap());
             AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){
                 @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){visual(false);}
                 @Override public void onNothingSelected(AdapterView<?> parent){}
@@ -7337,7 +7351,7 @@ public class MainActivity extends Activity {
             next=Math.max(0,Math.min(next,clips.size()-1));
             SelectedItem item=clips.get(next);
             if(next!=index){
-                index=next;
+                clearVisualScope();index=next;
                 visualGesture=false;
                 timeline.setContentDescription("剪辑时间轴，"+item.name+(item.reversed?"，倒放":""));
                 flip.setText(item.still()?"时长":"倒放");
