@@ -2456,7 +2456,7 @@ sealed class Studio {
     void PickPlan(){
         if(Active==null)return;ReadOptions();
         var p=Flag("separate")?project.Part(0):project.Clone();
-        string[] names={"省空间","一般","清晰","极致","自定义","解除限制"};
+        string[] names={"精简","一般","清晰","极致","自定义","解除限制"};
         for(int i=0;i<4;i++){
             long bytes=p.Suggest(i);var model=p.Clone();model.Plan(bytes,i);
             var clip=model.Clips[0];double k=model.Bound/(double)Math.Min(clip.OutW,clip.OutH);
@@ -2499,7 +2499,7 @@ sealed class Studio {
         try{
             var first=await Task.Run(()=>Documents.PdfInfo(paths[0]));
             if(closing)return;
-            var form=Form();var list=new[]{"省空间","一般","清晰","极致","自定义"};
+            var form=Form();var list=new[]{"精简","一般","清晰","极致","自定义"};
             for(int i=0;i<4;i++){
                 long size=first.Preset(i);double k=first.Scale(size);
                 list[i]+="   "+Math.Round(first.W*k)+"×"+Math.Round(first.H*k)+"（预计 "+Mb((long)(size*(first.Vector?1:.9)))+"～"+Mb(size)+"）";

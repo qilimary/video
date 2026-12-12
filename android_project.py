@@ -4654,6 +4654,7 @@ public class MainActivity extends Activity {
     private Spinner gifReplaySpinner;
     private View gifReplayLabel;
     private SeekBar qualitySeek;
+    private TextView qualityHint;
     private View resolutionLabel;
     private View resolutionCustomRow;
     private View fpsLabel;
@@ -4836,6 +4837,10 @@ public class MainActivity extends Activity {
             @Override public void onStopTrackingTouch(SeekBar seekBar) { }
         });
         panel.addView(qualitySeek, matchWrap());
+        qualityHint = text("质量越高，保留的细节越多，文件通常越大。", 12, SECONDARY_TEXT, false);
+        qualityHint.setPadding(dp(4), 0, dp(4), dp(2));
+        qualityHint.setVisibility(View.GONE);
+        panel.addView(qualityHint, matchWrap());
 
         resolutionLabel = addLabelWithTop(panel, "输出分辨率", PRIMARY_TEXT);
         resolutionSpinner = createSpinner(RESOLUTION_OPTIONS);
@@ -5084,7 +5089,7 @@ public class MainActivity extends Activity {
         int format = selectedOutputFormat();
         planControls(format);
         if (format < 0) {
-            setViewsVisible(false, qualityText, qualitySeek, resolutionLabel, resolutionSpinner,
+            setViewsVisible(false, qualityText, qualitySeek, qualityHint, resolutionLabel, resolutionSpinner,
                     resolutionCustomRow, fpsLabel, fpsSpinner, customFpsEdit, bitrateLabel,
                     bitrateSpinner,
                     customBitrateEdit, loopLabel, loopSpinner, customLoopEdit,
@@ -5127,7 +5132,7 @@ public class MainActivity extends Activity {
 
         // Remove irrelevant controls from the layout instead of leaving disabled rows that the
         // user must scroll past. Custom fields are also only present while their option is active.
-        setViewsVisible(imageQuality, qualityText, qualitySeek);
+        setViewsVisible(imageQuality, qualityText, qualitySeek, qualityHint);
         setViewsVisible(!hideMediaControls, resolutionLabel, resolutionSpinner);
         setViewsVisible(!hideMediaControls && resolutionPosition == 7, resolutionCustomRow);
         setViewsVisible(animated, fpsLabel, fpsSpinner);
@@ -20064,7 +20069,7 @@ import java.util.Locale;
 /** Decimal megabytes. Include audio, mux tables, and any embedded cover in the same budget. */
 final class SizePlan {
     static final int MB=1_000_000;
-    static final String[] LABELS={"省空间","一般","清晰","极致","自定义"};
+    static final String[] LABELS={"精简","一般","清晰","极致","自定义"};
     static final int[] SHORT={480,720,1080,2160};
     static final double[] BPP={.075,.10,.14,.19};
     static final int[] QUALITY={55,72,84,94};
