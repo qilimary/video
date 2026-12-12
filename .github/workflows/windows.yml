@@ -1,3 +1,4 @@
+
 name: Windows
 
 on:
@@ -14,18 +15,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - shell: pwsh
+      - name: Prepare dependencies and build Windows app
+        shell: pwsh
         run: |
-          mkdir dist
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
           python -m pip install pillow imageio-ffmpeg==0.6.0
           python -c "from PIL import Image; import imageio_ffmpeg as f, shutil; Image.open('转换.png').resize((256,256)).save('app.ico'); shutil.copyfile(f.get_ffmpeg_exe(),'dist/ffmpeg.exe')"
           if ($LASTEXITCODE) { exit 1 }
 
-          $csc = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe" | Select-Object -First 1
-          $ref = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
-          $libs = 'mscorlib,System,System.Core,System.Xml,System.Xaml,WindowsBase,PresentationCore,PresentationFramework,System.IO.Compression,System.Speech'.Split(',') | ForEach-Object { "/r:$ref\$_.dll" }
+          Write-Host 'Downloading PDFsharp 1.50.5147'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/pdfsharp/1.50.5147/pdfsharp.1.50.5147.nupkg' -OutFile pdfsharp.zip
+          if ((Get-FileHash pdfsharp.zip -Algorithm SHA256).Hash -ne '23b2db22069c7bcd8849a1b48345cf2a3a6485592cacc4efb5d217e9c83141a1') { throw 'PDFsharp checksum mismatch' }
+          Expand-Archive pdfsharp.zip -DestinationPath pdfsharp
+          Copy-Item pdfsharp/lib/net20/PdfSharp.dll dist/PdfSharp.dll
+          $pdfRef = "/reference:$((Resolve-Path -LiteralPath 'dist/PdfSharp.dll').Path)"
+          Write-Host "PDFsharp compiler reference: $pdfRef"
+          @'
+          PDFsharp 1.50.5147
+          Copyright (c) 2005-2019 empira Software GmbH, Troisdorf, Germany
 
-          & $csc.FullName /noconfig /nostdlib /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:app.ico /out:dist\FormatConverter.exe @libs windows.cs
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          '@ | Set-Content dist/PDFsharp-LICENSE.txt -Encoding utf8
+
+          $csc = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\MSBuild\Current\Bin\Roslyn\csc.exe" | Select-Object -First 1
+          if (-not $csc) { throw "C# compiler not found" }
+          $ref = "$([Environment]::GetFolderPath('ProgramFilesX86'))\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8"
+          $libs = 'mscorlib,System,System.Core,System.Xml,System.Xaml,WindowsBase,PresentationCore,PresentationFramework,System.IO.Compression,System.Speech,System.Drawing'.Split(',') | ForEach-Object { "/r:$ref\$_.dll" }
+
+          & $csc.FullName /noconfig /nostdlib /codepage:65001 /target:winexe /platform:x64 /optimize+ /win32icon:app.ico /out:dist\FormatConverter.exe @libs $pdfRef windows.cs
           if ($LASTEXITCODE) { exit 1 }
 
           $p = Start-Process dist\FormatConverter.exe -ArgumentList '--check' -Wait -PassThru
@@ -35,5 +69,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FormatConverter-Windows-x64
+          name: FormatConverter-Windows-1.2.2-x64
           path: dist/
