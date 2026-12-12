@@ -522,7 +522,13 @@ static class Engine {
     // Rebuild the GIF timestamps in centiseconds after paletteuse, not before it.
     static int GifFrameRate(Project p){return Math.Min(50,p.Frequency);}
     static int GifFrames(double seconds,int fps){return Math.Max(1,(int)Math.Round(seconds*fps,MidpointRounding.AwayFromZero));}
-    static string GifClock(int fps){return ",settb=1/100,setpts=round(N*100/"+fps+")";}
+    static string GifClock(int fps,double seconds){
+        int count=GifFrames(seconds,fps);
+        // Re-establish an exact frame grid after palette framesync. Pad only the tail,
+        // then cap the output to the requested count; preserve all existing frames.
+        return ",settb=1/"+fps+",setpts=N,tpad=stop_mode=clone:stop="+count+",trim=end_frame="+count+
+            ",settb=1/100,setpts=round(N*100/"+fps+")";
+    }
     static string GifMux(double seconds,int fps){
         int count=GifFrames(seconds,fps);
         int delay=Math.Max(1,(int)Math.Round(count*100.0/fps,MidpointRounding.AwayFromZero)-(int)Math.Round((count-1)*100.0/fps,MidpointRounding.AwayFromZero));
@@ -681,12 +687,13 @@ static class Engine {
             }
         }
         graph.Append(join+"concat=n="+clips.Count+":v=1:a="+(audio?1:0)+"[vid]"+(audio?"[aud]":""));
-        graph.Append(";[vid]tpad=stop_mode=clone:stop_duration=0.25,fps="+fps+",trim=end_frame="+GifFrames(duration,fps)+",setpts=N[base]");
+        if(gif)graph.Append(";[vid]fps="+fps+",tpad=stop_mode=clone:stop="+GifFrames(duration,fps)+",trim=end_frame="+GifFrames(duration,fps)+",settb=1/"+fps+",setpts=N[base]");
+        else graph.Append(";[vid]tpad=stop_mode=clone:stop_duration=0.25,fps="+fps+",trim=end_frame="+GifFrames(duration,fps)+",setpts=N[base]");
         args.Append(heldInputs);int inputs=Layers(p,args,graph,count,w,h,start,duration,ass);
         string map=" -map [cfr] ";
         if(gif&&!partial){
             // Per-frame palettes avoid buffering a whole film during palette generation.
-            graph.Append(";[cfr]split[g0][g1];[g0]palettegen=stats_mode=single:reserve_transparent=1[pal];[g1][pal]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps)+"[out]");
+            graph.Append(";[cfr]split[g0][g1];[g0]palettegen=stats_mode=single:reserve_transparent=1[pal];[g1][pal]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps,duration)+"[out]");
             map=" -map [out] ";
         }
         if(audio){
@@ -748,7 +755,7 @@ static class Engine {
         }
         string list=Path.Combine(work,"list.txt");File.WriteAllText(list,manifest.ToString(),new UTF8Encoding(false));
         string cmd="-filter_complex_threads 4 -f concat -safe 1 "+Input(list);
-        if(gif)cmd+="-filter_complex \"[0:v]settb=AVTB,setpts=N/("+fps+"*TB),tpad=stop_mode=clone:stop_duration=1,fps="+fps+",trim=end_frame="+GifFrames(total,fps)+",split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps)+"\" -an "+GifMux(total,fps)+" ";
+        if(gif)cmd+="-filter_complex \"[0:v]settb=AVTB,setpts=N/("+fps+"*TB),fps="+fps+",tpad=stop_mode=clone:stop="+GifFrames(total,fps)+",trim=end_frame="+GifFrames(total,fps)+",split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=sierra2_4a"+GifClock(fps,total)+"\" -an "+GifMux(total,fps)+" ";
         else{
             if(!string.IsNullOrEmpty(p.Music))cmd+=LoopMusic(p)+"-filter_complex \"[1:a]"+MusicStart(p)+"volume="+N(p.Gain)+"[bg];[0:a][bg]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.97:latency=1[m]\" -map 0:v -map [m] ";
             cmd+="-c:v copy "+(p.Quality==3?"-tag:v hvc1 ":"")+(sound?"-c:a aac -b:a "+(p.AudioRate>0?p.AudioRate:224000)+" ":"-an ")+"-movflags +faststart ";
@@ -1563,7 +1570,7 @@ sealed class Studio {
 
       <StackPanel x:Name='parameters'>
       <Button x:Name='plan' Padding='6,5'>按大小自适应</Button>
-      <UniformGrid Columns='2'><ComboBox x:Name='size' ToolTip='按首段比例设置短边'/><ComboBox x:Name='fps'/></UniformGrid>
+      <UniformGrid Columns='2'><ComboBox x:Name='size' ToolTip='分辨率（按首段比例设置短边）'/><ComboBox x:Name='fps'/></UniformGrid>
       <TextBox x:Name='customFps' Text='30' Visibility='Collapsed' ToolTip='1–120 FPS'/>
       <ComboBox x:Name='quality'/>
       <DockPanel x:Name='ratePanel'><TextBlock Style='{StaticResource hint}'>码率 Mbps</TextBlock><TextBox x:Name='mbps' ToolTip='留空自动选择'/></DockPanel>
@@ -1675,6 +1682,16 @@ sealed class Studio {
             if(Check("all").IsChecked==true)foreach(var c in project.Clips)c.Rate=next;else Active.Rate=next;
             Refresh(current,at);
         }};
+        C("size").SelectionChanged+=(s,e)=>{
+            if(updating||project.Target<=0||C("size").SelectedIndex<0)return;
+            if(MessageBox.Show(win,"修改分辨率将影响自适应已计算好的分配。是否继续？","调整分辨率",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes){
+                updating=true;
+                try{if(e.RemovedItems.Count>0)C("size").SelectedItem=e.RemovedItems[0];}
+                finally{updating=false;}
+                return;
+            }
+            project.Target=0;project.OriginalTier=false;
+        };
         foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>{if(!updating)dirty=true;};
         Bind("plan",PickPlan);
         foreach(string n in new[]{"size","fps","quality","format","times"})C(n).SelectionChanged+=(s,e)=>UpdateEstimate();

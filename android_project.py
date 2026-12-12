@@ -4423,6 +4423,20 @@ public class MainActivity extends Activity {
     private boolean canPlan(int f){
         return f==0||f==7||f==1||f==8||f==11||f==3||f>=4&&f<=6;
     }
+    private boolean resolutionPromptOpen;
+    private void releaseSizeLimit(){
+        byteLimit=0;planTier=-1;activePlan=null;
+    }
+    private void confirmResolutionChange(Runnable action){
+        if(resolutionPromptOpen)return;
+        resolutionPromptOpen=true;
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("调整分辨率")
+            .setMessage("修改分辨率将影响自适应已计算好的分配。是否继续？")
+            .setNegativeButton("取消",null).setPositiveButton("继续修改",(d,i)->{
+                releaseSizeLimit();action.run();updateControlStates();
+            }).create();
+        dialog.setOnDismissListener(d->resolutionPromptOpen=false);dialog.show();
+    }
     private void clearSizePlan(){
         if(byteLimit>0){
             byteLimit=0;planTier=-1;qualityTouched=false;activePlan=null;
@@ -4842,7 +4856,7 @@ public class MainActivity extends Activity {
         qualityHint.setVisibility(View.GONE);
         panel.addView(qualityHint, matchWrap());
 
-        resolutionLabel = addLabelWithTop(panel, "输出分辨率", PRIMARY_TEXT);
+        resolutionLabel = addLabelWithTop(panel, "分辨率", PRIMARY_TEXT);
         resolutionSpinner = createSpinner(RESOLUTION_OPTIONS);
         resolutionSpinner.setSelection(0);
         panel.addView(resolutionSpinner, matchWrap());
@@ -4963,7 +4977,22 @@ public class MainActivity extends Activity {
             @Override public void onNothingSelected(AdapterView<?> p) { }
         };
         formatSpinner.setOnItemSelectedListener(refresh);
-        resolutionSpinner.setOnItemSelectedListener(refresh);
+        resolutionSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            @Override public void onItemSelected(AdapterView<?> parent,View view,int pos,long id){
+                if(byteLimit>0&&pos!=7){
+                    resolutionSpinner.setSelection(7);
+                    confirmResolutionChange(()->resolutionSpinner.setSelection(pos));return;
+                }
+                if(!refreshingOutputFormats)updateControlStates();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent){}
+        });
+        for(EditText field:new EditText[]{customWidthEdit,customHeightEdit}){
+            field.setOnClickListener(v->{if(byteLimit>0)confirmResolutionChange(()->{
+                field.setFocusableInTouchMode(true);field.requestFocus();
+                ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(field,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            });});
+        }
         fpsSpinner.setOnItemSelectedListener(refresh);
         bitrateSpinner.setOnItemSelectedListener(refresh);
         loopSpinner.setOnItemSelectedListener(refresh);
@@ -5133,6 +5162,7 @@ public class MainActivity extends Activity {
         // Remove irrelevant controls from the layout instead of leaving disabled rows that the
         // user must scroll past. Custom fields are also only present while their option is active.
         setViewsVisible(imageQuality, qualityText, qualitySeek, qualityHint);
+        if(!pdfOut)qualityHint.setText("质量越高，保留的细节越多，文件通常越大。");
         setViewsVisible(!hideMediaControls, resolutionLabel, resolutionSpinner);
         setViewsVisible(!hideMediaControls && resolutionPosition == 7, resolutionCustomRow);
         setViewsVisible(animated, fpsLabel, fpsSpinner);
@@ -5163,6 +5193,10 @@ public class MainActivity extends Activity {
 
             customWidthEdit.setEnabled(!hideMediaControls && resolutionPosition == 7);
             customHeightEdit.setEnabled(!hideMediaControls && resolutionPosition == 7);
+            for(EditText field:new EditText[]{customWidthEdit,customHeightEdit}){
+                if(byteLimit>0){field.clearFocus();field.setFocusable(false);field.setClickable(true);}
+                else if(!field.isFocusableInTouchMode())field.setFocusableInTouchMode(true);
+            }
             customFpsEdit.setEnabled(animated && fpsPosition == 6);
             customBitrateEdit.setEnabled(video && bitratePosition == 7);
             customLoopEdit.setEnabled(video && loopPosition == CUSTOM_REPEAT);
@@ -5326,6 +5360,7 @@ public class MainActivity extends Activity {
                 if(samePdf||sameImage||sameVideo||format==3&&first.sourceFormat==SourceFormat.GIF&&items.size()==1&&loops==1)
                     model.sourceBytes=split?first.size:sourceBytes;
                 model.scan=pdfKind==1;model.vectorOnly=pdfKind==2;
+                if(samePdf&&first.pdfMeta!=null&&first.pdfMeta.length>4)model.photoShare=first.pdfMeta[4]/1000.0;
                 long predicted=estimateImage(format,size[0],size[1],q,pages);
                 if(sameImage&&first.size>0){
                     double k=size[0]*(double)size[1]/width/height;
@@ -5346,6 +5381,7 @@ public class MainActivity extends Activity {
                 }
                 if(samePdf&&limit>0&&first.size>0&&first.size<=limit&&(split||items.size()==1))predicted=first.size;
                 if(samePdf&&model.scan)extra+=" · 黑白扫描页主要由分辨率决定体积";
+                if(samePdf&&pdfKind==3)extra+=" · 混合扫描：质量主要影响非二值图片";
                 if(samePdf&&model.vectorOnly)extra+=" · 文字/矢量内容不受图片质量影响";
                 final long expected=predicted;
                 String message=(resolution==0?"智能推荐（预计）：":"当前设置（预计）：")+size[0]+"×"+size[1];
@@ -5365,6 +5401,12 @@ public class MainActivity extends Activity {
                     sourcePlan=resultModel;planControls(format);
                     if(split)showBatchEstimate(estimates,items.size());else showEstimate(estimates.get(0));
                     recommendationText.setText(result);
+                    if(format==11&&resultModel!=null){
+                        qualityHint.setText(resultModel.vectorOnly?"文字与矢量内容不受图片质量影响。":
+                            resultModel.scan?"黑白扫描页主要受分辨率影响，质量通常不改变体积。":
+                            resultModel.photoShare>=0&&resultModel.photoShare<1?"质量主要影响彩色和灰度图片，黑白扫描页主要受分辨率影响。":
+                            "质量越高，保留的细节越多，文件通常越大。");
+                    }
                 }});
             } catch(Exception error){runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration){
                 sourcePlan=null;planControls(format);showEstimate(-1);recommendationText.setText("暂未读到推荐参数："+safeMessage(error));
@@ -7519,6 +7561,11 @@ public class MainActivity extends Activity {
                     double mbps=parseDouble(customRate.getText().toString(),0);
                     if(!(mbps>=.1&&mbps<=120)){toast("请输入 0.1–120 Mbps");return;}
                 }
+                if(byteLimit>0&&(size.getSelectedItemPosition()!=resolutionSpinner.getSelectedItemPosition()||
+                    size.getSelectedItemPosition()==7&&(parseInt(width.getText().toString(),0)!=parseInt(customWidthEdit.getText().toString(),0)||
+                    parseInt(height.getText().toString(),0)!=parseInt(customHeightEdit.getText().toString(),0)))){
+                    confirmResolutionChange(()->export.getButton(AlertDialog.BUTTON_POSITIVE).performClick());return;
+                }
                 bitrateSpinner.setSelection(bitrate.getSelectedItemPosition());
                 customBitrateEdit.setText(customRate.getText());
                 if(out==3){
@@ -7873,7 +7920,7 @@ public class MainActivity extends Activity {
                     if(split&&f==11&&item.sourceFormat==SourceFormat.PDF&&activeLimit>0&&item.pdfMeta!=null){
                         int[] meta=item.pdfMeta;
                         SizePlan profile=new SizePlan(f,meta[0],meta[1],fps,0,0,0,meta[2]);
-                        profile.sourceBytes=item.size;profile.scan=meta[3]==1;profile.vectorOnly=meta[3]==2;
+                        profile.sourceBytes=item.size;profile.scan=meta[3]==1;profile.vectorOnly=meta[3]==2;if(meta.length>4)profile.photoShare=meta[4]/1000.0;
                         SizePlan per=profile.plan(f,activeLimit,4);
                         runningSettings=new ConversionSettings(7,per.w,per.h,previous.edits,previous.gifLoopCount,false);
                     }
@@ -19946,7 +19993,7 @@ final class PdfOptimizer {
             PDDocument doc=PDDocument.load(in,MemoryUsageSetting.setupMixed(8L<<20).setTempDir(c.getCacheDir()))){
             if(doc.getNumberOfPages()==0)throw new IOException("PDF 没有页面");
             com.tom_roush.pdfbox.pdmodel.common.PDRectangle box=doc.getPage(0).getCropBox();
-            int n=doc.getNumberOfPages(),w=0,h=0,scans=0,photos=0;
+            int n=doc.getNumberOfPages(),w=0,h=0,scans=0,photos=0;long faxBytes=0,photoBytes=0;
             // Sample across the book so a colour cover cannot hide a scanned interior.
             for(int i=0;i<Math.min(9,n);i++){
                 if(Thread.currentThread().isInterrupted())throw new InterruptedIOException();
@@ -19958,13 +20005,14 @@ final class PdfOptimizer {
                     if(!(obj instanceof PDImageXObject))continue;
                     PDImageXObject im=(PDImageXObject)obj;
                     if(im.getWidth()<1||im.getHeight()<1)continue;
-                    if(COSName.CCITTFAX_DECODE.equals(im.getCOSObject().getDictionaryObject(COSName.FILTER)))scans++;
-                    else photos++;
+                    if(im.getBitsPerComponent()==1){scans++;faxBytes+=Math.max(1,im.getCOSObject().getLength());}
+                    else {photos++;photoBytes+=Math.max(1,im.getCOSObject().getLength());}
                     if((long)im.getWidth()*im.getHeight()>(long)w*h){w=im.getWidth();h=im.getHeight();}
                 }
             }
             if(w==0)return new int[]{Math.max(1,Math.round(box.getWidth())),Math.max(1,Math.round(box.getHeight())),n,2};
-            return new int[]{w,h,n,scans>photos?1:0};
+            return new int[]{w,h,n,photos==0?1:scans==0?0:3,
+                    (int)Math.round(1000.0*photoBytes/Math.max(1,faxBytes+photoBytes))};
         }
     }
     void compress(Context c,Uri source,File out,AudioPipeline.Progress progress)throws Exception{
@@ -20114,6 +20162,7 @@ final class SizePlan {
     // lossless PNG made from a JPEG can legitimately be larger than the JPEG.
     long sourceBytes;
     boolean scan,vectorOnly;
+    double photoShare=-1;
     private static final double[] FRACTION={.42,.60,.78,1};
     SizePlan plan(int format,long budget,int tier){
         if(pdf&&sourceBytes>0){
@@ -20134,7 +20183,9 @@ final class SizePlan {
     long pdfEstimate(int width,int height,int quality){
         double k=Math.min(1,Math.max(width,height)/(double)Math.max(w,h));
         if(vectorOnly)return sourceBytes;
-        return Math.min(sourceBytes,Math.round(sourceBytes*(scan?k:Math.pow(k,1.67)*Math.pow(quality/84.,.9))));
+        double share=photoShare>=0?photoShare:scan?0:1;
+        double ratio=(1-share)*k+share*Math.min(1,Math.pow(k,1.67)*Math.pow(quality/84.,.9));
+        return Math.min(sourceBytes,Math.round(sourceBytes*ratio));
     }
     long suggested(int tier){
         if(sourceBytes>0)return Math.max(1,Math.round(sourceBytes*(vectorOnly?1:FRACTION[tier])));
