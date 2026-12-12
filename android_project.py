@@ -19,7 +19,17 @@ SOURCES = {
 - `.github/workflows/build.yml`：GitHub Actions 构建、测试、APK 验签和产物上传。
 - `android_project.py`：可读的完整 Java 源码、资源、依赖和测试；运行后生成安卓项目。
 
-本次同时替换以上两个文件，保留当前文件名和路径。根目录 `转换.png` 自动生成各 DPI 和自适应桌面图标。修改以上文件或图标会触发构建，也可在 Actions 手动运行。下载 `FormatConverter-v8.2` 产物中的 APK。
+本次仅需更新根目录 android_project.py，沿用原工作流和图标。
+
+## v8.2 构建 22
+
+- 点主页标题查看使用说明。剪辑窗口中点加号即可追加已添加的素材或从相册多选。
+- 视频、GIF 和静态图片共用一条时间轴。图片默认 3 秒，可以修改时长。各片段支持分割、截取、复制、调序、删除和撤销。视频可单独静音。
+- 输出 MP4 或 GIF。画面、速度、调色为全片设置。倒放片段的原声仅在导出时倒放，预览时静音。图片和 GIF 在原声音轨上保留等长静音。
+- 只调整 GIF 播放或重复时，保持自动帧率和自动帧数，选择原始或智能分辨率可直接复用原始色表、压缩图像块和帧延时。重新编码时使用逐帧色表和透明索引。
+- 默认调色中性。视频自动帧率为 30 FPS，自动模式不再按固定 1000 帧压低长视频帧率。实际输出受设备、存储和编码器限制。
+
+以下为历史版本说明。
 
 ## v8.1 剪辑入口与原声预览
 
@@ -135,7 +145,7 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 21
+        versionCode 22
         versionName '8.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -285,6 +295,59 @@ public class DeviceIntegrationTest {
         String jsonl="{\"name\":\"中文\",\"n\":1}\n[1,true,null]\n\"text\"\n";
         assertEquals(jsonl,ExtraTextFormats.jsonToJsonl(ExtraTextFormats.jsonlToJson(jsonl)));
         try{ExtraTextFormats.jsonlToJson("{\"n\":1} garbage");fail();}catch(IOException expected){}
+    }
+
+    @Test public void photoGifAndVideoUseOneClockAndKeepAudio()throws Exception{
+        File png=temp(".png"),gif=temp(".gif"),silent=temp(".mp4"),audio=wav(),movie=temp(".mp4");
+        File voiced=null,result=null;
+        try {
+            Bitmap bmp=Bitmap.createBitmap(320,180,Bitmap.Config.ARGB_8888);
+            try {
+                bmp.eraseColor(Color.RED);
+                try(OutputStream out=new FileOutputStream(png)){assertTrue(bmp.compress(Bitmap.CompressFormat.PNG,100,out));}
+                try(OutputStream out=new FileOutputStream(gif);FastGifEncoder enc=new FastGifEncoder(out,8,8,0,()->false)){
+                    int[] pixels=new int[64];byte[] indexed=new byte[enc.frameBytes()];
+                    Arrays.fill(pixels,Color.GREEN);enc.addFrame(pixels,indexed,250);
+                    Arrays.fill(pixels,Color.CYAN);enc.addFrame(pixels,indexed,250);enc.finish();
+                }
+                bmp.eraseColor(Color.BLUE);
+                try(Mp4Encoder enc=new Mp4Encoder(silent,320,180,24,500000,Mp4Encoder.MIME_H264,"H264")){
+                    for(int i=0;i<24;i++)enc.encodeFrame(bmp,i*1000000L/24);
+                    enc.finish();
+                }
+            }finally{bmp.recycle();}
+            voiced=AudioPipeline.attach(context(),silent,Collections.emptyList(),1,
+                    new AudioPipeline.Settings(Uri.fromFile(audio),0,.5f,false,0,0),()->{},(a,b)->{});
+            Uri p=Uri.fromFile(png),g=Uri.fromFile(gif),v=Uri.fromFile(voiced);
+            VideoFrameDecoder.Info still=TimedMedia.probe(context(),p,false,true);
+            assertEquals(3000000L,still.durationUs);
+            ClipWindow shortPhoto=new ClipWindow(0,still.durationUs).slice(0,750000,false);
+            List<AudioPipeline.Segment> list=Arrays.asList(
+                new AudioPipeline.Segment(v,0,500000,false,1),
+                new AudioPipeline.Segment(p,0,shortPhoto.length(),false,1,still,false),
+                new AudioPipeline.Segment(g,0,500000,false,1,TimedMedia.probe(context(),g,true,false),false),
+                new AudioPipeline.Segment(v,0,500000,false,1));
+            VideoExporter.export(context(),list,AnimationEdits.NONE,movie,320,180,24,100,1,600000,
+                    Mp4Encoder.MIME_H264,"H264",()->{},(a,b)->{});
+            result=AudioPipeline.attach(context(),movie,list,1,new AudioPipeline.Settings(null,1,0,false,0,0),()->{},(a,b)->{});
+            assertTrue(AudioPipeline.hasAudio(context(),Uri.fromFile(result)));
+            long us=VideoFrameDecoder.probe(context(),Uri.fromFile(result)).durationUs;
+            assertTrue("duration="+us,Math.abs(us-2250000)<130000);
+            android.media.MediaMetadataRetriever r=new android.media.MediaMetadataRetriever();
+            try{
+                r.setDataSource(result.getPath());
+                long[] times={250000,950000,1350000,2000000};
+                int[] channels={0,16,8,0};
+                for(int i=0;i<times.length;i++){
+                    Bitmap frame=r.getFrameAtTime(times[i],android.media.MediaMetadataRetriever.OPTION_CLOSEST);
+                    assertNotNull(frame);
+                    try{assertTrue(((frame.getPixel(160,90)>>>channels[i])&255)>155);}
+                    finally{frame.recycle();}
+                }
+            }finally{r.release();}
+        }finally{
+            for(File f:new File[]{png,gif,silent,audio,movie,voiced,result})if(f!=null)f.delete();
+        }
     }
 }
 ''',
@@ -460,7 +523,7 @@ final class AnimationEdits {
             List<TimeRange> reversedRanges) {
         this.trimStartSeconds = clampFinite(trimStartSeconds, 0.0, 86_400.0, 0.0);
         this.trimDurationSeconds = clampFinite(trimDurationSeconds, 0.0, 86_400.0, 0.0);
-        this.speed = clampFinite(speed, 0.25, 4.0, 1.0);
+        this.speed = clampFinite(speed, 0.25, 10.0, 1.0);
         this.cropMode = cropMode >= CROP_NONE && cropMode <= CROP_9_16
                 ? cropMode : CROP_NONE;
         this.rotationDegrees = normalizeRotation(rotationDegrees);
@@ -1012,7 +1075,15 @@ final class AudioPipeline {
     }
     static final class Segment {
         final Uri uri;final long startUs,endUs;final boolean reverse;final double speed;
-        Segment(Uri uri,long startUs,long endUs,boolean reverse,double speed){this.uri=uri;this.startUs=startUs;this.endUs=endUs;this.reverse=reverse;this.speed=speed;}
+        final boolean gif, still, muted;
+        final VideoFrameDecoder.Info info;
+        Segment(Uri uri,long startUs,long endUs,boolean reverse,double speed){
+            this(uri,startUs,endUs,reverse,speed,null,false);
+        }
+        Segment(Uri uri,long startUs,long endUs,boolean reverse,double speed,VideoFrameDecoder.Info info,boolean muted){
+            this.uri=uri;this.startUs=startUs;this.endUs=endUs;this.reverse=reverse;this.speed=speed;
+            this.info=info;this.gif=info!=null && "image/gif".equals(info.mime);this.still=info!=null && TimedMedia.STILL.equals(info.mime);this.muted=muted||gif||still;
+        }
         long frames(){return Math.max(1,Math.round((endUs-startUs)/1e6/speed*RATE));}
     }
     private AudioPipeline(){ }
@@ -1040,7 +1111,7 @@ final class AudioPipeline {
         long targetFrames=Math.max(1,Math.round(durationUs/1e6*RATE));
         if(targetFrames*4>MAX_PCM_BYTES)throw new IOException("音频超过约 3 小时的处理上限，请分段导出");
         boolean originals=false;
-        if(settings.originalVolume>0)for(Segment segment:segments)if(hasAudio(c,segment.uri)){originals=true;break;}
+        if(settings.originalVolume>0)for(Segment segment:segments)if(!segment.muted && hasAudio(c,segment.uri)){originals=true;break;}
         if(!originals&&(settings.music==null||settings.musicVolume<=0))return video;
         long originalFrames=0;
         for(Segment s:segments)originalFrames+=s.frames();
@@ -1059,6 +1130,7 @@ final class AudioPipeline {
                         check.check();
                         ensureSpace(c,2L*1024*1024);Segment s=segments.get(i);
                         progress.update(10+(int)(220L*i/Math.max(1,segments.size())),"准备原声片段 "+(i+1)+" / "+segments.size());
+                        if(s.muted){writeSilence(out,s.frames()*4,check);continue;}
                         File raw=temp(c,".pcm");File edited=temp(c,".pcm");
                         try {
                             decode(c,s.uri,s.startUs,s.endUs,raw,true,check);
@@ -1066,6 +1138,7 @@ final class AudioPipeline {
                             long expectedBytes=Math.max(1,Math.round((s.endUs-s.startUs)/1e6*RATE))*4;
                             if(expectedBytes>MAX_PCM_BYTES)throw new IOException("音频片段过长，请分段处理");
                             try(RandomAccessFile padded=new RandomAccessFile(raw,"rw")){padded.setLength(expectedBytes);}
+                            if(!s.reverse && s.speed==1.0){copyExact(raw,out,s.frames()*4,check);continue;}
                             speed(raw,edited,s.reverse,s.speed,check);
                             copyExact(edited,out,s.frames()*4,check);
                         } finally {raw.delete();edited.delete();}
@@ -1157,8 +1230,9 @@ final class AudioPipeline {
         SonicAudioProcessor sonic=new SonicAudioProcessor();sonic.setSpeed((float)speed);sonic.setPitch(1f);sonic.configure(new AudioProcessor.AudioFormat(RATE,2,2));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);
         try(RandomAccessFile in=new RandomAccessFile(input,"r");OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)) {
             byte[] bytes=new byte[32768],scratch=new byte[65536];long length=in.length()/4*4,done=0;
+            ByteBuffer inputBuffer=ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
             while(done<length){check.check();int n=(int)Math.min(bytes.length,length-done);in.seek(reverse?length-done-n:done);in.readFully(bytes,0,n);if(reverse)PcmMath.reverseStereo(bytes,n);
-                if(sonic.isActive()){ByteBuffer b=ByteBuffer.allocateDirect(n).order(ByteOrder.nativeOrder());b.put(bytes,0,n).flip();sonic.queueInput(b);drainSonic(sonic,out,scratch,check);}else out.write(bytes,0,n);done+=n;}
+                if(sonic.isActive()){inputBuffer.clear();inputBuffer.put(bytes,0,n).flip();sonic.queueInput(inputBuffer);drainSonic(sonic,out,scratch,check);}else out.write(bytes,0,n);done+=n;}
             if(sonic.isActive()){sonic.queueEndOfStream();drainSonic(sonic,out,scratch,check);}
         }finally{sonic.reset();}
     }
@@ -1471,16 +1545,18 @@ final class EditorPreviewRenderer {
     private static final class Request {
         final long id;
         final Uri uri;
+        final boolean gif,still;
         final long positionMs;
         final AnimationEdits edits;
         final int maxWidth;
         final int maxHeight;
         final Listener listener;
 
-        Request(long id, Uri uri, long positionMs, AnimationEdits edits,
+        Request(long id, Uri uri, boolean gif, boolean still, long positionMs, AnimationEdits edits,
                 int maxWidth, int maxHeight, Listener listener) {
             this.id = id;
             this.uri = uri;
+            this.gif=gif;this.still=still;
             this.positionMs = positionMs;
             this.edits = edits;
             this.maxWidth = maxWidth;
@@ -1494,6 +1570,7 @@ final class EditorPreviewRenderer {
     private final Object lock = new Object();
     private MediaMetadataRetriever retriever;
     private String retrieverUri;
+    private pl.droidsonroids.gif.GifDrawable gif;
     private int sourceWidth=1, sourceHeight=1;
     private Request latest;
     private boolean draining;
@@ -1504,13 +1581,13 @@ final class EditorPreviewRenderer {
         this.context = context.getApplicationContext();
     }
 
-    void request(Uri uri, long positionMs, AnimationEdits edits,
+    void request(Uri uri, boolean gif, boolean still, long positionMs, AnimationEdits edits,
                  int maxWidth, int maxHeight, Listener listener) {
         if (uri == null || edits == null || listener == null) return;
         synchronized (lock) {
             if (closed) return;
             long id = ++nextId;
-            latest = new Request(id, uri, Math.max(0L, positionMs), edits,
+            latest = new Request(id, uri, gif, still, Math.max(0L, positionMs), edits,
                     Math.max(64, maxWidth), Math.max(64, maxHeight), listener);
             if (!draining) {
                 draining = true;
@@ -1557,15 +1634,26 @@ final class EditorPreviewRenderer {
     }
 
     private Bitmap render(Request request) throws Exception {
-        ensureRetriever(request.uri);
+        if(request.still){
+            releaseRetriever();
+        }else if(request.gif){
+            String key=request.uri.toString();
+            if(gif==null || !key.equals(retrieverUri)){
+                releaseRetriever();
+                gif=new pl.droidsonroids.gif.GifDrawable(context.getContentResolver(),request.uri);
+                gif.stop();
+                retrieverUri=key;
+            }
+        } else ensureRetriever(request.uri);
         long timeUs = Math.max(0L, request.positionMs) * 1000L;
         double previewScale=Math.min(1.0,960.0/Math.max(request.maxWidth,request.maxHeight));
         int targetWidth=Math.max(64,(int)(request.maxWidth*previewScale));
         int targetHeight=Math.max(64,(int)(request.maxHeight*previewScale));
         int[] bounds=FrameEditor.decodeBounds(sourceWidth,sourceHeight,targetWidth,targetHeight,request.edits);
-        Bitmap raw = retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST,
+        Bitmap raw = request.still ? TimedMedia.photo(context,request.uri,1440,1440,null) : request.gif ? gif.seekToPositionAndGet((int)Math.min(request.positionMs,Math.max(0,gif.getDuration()-1))) :
+                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST,
                 Math.max(64,bounds[0]),Math.max(64,bounds[1]));
-        if (raw == null) raw = retriever.getScaledFrameAtTime(timeUs,
+        if (raw == null && !request.gif && !request.still) raw = retriever.getScaledFrameAtTime(timeUs,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,Math.max(64,bounds[0]),Math.max(64,bounds[1]));
         if (raw == null) return null;
 
@@ -1617,6 +1705,7 @@ final class EditorPreviewRenderer {
     }
 
     private synchronized void releaseRetriever() {
+        if(gif!=null){gif.recycle();gif=null;retrieverUri=null;}
         if (retriever != null) {
             try { retriever.release(); } catch (Exception ignored) { }
             retriever = null;
@@ -1630,417 +1719,66 @@ final class EditorPreviewRenderer {
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-
-/** Compact clip-style timeline. Each kept piece is a block separated by a visible edit gap. */
+/** Proportional seek bar. Its cut positions and hit testing share the same time scale. */
 final class EditorTimelineView extends View {
-    interface OnSeekListener {
-        void onSeek(double seconds, boolean finished);
-    }
+    interface OnSeekListener {void onSeek(long us,boolean finished);}
+    private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final float unit;
+    private long[] starts={0,1};
+    private boolean[] reversed={false};
+    private int selected;
+    private long position;
+    private OnSeekListener listener;
 
-    private static final double EPS = 0.0005;
-    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final RectF bar = new RectF();
-    private double durationSeconds = 1.0;
-    private double positionSeconds;
-    private double splitPoint1 = Double.NaN;
-    private double splitPoint2 = Double.NaN;
-    private List<AnimationEdits.TimeRange> deletedRanges = Collections.emptyList();
-    private List<AnimationEdits.TimeRange> reversedRanges = Collections.emptyList();
-    private List<Double> sourceBoundaries = Collections.emptyList();
-    private OnSeekListener seekListener;
-    private boolean dragging;
-
-    EditorTimelineView(Context context) {
+    EditorTimelineView(Context context){
         super(context);
+        unit=getResources().getDisplayMetrics().density;
         setClickable(true);
         setFocusable(true);
+        setContentDescription("剪辑时间轴");
     }
-
-    void setDurationSeconds(double value) {
-        durationSeconds = Math.max(0.001, value);
-        positionSeconds = nearestKeptSource(positionSeconds);
-        invalidate();
+    void setOnSeekListener(OnSeekListener callback){listener=callback;}
+    void setClips(long[] times,boolean[] reverse){
+        starts=times;reversed=reverse;invalidate();
     }
-
-    void setPositionSeconds(double value) {
-        positionSeconds = nearestKeptSource(value);
-        invalidate();
+    void setPosition(long us,int index){
+        selected=index;position=us;invalidate();
     }
-
-    double getPositionSeconds() {
-        return positionSeconds;
+    private float x(long us){
+        return 9*unit+Math.max(1,getWidth()-18*unit)*(float)(us/(double)starts[starts.length-1]);
     }
-
-    void setSplitPoints(double first, double second) {
-        splitPoint1 = first;
-        splitPoint2 = second;
-        invalidate();
-    }
-
-    void setSourceBoundaries(List<Double> values) {
-        if (values == null || values.isEmpty()) {
-            sourceBoundaries = Collections.emptyList();
-            invalidate();
-            return;
-        }
-        List<Double> clean = new ArrayList<>();
-        for (Double value : values) {
-            if (value == null || Double.isNaN(value) || Double.isInfinite(value)) continue;
-            double point = Math.max(0.0, Math.min(durationSeconds, value));
-            if (point <= EPS || point >= durationSeconds - EPS) continue;
-            clean.add(point);
-        }
-        Collections.sort(clean);
-        List<Double> unique = new ArrayList<>();
-        for (double point : clean) {
-            if (unique.isEmpty() || Math.abs(point - unique.get(unique.size() - 1)) >= 0.01) {
-                unique.add(point);
+    @Override protected void onDraw(Canvas canvas){
+        float y=getHeight()*.5f;
+        for(int i=0;i<reversed.length;i++){
+            float l=x(starts[i]),r=x(starts[i+1]);
+            float gap=Math.min(1.5f*unit,(r-l)*.1f);
+            paint.setColor(i==selected?0xFFABA7FF:0xFF595F76);
+            canvas.drawRoundRect(l+gap,y-9*unit,r-gap,y+9*unit,4*unit,4*unit,paint);
+            if(reversed[i]){
+                paint.setColor(0xFFFFC581);
+                canvas.drawRoundRect(l+gap,y+5*unit,r-gap,y+9*unit,2*unit,2*unit,paint);
             }
         }
-        sourceBoundaries = Collections.unmodifiableList(unique);
-        invalidate();
-    }
-
-    void setRanges(List<AnimationEdits.TimeRange> deleted,
-                   List<AnimationEdits.TimeRange> reversed) {
-        AnimationEdits normalized = new AnimationEdits(
-                0, 0, 1.0, AnimationEdits.CROP_NONE, 0, false, false,
-                0, 100, 100,
-                deleted == null ? Collections.emptyList() : deleted,
-                reversed == null ? Collections.emptyList() : reversed);
-        deletedRanges = normalized.deletedRanges;
-        reversedRanges = normalized.reversedRanges;
-        positionSeconds = nearestKeptSource(positionSeconds);
-        invalidate();
-    }
-
-    /** All persistent clip edges: source-file borders plus both sides of every removed range. */
-    List<Double> getEditingBoundaries() {
-        List<Double> points = new ArrayList<>();
-        points.add(0.0);
-        points.add(durationSeconds);
-        points.addAll(sourceBoundaries);
-        for (AnimationEdits.TimeRange range : deletedRanges) {
-            double start = Math.max(0.0, Math.min(durationSeconds, range.startSeconds));
-            double end = Math.max(start, Math.min(durationSeconds, range.endSeconds));
-            points.add(start);
-            points.add(end);
-        }
-        Collections.sort(points);
-        List<Double> unique = new ArrayList<>();
-        for (double point : points) {
-            if (unique.isEmpty() || Math.abs(point - unique.get(unique.size() - 1)) >= 0.01) {
-                unique.add(point);
-            }
-        }
-        return unique;
-    }
-
-    double getVisibleDurationSeconds() {
-        return visibleDurationSeconds();
-    }
-
-    double getVisibleOffsetSeconds(double sourceSeconds) {
-        return visibleOffsetForSource(sourceSeconds);
-    }
-
-    void setOnSeekListener(OnSeekListener listener) {
-        seekListener = listener;
-    }
-
-    @Override
-    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-        int height = Math.round(dp(42));
-        int resolvedWidth = resolveSize(Math.round(dp(240)), widthMeasureSpec);
-        setMeasuredDimension(resolvedWidth, resolveSize(height, heightMeasureSpec));
-    }
-
-    @Override
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        float left = dp(8);
-        float right = getWidth() - dp(8);
-        float centerY = getHeight() * 0.60f;
-        float thickness = dp(9);
-        bar.set(left, centerY - thickness * 0.5f, right, centerY + thickness * 0.5f);
-
-        List<SegmentLayout> layouts = buildLayouts(left, right);
-        paint.setStyle(Paint.Style.FILL);
-        if (layouts.isEmpty()) {
-            paint.setColor(0x44D4D6DE);
-            canvas.drawRoundRect(bar, thickness, thickness, paint);
-        } else {
-            paint.setColor(0xB8D4D6DE);
-            for (SegmentLayout layout : layouts) {
-                RectF segment = new RectF(layout.left, bar.top, layout.right, bar.bottom);
-                canvas.drawRoundRect(segment, dp(3), dp(3), paint);
-            }
-            for (AnimationEdits.TimeRange range : reversedRanges) {
-                drawRange(canvas, layouts, range, 0xFF7C6CE7);
-            }
-        }
-
-        drawSplitMarker(canvas, splitPoint1, "1", 0xFFFFC857);
-        drawSplitMarker(canvas, splitPoint2, "2", 0xFFFFC857);
-
-        float x = xFor(positionSeconds);
+        float cursor=x(position);
         paint.setColor(0xFFFFFFFF);
-        paint.setStrokeWidth(dp(2));
-        canvas.drawLine(x, dp(7), x, getHeight() - dp(5), paint);
-        paint.setStyle(Paint.Style.FILL);
-        android.graphics.Path triangle = new android.graphics.Path();
-        triangle.moveTo(x - dp(5), dp(4));
-        triangle.lineTo(x + dp(5), dp(4));
-        triangle.lineTo(x, dp(10));
-        triangle.close();
-        canvas.drawPath(triangle, paint);
+        canvas.drawRoundRect(cursor-1.5f*unit,y-16*unit,cursor+1.5f*unit,y+16*unit,unit,unit,paint);
+        canvas.drawCircle(cursor,y-15*unit,3.5f*unit,paint);
     }
-
-    private void drawRange(Canvas canvas, List<SegmentLayout> layouts,
-                           AnimationEdits.TimeRange range, int color) {
-        paint.setColor(color);
-        for (SegmentLayout layout : layouts) {
-            double start = Math.max(layout.range.startSeconds, range.startSeconds);
-            double end = Math.min(layout.range.endSeconds, range.endSeconds);
-            if (end - start <= EPS) continue;
-            float x1 = xInside(layout, start);
-            float x2 = xInside(layout, end);
-            if (x2 <= x1) continue;
-            RectF segment = new RectF(x1, bar.top, x2, bar.bottom);
-            canvas.drawRoundRect(segment, dp(3), dp(3), paint);
+    @Override public boolean onTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        boolean end=action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL;
+        getParent().requestDisallowInterceptTouchEvent(!end);
+        if(action==MotionEvent.ACTION_UP)performClick();
+        if(listener!=null && action!=MotionEvent.ACTION_CANCEL){
+            double ratio=Math.max(0,Math.min(1,(event.getX()-9*unit)/Math.max(1,getWidth()-18*unit)));
+            listener.onSeek(Math.round(ratio*starts[starts.length-1]),end);
         }
-    }
-
-    private void drawSplitMarker(Canvas canvas, double seconds, String label, int color) {
-        if (Double.isNaN(seconds)) return;
-        float x = xFor(seconds);
-        paint.setColor(color);
-        paint.setStrokeWidth(dp(2));
-        canvas.drawLine(x, dp(12), x, getHeight() - dp(5), paint);
-        paint.setTextSize(dp(10));
-        paint.setTextAlign(Paint.Align.CENTER);
-        canvas.drawText(label, x, dp(10), paint);
-    }
-
-    @Override
-    public boolean onTouchEvent(MotionEvent event) {
-        int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_DOWN) {
-            dragging = true;
-            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
-            updateTouchPosition(event.getX(), false);
-            return true;
-        }
-        if (action == MotionEvent.ACTION_MOVE && dragging) {
-            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
-            updateTouchPosition(event.getX(), false);
-            return true;
-        }
-        if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) && dragging) {
-            if (action == MotionEvent.ACTION_UP) updateTouchPosition(event.getX(), true);
-            else if (seekListener != null) seekListener.onSeek(positionSeconds, true);
-            dragging = false;
-            if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
-            if (action == MotionEvent.ACTION_UP) performClick();
-            return true;
-        }
-        return super.onTouchEvent(event);
-    }
-
-    private void updateTouchPosition(float touchX, boolean finished) {
-        positionSeconds = sourceForX(touchX);
-        invalidate();
-        if (seekListener != null) seekListener.onSeek(positionSeconds, finished);
-    }
-
-    @Override
-    public boolean performClick() {
-        super.performClick();
         return true;
     }
-
-    private float xFor(double seconds) {
-        float left = dp(8);
-        float right = Math.max(left + 1f, getWidth() - dp(8));
-        List<SegmentLayout> layouts = buildLayouts(left, right);
-        if (layouts.isEmpty()) return left;
-        double source = clamp(seconds);
-        for (int i = 0; i < layouts.size(); i++) {
-            SegmentLayout current = layouts.get(i);
-            if (source < current.range.startSeconds - EPS) {
-                if (i == 0) return current.left;
-                SegmentLayout previous = layouts.get(i - 1);
-                double gapStart = previous.range.endSeconds;
-                double gapEnd = current.range.startSeconds;
-                if (gapEnd - gapStart <= EPS) return (previous.right + current.left) * 0.5f;
-                double ratio = (source - gapStart) / Math.max(EPS, gapEnd - gapStart);
-                ratio = Math.max(0.0, Math.min(1.0, ratio));
-                return previous.right + (float) ratio * (current.left - previous.right);
-            }
-            if (source <= current.range.endSeconds + EPS) {
-                if (i + 1 < layouts.size()
-                        && Math.abs(source - current.range.endSeconds) <= EPS
-                        && Math.abs(layouts.get(i + 1).range.startSeconds - source) <= EPS) {
-                    return (current.right + layouts.get(i + 1).left) * 0.5f;
-                }
-                return xInside(current, source);
-            }
-        }
-        return layouts.get(layouts.size() - 1).right;
-    }
-
-    private double sourceForX(float touchX) {
-        float left = dp(8);
-        float right = Math.max(left + 1f, getWidth() - dp(8));
-        List<SegmentLayout> layouts = buildLayouts(left, right);
-        if (layouts.isEmpty()) return 0.0;
-        if (touchX <= layouts.get(0).left) return layouts.get(0).range.startSeconds;
-        for (int i = 0; i < layouts.size(); i++) {
-            SegmentLayout current = layouts.get(i);
-            if (touchX >= current.left && touchX <= current.right) {
-                float width = Math.max(1f, current.right - current.left);
-                double ratio = (touchX - current.left) / width;
-                return clamp(current.range.startSeconds
-                        + ratio * (current.range.endSeconds - current.range.startSeconds));
-            }
-            if (i + 1 < layouts.size()) {
-                SegmentLayout next = layouts.get(i + 1);
-                if (touchX > current.right && touchX < next.left) {
-                    if (Math.abs(current.range.endSeconds - next.range.startSeconds) <= EPS) {
-                        return clamp(current.range.endSeconds);
-                    }
-                    float midpoint = (current.right + next.left) * 0.5f;
-                    if (touchX < midpoint) {
-                        return clamp(Math.max(current.range.startSeconds,
-                                current.range.endSeconds - 0.001));
-                    }
-                    return clamp(next.range.startSeconds);
-                }
-            }
-        }
-        return layouts.get(layouts.size() - 1).range.endSeconds;
-    }
-
-    private List<SegmentLayout> buildLayouts(float left, float right) {
-        List<AnimationEdits.TimeRange> segments = buildVisibleSegments();
-        if (segments.isEmpty()) return Collections.emptyList();
-        float width = Math.max(1f, right - left);
-        float gap = gapWidthPx(segments.size(), width);
-        float contentWidth = Math.max(1f, width - gap * Math.max(0, segments.size() - 1));
-        double totalSeconds = 0.0;
-        for (AnimationEdits.TimeRange segment : segments) totalSeconds += segment.durationSeconds();
-        totalSeconds = Math.max(EPS, totalSeconds);
-
-        List<SegmentLayout> result = new ArrayList<>();
-        float x = left;
-        for (int i = 0; i < segments.size(); i++) {
-            AnimationEdits.TimeRange segment = segments.get(i);
-            float segmentWidth = contentWidth * (float) (segment.durationSeconds() / totalSeconds);
-            float end = i == segments.size() - 1 ? right : Math.min(right, x + segmentWidth);
-            result.add(new SegmentLayout(segment, x, Math.max(x + 1f, end)));
-            x = end + gap;
-        }
-        return result;
-    }
-
-    private float gapWidthPx(int segmentCount, float width) {
-        if (segmentCount <= 1) return 0f;
-        float maxPerGap = width * 0.28f / (segmentCount - 1);
-        return Math.max(1f, Math.min(dp(6), maxPerGap));
-    }
-
-    private List<AnimationEdits.TimeRange> buildVisibleSegments() {
-        List<AnimationEdits.TimeRange> result = new ArrayList<>();
-        double cursor = 0.0;
-        for (AnimationEdits.TimeRange deleted : deletedRanges) {
-            double start = Math.max(cursor, Math.min(durationSeconds, deleted.startSeconds));
-            double end = Math.max(start, Math.min(durationSeconds, deleted.endSeconds));
-            appendSplitRange(result, cursor, start);
-            cursor = Math.max(cursor, end);
-            if (cursor >= durationSeconds - EPS) break;
-        }
-        appendSplitRange(result, cursor, durationSeconds);
-        return result;
-    }
-
-    private void appendSplitRange(List<AnimationEdits.TimeRange> output,
-                                  double start, double end) {
-        if (end - start <= EPS) return;
-        double cursor = start;
-        for (double boundary : sourceBoundaries) {
-            if (boundary <= cursor + EPS) continue;
-            if (boundary >= end - EPS) break;
-            output.add(new AnimationEdits.TimeRange(cursor, boundary));
-            cursor = boundary;
-        }
-        if (end - cursor > EPS) output.add(new AnimationEdits.TimeRange(cursor, end));
-    }
-
-    private float xInside(SegmentLayout layout, double seconds) {
-        double span = Math.max(EPS, layout.range.durationSeconds());
-        double ratio = (seconds - layout.range.startSeconds) / span;
-        ratio = Math.max(0.0, Math.min(1.0, ratio));
-        return layout.left + (float) ratio * (layout.right - layout.left);
-    }
-
-    private double visibleDurationSeconds() {
-        double total = 0.0;
-        for (AnimationEdits.TimeRange range : buildVisibleSegments()) total += range.durationSeconds();
-        return Math.max(0.001, total);
-    }
-
-    private double visibleOffsetForSource(double sourceSeconds) {
-        double source = clamp(sourceSeconds);
-        double removed = 0.0;
-        for (AnimationEdits.TimeRange range : deletedRanges) {
-            double start = Math.max(0.0, Math.min(durationSeconds, range.startSeconds));
-            double end = Math.max(start, Math.min(durationSeconds, range.endSeconds));
-            if (source >= end) removed += end - start;
-            else if (source > start) {
-                removed += source - start;
-                break;
-            } else break;
-        }
-        return Math.max(0.0, Math.min(visibleDurationSeconds(), source - removed));
-    }
-
-    private double nearestKeptSource(double sourceSeconds) {
-        double source = clamp(sourceSeconds);
-        for (AnimationEdits.TimeRange range : deletedRanges) {
-            if (source >= range.startSeconds && source < range.endSeconds) {
-                if (range.endSeconds < durationSeconds) return clamp(range.endSeconds);
-                return clamp(Math.max(0.0, range.startSeconds - 0.001));
-            }
-        }
-        return source;
-    }
-
-    private double clamp(double value) {
-        return Math.max(0.0, Math.min(durationSeconds, value));
-    }
-
-    private float dp(float value) {
-        return value * getResources().getDisplayMetrics().density;
-    }
-
-    private static final class SegmentLayout {
-        final AnimationEdits.TimeRange range;
-        final float left;
-        final float right;
-
-        SegmentLayout(AnimationEdits.TimeRange range, float left, float right) {
-            this.range = range;
-            this.left = left;
-            this.right = right;
-        }
-    }
+    @Override public boolean performClick(){super.performClick();return true;}
 }
 ''',
     'app/src/main/java/com/qi/formatconverter/EditorVideoPlayer.java': r'''package com.qi.formatconverter;
@@ -2081,7 +1819,7 @@ final class EditorVideoPlayer extends FrameLayout {
         void onCompletion(EditorVideoPlayer player);
     }
 
-    private static final long FRAME_TICK_MS = 140L;
+    private static final long FRAME_TICK_MS = 60L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ImageView frameView;
@@ -2089,6 +1827,10 @@ final class EditorVideoPlayer extends FrameLayout {
     private final EditorPreviewRenderer renderer;
 
     private Uri uri;
+    private ClipWindow clip;
+    private boolean gif,still,backwards;
+    private float speed=1f;
+    private int offsetMs;
     private boolean logicalPlaying;
     private boolean detached;
     private boolean preparedCallbackDelivered;
@@ -2287,7 +2029,7 @@ final class EditorVideoPlayer extends FrameLayout {
                         audioMessage("原声预览已就绪 · 音量随手机媒体音量调整");
                     } else if (state == Player.STATE_ENDED) {
                         // Some files have audio shorter than their video; finish the remaining images.
-                        basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, player.getCurrentPosition()));
+                        basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, player.getCurrentPosition()-offsetMs));
                         basePositionClockMs = SystemClock.elapsedRealtime();
                         mainHandler.post(() -> { if (current()) releaseAudio(); });
                     }
@@ -2303,6 +2045,8 @@ final class EditorVideoPlayer extends FrameLayout {
             });
             audioMessage("正在读取原声音轨…");
             player.setMediaItem(MediaItem.fromUri(source));
+            player.setPlaybackSpeed(speed);
+            player.seekTo(offsetMs);
             player.prepare();
             mainHandler.postDelayed(audioTimeout, 8000L);
         } catch (RuntimeException | LinkageError error) {
@@ -2313,7 +2057,7 @@ final class EditorVideoPlayer extends FrameLayout {
     private void fallbackAudio(String message) {
         // Retain the last known media position when switching to the image-only clock.
         if (audioPlayer != null) {
-            try { basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, audioPlayer.getCurrentPosition())); }
+            try { basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, audioPlayer.getCurrentPosition()-offsetMs)); }
             catch (RuntimeException ignored) { }
         }
         basePositionClockMs = SystemClock.elapsedRealtime();
@@ -2337,7 +2081,7 @@ final class EditorVideoPlayer extends FrameLayout {
                 finishPlayback();
                 return;
             }
-            requestFrame(position);
+            if(!still)requestFrame(position);
             mainHandler.postDelayed(this, FRAME_TICK_MS);
         }
     };
@@ -2359,7 +2103,7 @@ final class EditorVideoPlayer extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         statusView = new TextView(context);
-        statusView.setText("正在读取视频画面…");
+        statusView.setText("正在加载…");
         statusView.setTextColor(0xFFD7D8DE);
         statusView.setTextSize(12f);
         statusView.setGravity(Gravity.CENTER);
@@ -2370,14 +2114,19 @@ final class EditorVideoPlayer extends FrameLayout {
                 Gravity.CENTER));
     }
 
-    void setExpectedDurationMs(int milliseconds) {
-        expectedDurationMs = Math.max(0, milliseconds);
-        durationMs = expectedDurationMs;
-        basePositionMs = clampPosition(basePositionMs);
-        dispatchPreparedIfReady();
+    void setSpeed(double value) {
+        basePositionMs=calculatedPosition();
+        basePositionClockMs=SystemClock.elapsedRealtime();
+        speed=(float)value;
+        if(audioPlayer!=null)try{audioPlayer.setPlaybackSpeed(speed);}catch(RuntimeException e){fallbackAudio("变速时静音预览");}
     }
 
-    void setVideoURI(Uri value) {
+    void setClip(Uri value,ClipWindow window,boolean isGif,boolean isStill,boolean reverse,boolean muted) {
+        clip=window;
+        offsetMs=(int)(clip.startUs/1000);
+        expectedDurationMs=Math.max(1,(int)Math.round(clip.length()/1000.0));
+        gif=isGif;still=isStill;
+        backwards=reverse;
         releaseAudio();
         sourceGeneration++;
         frameEpoch++;
@@ -2395,10 +2144,10 @@ final class EditorVideoPlayer extends FrameLayout {
         recycle(currentFrame);
         previousFrame = null;
         currentFrame = null;
-        statusView.setText("正在读取视频画面…");
+        statusView.setText("正在加载…");
         statusView.setVisibility(View.VISIBLE);
         requestFrame(0);
-        prepareAudio(value);
+        if(!isGif && !isStill && !reverse && !muted)prepareAudio(value);
         dispatchPreparedIfReady();
     }
 
@@ -2412,34 +2161,34 @@ final class EditorVideoPlayer extends FrameLayout {
     }
 
     void seekTo(int milliseconds) {
-        frameEpoch++;
+        if(!still)frameEpoch++;
         basePositionMs = clampPosition(Math.max(0, milliseconds));
         basePositionClockMs = SystemClock.elapsedRealtime();
         completionDelivered = false;
         if (audioPlayer != null) {
-            try { audioPlayer.seekTo(basePositionMs); }
+            try { audioPlayer.seekTo((long)offsetMs+basePositionMs); }
             catch (RuntimeException error) { fallbackAudio("定位原声失败，已切换为静音预览"); }
         }
-        requestFrame(basePositionMs);
+        if(!still || currentFrame==null)requestFrame(basePositionMs);
         if (logicalPlaying) schedulePlaybackTicker();
     }
 
     void start() {
         if (detached) return;
         int position = calculatedPosition();
-        if (durationMs > 0 && position >= Math.max(0, durationMs - 1)) position = 0;
+        if (durationMs > 0 && position >= durationMs) position = 0;
         basePositionMs = position;
         basePositionClockMs = SystemClock.elapsedRealtime();
         completionDelivered = false;
         logicalPlaying = true;
         if (audioPlayer != null) {
             try {
-                audioPlayer.seekTo(position);
+                audioPlayer.seekTo((long)offsetMs+position);
                 audioPlayer.play();
             } catch (RuntimeException error) { fallbackAudio("播放原声失败，已切换为静音预览"); }
         }
         syncMusic(true);
-        requestFrame(position);
+        if(!still || currentFrame==null)requestFrame(position);
         schedulePlaybackTicker();
     }
 
@@ -2455,7 +2204,7 @@ final class EditorVideoPlayer extends FrameLayout {
         if (musicPlayer != null) {
             try { musicPlayer.pause(); } catch (RuntimeException error) { releaseMusic(); }
         }
-        requestFrame(basePositionMs);
+        if(!still || currentFrame==null)requestFrame(basePositionMs);
     }
 
     boolean isPlaying() {
@@ -2489,14 +2238,14 @@ final class EditorVideoPlayer extends FrameLayout {
     private int calculatedPosition() {
         if (audioPlayer != null) {
             try {
-                basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, audioPlayer.getCurrentPosition()));
+                basePositionMs = clampPosition((int)Math.min(Integer.MAX_VALUE, audioPlayer.getCurrentPosition()-offsetMs));
                 basePositionClockMs = SystemClock.elapsedRealtime();
                 return basePositionMs;
             } catch (RuntimeException error) { fallbackAudio("原声预览中断，已切换为静音预览"); }
         }
         long value = basePositionMs;
         if (logicalPlaying) {
-            value += Math.max(0L, SystemClock.elapsedRealtime() - basePositionClockMs);
+            value += Math.round(speed*Math.max(0L, SystemClock.elapsedRealtime() - basePositionClockMs));
         }
         if (durationMs > 0) value = Math.min(durationMs, value);
         return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, value));
@@ -2538,7 +2287,7 @@ final class EditorVideoPlayer extends FrameLayout {
         int width = Math.max(160, getWidth());
         int height = Math.max(100, getHeight());
         try {
-            renderer.request(requestedUri, Math.max(0, positionMs), visualEdits,
+            renderer.request(requestedUri, gif, still, clip.sourceAt(positionMs*1000L,backwards)/1000L, visualEdits,
                     width, height, bitmap -> mainHandler.post(() -> {
                         if (detached || generation != sourceGeneration
                                 || requestedEpoch != frameEpoch) {
@@ -3118,18 +2867,7 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.util.Arrays;
 
-/**
- * Small streaming GIF89a encoder designed for video frames on Android.
- *
- * <p>The former encoder built millions of short-lived color objects and ran median-cut plus
- * Floyd-Steinberg dithering independently for every frame. That makes HD video several orders of
- * magnitude more expensive than decoding it. This encoder uses a perceptually balanced 6x8x5
- * color cube plus a dedicated 16-step neutral ramp, filling all 256 global palette entries,
- * a precomputed ordered-dither lookup, and a compact LZW writer. Work is linear in the number of
- * pixels, has no per-pixel allocation, and checks cancellation throughout both mapping and LZW.
- * The palette gives red/green more levels than blue, matching human visual sensitivity, while an
- * 8x8 ordered dither makes gradients finer without the large cost of per-frame color clustering.
- */
+/** GIF89a streaming encoder. Local palettes travel with cached frames. */
 final class FastGifEncoder implements AutoCloseable {
     interface CancelCheck {
         boolean isCancelled();
@@ -3141,26 +2879,8 @@ final class FastGifEncoder implements AutoCloseable {
     private static final int BLUE_LEVELS = 5;
     private static final int COLOR_PALETTE_SIZE = RED_LEVELS * GREEN_LEVELS * BLUE_LEVELS;
     private static final int GRAY_LEVELS = PALETTE_SIZE - COLOR_PALETTE_SIZE;
-    private static final int NEUTRAL_CHROMA_THRESHOLD = 20;
-    private static final double DITHER_STRENGTH = 0.72;
-    private static final int DITHER_SIZE = 8;
-    private static final int[] BAYER_8X8 = {
-            0, 32, 8, 40, 2, 34, 10, 42,
-            48, 16, 56, 24, 50, 18, 58, 26,
-            12, 44, 4, 36, 14, 46, 6, 38,
-            60, 28, 52, 20, 62, 30, 54, 22,
-            3, 35, 11, 43, 1, 33, 9, 41,
-            51, 19, 59, 27, 49, 17, 57, 25,
-            15, 47, 7, 39, 13, 45, 5, 37,
-            63, 31, 55, 23, 61, 29, 53, 21
-    };
     private static final byte[] GLOBAL_PALETTE = createPalette();
-    private static final int[] GLOBAL_PALETTE_RGB = createPaletteRgb();
-    private static final byte[][] RED_LUT = createChannelLut(RED_LEVELS);
-    private static final byte[][] GREEN_LUT = createChannelLut(GREEN_LEVELS);
-    private static final byte[][] BLUE_LUT = createChannelLut(BLUE_LEVELS);
-    private static final byte[][] GRAY_LUT = createChannelLut(GRAY_LEVELS);
-
+    private final GifPalette palette;
     private final OutputStream output;
     private final int width;
     private final int height;
@@ -3188,6 +2908,7 @@ final class FastGifEncoder implements AutoCloseable {
         this.height = height;
         this.pixelCount = (int) count;
         this.cancelCheck = cancelCheck;
+        this.palette = new GifPalette(cancelCheck);
         this.lzwWriter = new LzwWriter(output, cancelCheck);
         writeHeader(Math.max(-1, Math.min(65535, loopCount)));
     }
@@ -3196,50 +2917,18 @@ final class FastGifEncoder implements AutoCloseable {
         return pixelCount;
     }
 
-    /** Converts ARGB pixels to this encoder's global palette without allocating. */
+    int frameBytes(){ return pixelCount+GifPalette.EXTRA; }
+
     void indexPixels(int[] argb, byte[] indexed) throws IOException {
         ensureOpen();
-        if (argb == null || argb.length < pixelCount) {
-            throw new IllegalArgumentException("ARGB 像素缓冲区尺寸不足");
-        }
-        if (indexed == null || indexed.length < pixelCount) {
-            throw new IllegalArgumentException("GIF 索引缓冲区尺寸不足");
-        }
-
-        int offset = 0;
-        for (int y = 0; y < height; y++) {
-            if ((y & 7) == 0) checkCancelled();
-            int ditherRow = (y & 7) << 3;
-            for (int x = 0; x < width; x++, offset++) {
-                int color = argb[offset];
-                int dither = BAYER_8X8[ditherRow | (x & 7)];
-                int redValue = (color >>> 16) & 0xFF;
-                int greenValue = (color >>> 8) & 0xFF;
-                int blueValue = color & 0xFF;
-                int maximum = Math.max(redValue, Math.max(greenValue, blueValue));
-                int minimum = Math.min(redValue, Math.min(greenValue, blueValue));
-                if (maximum - minimum <= NEUTRAL_CHROMA_THRESHOLD) {
-                    int luma = (77 * redValue + 150 * greenValue + 29 * blueValue) >>> 8;
-                    indexed[offset] = (byte) (COLOR_PALETTE_SIZE
-                            + (GRAY_LUT[dither][luma] & 0xFF));
-                } else {
-                    int red = RED_LUT[dither][redValue] & 0xFF;
-                    int green = GREEN_LUT[dither][greenValue] & 0xFF;
-                    int blue = BLUE_LUT[dither][blueValue] & 0xFF;
-                    indexed[offset] = (byte) ((red * GREEN_LEVELS + green)
-                            * BLUE_LEVELS + blue);
-                }
-            }
-        }
+        if(argb.length<pixelCount || indexed.length<frameBytes())throw new IllegalArgumentException("GIF 缓冲区尺寸不足");
+        palette.map(argb,indexed,pixelCount);
     }
 
-    static int paletteRgb(int paletteIndex) {
-        return GLOBAL_PALETTE_RGB[paletteIndex & 0xFF];
-    }
-
-    void addFrame(int[] argb, byte[] indexedScratch, int delayMs) throws IOException {
-        indexPixels(argb, indexedScratch);
-        addIndexedFrame(indexedScratch, delayMs);
+    void addFrame(int[] argb, byte[] scratch, int delayMs) throws IOException {
+        byte[] frame=scratch.length>=frameBytes()?scratch:new byte[frameBytes()];
+        indexPixels(argb,frame);
+        addIndexedFrame(frame,delayMs);
     }
 
     void addIndexedFrame(byte[] indexed, int delayMs) throws IOException {
@@ -3248,8 +2937,10 @@ final class FastGifEncoder implements AutoCloseable {
             throw new IllegalArgumentException("GIF 索引帧尺寸不足");
         }
         checkCancelled();
-        writeGraphicControlExtension(delayMs);
-        writeImageDescriptor();
+        boolean local=indexed.length>=frameBytes();
+        writeGraphicControlExtension(delayMs,local && indexed[pixelCount+768]!=0);
+        writeImageDescriptor(local);
+        if(local)output.write(indexed,pixelCount,768);
         lzwWriter.write(indexed, pixelCount);
         checkCancelled();
     }
@@ -3284,25 +2975,25 @@ final class FastGifEncoder implements AutoCloseable {
         output.write(0);
     }
 
-    private void writeGraphicControlExtension(int delayMs) throws IOException {
+    private void writeGraphicControlExtension(int delayMs,boolean transparent) throws IOException {
         int delayCentiseconds = Math.max(1, Math.min(65535, (delayMs + 5) / 10));
         output.write(0x21);
         output.write(0xF9);
         output.write(4);
-        // Disposal method 1: retain the completed frame; no transparency.
-        output.write(0x04);
+        // Full-canvas frames must clear before a later frame reveals a transparent area.
+        output.write(transparent ? 0x09 : 0x08);
         writeLittleEndian(delayCentiseconds);
-        output.write(0);
+        output.write(255);
         output.write(0);
     }
 
-    private void writeImageDescriptor() throws IOException {
+    private void writeImageDescriptor(boolean local) throws IOException {
         output.write(0x2C);
         writeLittleEndian(0);
         writeLittleEndian(0);
         writeLittleEndian(width);
         writeLittleEndian(height);
-        output.write(0);
+        output.write(local ? 0x87 : 0);
     }
 
     private void writeAscii(String value) throws IOException {
@@ -3354,33 +3045,6 @@ final class FastGifEncoder implements AutoCloseable {
             palette[base + 2] = (byte) value;
         }
         return palette;
-    }
-
-    private static byte[][] createChannelLut(int levels) {
-        byte[][] lut = new byte[DITHER_SIZE * DITHER_SIZE][256];
-        double step = 255.0 / (levels - 1);
-        for (int dither = 0; dither < DITHER_SIZE * DITHER_SIZE; dither++) {
-            double adjustment = ((dither + 0.5) / (DITHER_SIZE * DITHER_SIZE)
-                    - 0.5) * step * DITHER_STRENGTH;
-            for (int value = 0; value < 256; value++) {
-                int adjusted = (int) Math.round(value + adjustment);
-                adjusted = Math.max(0, Math.min(255, adjusted));
-                lut[dither][value] = (byte) Math.max(0, Math.min(levels - 1,
-                        (adjusted * (levels - 1) + 127) / 255));
-            }
-        }
-        return lut;
-    }
-
-    private static int[] createPaletteRgb() {
-        int[] colors = new int[PALETTE_SIZE];
-        for (int index = 0; index < colors.length; index++) {
-            int base = index * 3;
-            colors[index] = ((GLOBAL_PALETTE[base] & 0xFF) << 16)
-                    | ((GLOBAL_PALETTE[base + 1] & 0xFF) << 8)
-                    | (GLOBAL_PALETTE[base + 2] & 0xFF);
-        }
-        return colors;
     }
 
     /** GIF LZW with an allocation-free open-addressed dictionary and 255-byte sub-blocks. */
@@ -3448,6 +3112,7 @@ final class FastGifEncoder implements AutoCloseable {
             }
 
             writeCode(prefix);
+            if(nextCode==codeLimit && codeSize<12)codeSize++;
             writeCode(END_CODE);
             flushBits();
             flushBlock();
@@ -3607,7 +3272,7 @@ final class FrameEditor {
             AnimationEdits edits, Paint paint) {
         int targetWidth = target.getWidth();
         int targetHeight = target.getHeight();
-        target.drawColor(background);
+        target.drawColor(background, android.graphics.PorterDuff.Mode.SRC);
 
         float sourceWidth = source.getWidth();
         float sourceHeight = source.getHeight();
@@ -3927,7 +3592,6 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ComponentCallbacks2;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -4000,7 +3664,6 @@ import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-import pl.droidsonroids.gif.GifDrawable;
 import pl.droidsonroids.gif.LibraryLoader;
 
 public class MainActivity extends Activity {
@@ -4009,14 +3672,6 @@ public class MainActivity extends Activity {
     private static final int REQUEST_SAVE = 1002;
     private static final int REQUEST_SAVE_FOLDER = 1003;
     private static final int ZIP_SUGGEST_THRESHOLD = 20;
-    private static final String EDITOR_PREFS = "editor_preferences";
-    private static final String PREF_EDITOR_BRIGHTNESS = "brightness";
-    private static final String PREF_EDITOR_CONTRAST = "contrast";
-    private static final String PREF_EDITOR_SATURATION = "saturation";
-    private static final int DEFAULT_EDITOR_BRIGHTNESS = 0;
-    private static final int DEFAULT_EDITOR_CONTRAST = 90;
-    private static final int DEFAULT_EDITOR_SATURATION = 100;
-
     private static final String[] OUTPUT_FORMATS = {
             "JPEG",
             "PNG",
@@ -4068,10 +3723,10 @@ public class MainActivity extends Activity {
     };
     private static final String[] FPS_OPTIONS = {
             "5 FPS", "10 FPS", "12 FPS", "15 FPS", "20 FPS",
-            "24 FPS", "30 FPS", "60 FPS", "自定义"
+            "24 FPS", "30 FPS", "60 FPS", "自定义", "自动"
     };
     private static final String[] FRAME_LIMIT_OPTIONS = {
-            "300 帧", "600 帧", "1000 帧", "2000 帧", "5000 帧", "自定义"
+            "300 帧", "600 帧", "1000 帧", "2000 帧", "5000 帧", "自定义", "自动"
     };
     private static final String[] BITRATE_OPTIONS = {
             "自动", "2 Mbps", "4 Mbps", "8 Mbps", "12 Mbps",
@@ -4086,12 +3741,6 @@ public class MainActivity extends Activity {
     private static final String[] VIDEO_GIF_OUTPUT_OPTIONS = {
             "合并为 1 个 GIF（默认）",
             "批量生成（每个视频 1 个 GIF）"
-    };
-    private static final String[] EDIT_SPEED_OPTIONS = {
-            "0.25×", "0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×", "3×", "4×"
-    };
-    private static final double[] EDIT_SPEED_VALUES = {
-            0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0
     };
     private static final String[] EDIT_CROP_OPTIONS = {
             "不裁切", "1:1", "4:3", "3:4", "16:9", "9:16"
@@ -4164,7 +3813,6 @@ public class MainActivity extends Activity {
     private View videoGifOutputLabel;
     private View videoLoopLabel;
     private View reverseLoopLabel;
-    private View animationOptionsHint;
     private EditText customWidthEdit;
     private EditText customHeightEdit;
     private EditText customFpsEdit;
@@ -4235,6 +3883,8 @@ public class MainActivity extends Activity {
 
         TextView title = text("格式转换器", 28, PRIMARY_TEXT, true);
         title.setPadding(0, 0, 0, dp(16));
+        title.setContentDescription("格式转换器，点按查看使用说明");
+        title.setOnClickListener(v->showGuide());
         root.addView(title);
         // Keep the landing page compact: the title is enough.
 
@@ -4277,7 +3927,6 @@ public class MainActivity extends Activity {
                 int to = target.getBindingAdapterPosition();
                 if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION) return false;
                 Collections.swap(selectedItems, from, to);
-                animationEdits = freshAnimationEdits();
                 selectedAdapter.notifyItemMoved(from, to);
                 int start = Math.min(from, to);
                 selectedAdapter.notifyItemRangeChanged(start, Math.abs(from - to) + 1);
@@ -4339,14 +3988,14 @@ public class MainActivity extends Activity {
 
         fpsLabel = addLabelWithTop(panel, "帧率", PRIMARY_TEXT);
         fpsSpinner = createSpinner(FPS_OPTIONS);
-        fpsSpinner.setSelection(2);
+        fpsSpinner.setSelection(9);
         panel.addView(fpsSpinner, matchWrap());
         customFpsEdit = numberField("自定义 FPS（1–120）", "12", true);
         panel.addView(customFpsEdit, fieldParams());
 
         frameLimitLabel = addLabelWithTop(panel, "最大处理帧数", PRIMARY_TEXT);
         frameLimitSpinner = createSpinner(FRAME_LIMIT_OPTIONS);
-        frameLimitSpinner.setSelection(2);
+        frameLimitSpinner.setSelection(6);
         panel.addView(frameLimitSpinner, matchWrap());
         customFrameLimitEdit = numberField("自定义最大帧数（1–10000）", "1000", false);
         panel.addView(customFrameLimitEdit, fieldParams());
@@ -4357,7 +4006,7 @@ public class MainActivity extends Activity {
         customBitrateEdit = numberField("自定义码率 Mbps", "8", true);
         panel.addView(customBitrateEdit, fieldParams());
 
-        loopLabel = addLabelWithTop(panel, "GIF 转视频循环次数", PRIMARY_TEXT);
+        loopLabel = addLabelWithTop(panel, "整片播放次数", PRIMARY_TEXT);
         loopSpinner = createSpinner(LOOP_OPTIONS);
         panel.addView(loopSpinner, matchWrap());
         customLoopEdit = numberField("自定义循环次数（1–100）", "1", false);
@@ -4385,16 +4034,11 @@ public class MainActivity extends Activity {
         gifReplayLabel = addLabelWithTop(panel, "成品 GIF 播放", PRIMARY_TEXT);
         gifReplaySpinner = createSpinner(new String[]{"无限循环", "播放一次"});
         panel.addView(gifReplaySpinner, matchWrap());
-        TextView hint = text("重复次数决定动画内容；往返每次包含一轮正放和一轮倒放。成品播放控制保存后的 GIF 是否自动重播。", 12, SECONDARY_TEXT, false);
-        hint.setPadding(0, dp(8), 0, dp(4));
-        animationOptionsHint = hint;
-        panel.addView(hint, matchWrap());
-
-        editButton = createButton("视频 / GIF 剪辑", false);
-        panel.addView(editButton);
+        editButton = createButton("视频剪辑", false);
+        panel.addView(editButton,matchWrap());
         editButton.setOnClickListener(v -> {
-            if (!hasTimedSourceSelected()) {
-                toast("请先添加视频或 GIF");
+            if (!hasEditableSource()) {
+                toast("请先添加视频、GIF 或图片");
                 return;
             }
             try {
@@ -4559,13 +4203,12 @@ public class MainActivity extends Activity {
             if (format == 4 && !h264Supported) return false;
             if (format == 5 && !h265Supported) return false;
             if (format == 6 && !av1Supported) return false;
-            return hasOnlyVideosSelected()
-                    || (selectedItems.size() == 1
-                    && selectedItems.get(0).sourceFormat == SourceFormat.GIF);
+            return allTimed(selectedItems);
         }
         if (format == 3) {
             if (pdfCount > 0) return false;
-            if (videoCount > 0) return videoCount == selectedItems.size();
+            if (allTimed(selectedItems))return true;
+            if (videoCount > 0) return false;
             if (selectedItems.size() == 1) {
                 return selectedItems.get(0).sourceFormat == SourceFormat.GIF;
             }
@@ -4588,8 +4231,8 @@ public class MainActivity extends Activity {
                     frameLimitSpinner, customFrameLimitEdit, bitrateLabel, bitrateSpinner,
                     customBitrateEdit, loopLabel, loopSpinner, customLoopEdit, videoGifOutputLabel,
                     videoGifOutputSpinner, videoLoopLabel, videoLoopSpinner, customVideoLoopEdit,
-                    reverseLoopLabel, reverseLoopSpinner, customReverseLoopEdit, gifReplayLabel, gifReplaySpinner, animationOptionsHint);
-            boolean canManualEdit = hasTimedSourceSelected();
+                    reverseLoopLabel, reverseLoopSpinner, customReverseLoopEdit, gifReplayLabel, gifReplaySpinner);
+            boolean canManualEdit = hasEditableSource();
             setViewsVisible(canManualEdit, editButton);
             if (editButton != null) {
                 editButton.setEnabled(!busy && canManualEdit);
@@ -4616,8 +4259,7 @@ public class MainActivity extends Activity {
         boolean animated = gif || video;
         boolean videoGifMode = gif && hasOnlyVideosSelected();
         boolean multiVideoGifMode = videoGifMode && selectedItems.size() > 1;
-        boolean gifEditMode = videoGifMode || (gif && selectedItems.size() == 1
-                && selectedItems.get(0).sourceFormat == SourceFormat.GIF);
+        boolean gifEditMode = gif && allTimed(selectedItems);
         boolean imageQuality = jpeg || lossyWebp || pdfOut;
         boolean hideMediaControls = audio || textOut;
         int resolutionPosition = resolutionSpinner.getSelectedItemPosition();
@@ -4646,8 +4288,7 @@ public class MainActivity extends Activity {
         setViewsVisible(gifEditMode && videoLoopPosition == 5, customVideoLoopEdit);
         setViewsVisible(gifEditMode, reverseLoopLabel, reverseLoopSpinner);
         setViewsVisible(gifEditMode && reverseLoopPosition == 6, customReverseLoopEdit);
-        boolean canManualEdit = hasTimedSourceSelected();
-        setViewsVisible(gifEditMode, animationOptionsHint);
+        boolean canManualEdit = hasEditableSource();
         setViewsVisible(gif, gifReplayLabel, gifReplaySpinner);
         gifReplaySpinner.setEnabled(gif && !busy);
         setViewsVisible(canManualEdit, editButton);
@@ -4675,7 +4316,7 @@ public class MainActivity extends Activity {
             customReverseLoopEdit.setEnabled(gifEditMode && reverseLoopPosition == 6);
             if (editButton != null) {
                 editButton.setEnabled(canManualEdit);
-                editButton.setText("视频 / GIF 剪辑");
+                editButton.setText("视频剪辑");
                 applyEditButtonStyle(editButton, canManualEdit);
             }
         }
@@ -4720,7 +4361,8 @@ public class MainActivity extends Activity {
         final int format=selectedOutputFormat();
         if (format < 0) { recommendationText.setText("当前文件组合没有可用输出格式"); return; }
         final int resolution=resolutionSpinner.getSelectedItemPosition();
-        final int fps=selectedFps(),limit=selectedFrameLimit(),bitrate=selectedBitrate(),quality=qualitySeek.getProgress();
+        final boolean autoTiming=automaticTiming();
+        final int fps=exportFps(format),limit=exportLimit(format),bitrate=selectedBitrate(),quality=qualitySeek.getProgress();
         final int repetitions = selectedVideoLoops(), reverseMode = selectedReverseLoop();
         final int loops=format==3?GifPlaybackPlan.passCount(repetitions, reverseMode):selectedLoops();
         final int[] bounds=selectedBounds(0,0,format==3);
@@ -4735,33 +4377,17 @@ public class MainActivity extends Activity {
             try {
                 SelectedItem first=items.get(0);int width,height;double seconds=0, fpsHint=-1;int[] target=bounds;
                 String extra="";int q=quality;
-                if(first.isVideo()) {
-                    List<VideoFrameDecoder.Info> infos=new ArrayList<>();List<Long> starts=new ArrayList<>(),ends=new ArrayList<>();
-                    for(SelectedItem item:items){if(Thread.currentThread().isInterrupted())return;VideoFrameDecoder.Info info=VideoFrameDecoder.probe(this,item.uri);infos.add(info);long start=Math.min(Math.round(edits.trimStartSeconds*1e6),Math.max(0,info.durationUs-1));long end=edits.trimDurationSeconds<=0?info.durationUs:Math.min(info.durationUs,start+Math.round(edits.trimDurationSeconds*1e6));starts.add(start);ends.add(end);}
-                    VideoTimeline timeline=buildVideoTimeline(items,infos,starts,ends,edits);
-                    for(int i=0;i<timeline.items.size();i++)seconds+=(timeline.endsUs.get(i)-timeline.startsUs.get(i))/1e6/edits.speed;
+                if(allTimed(items) && format>=3 && format<=6) {
+                    VideoTimeline timeline=buildVideoTimeline(items);
+                    for(int i=0;i<items.size();i++)seconds+=(timeline.endsUs.get(i)-timeline.startsUs.get(i))/1e6/edits.speed;
                     seconds*=loops;
-                    width=infos.get(0).orientedWidth();height=infos.get(0).orientedHeight();
-                    if(format==3&&resolution==0&&!timeline.items.isEmpty())target=smartVideoGifBounds(timeline.items,timeline.infos,timeline.startsUs,timeline.endsUs,Math.min(limit,(long)Math.ceil(seconds*fps)));
-                } else if(first.sourceFormat==SourceFormat.GIF) {
-                    GifDrawable info = new GifDrawable(getContentResolver(), first.uri);
-                    try {
-                        info.stop(); width=Math.max(1,info.getIntrinsicWidth()); height=Math.max(1,info.getIntrinsicHeight());
-                        double duration=Math.max(1,info.getDuration())/1000.0;
-                        double start=Math.min(Math.max(0,edits.trimStartSeconds),Math.max(0,duration-.001));
-                        double end=edits.trimDurationSeconds<=0?duration:Math.min(duration,start+edits.trimDurationSeconds);
-                        double kept=edits.keptDurationSeconds(start,end)/edits.speed;
-                        if(format==3) {
-                            GifPlaybackPlan plan=new GifPlaybackPlan(kept,fps,limit,repetitions,reverseMode);
-                            seconds=plan.totalSeconds;fpsHint=plan.actualFps;
-                            if(resolution==0) {
-                                int[] edited=FrameEditor.editedSize(width,height,edits);
-                                target=smartAnimatedGifBounds(edited[0],edited[1],
-                                        (int)Math.max(1,Math.min(Integer.MAX_VALUE,Math.round(seconds*1000))),plan.totalFrames,first.size);
-                            }
-                        } else if(format>=4&&format<=6) seconds=kept*loops;
-                        extra=" · 原图 "+width+"×"+height;
-                    } finally {info.recycle();}
+                    width=timeline.infos.get(0).orientedWidth();height=timeline.infos.get(0).orientedHeight();
+                    if(format==3 && items.size()==1 && originalGif(first,edits,resolution,reverseMode,autoTiming)){
+                        final String exact=width+"×"+height+" · 保留原帧和色表 · "+String.format(Locale.CHINA,"%.2f 秒",seconds);
+                        runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration)recommendationText.setText(exact);});
+                        return;
+                    }
+                    if(format==3&&resolution==0)target=smartVideoGifBounds(items,timeline.infos,timeline.startsUs,timeline.endsUs,Math.min(limit,(long)Math.ceil(seconds*fps)));
                 } else if(first.sourceFormat==SourceFormat.PDF) {
                     try(ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(first.uri,"r");PdfRenderer pdf=new PdfRenderer(fd);PdfRenderer.Page page=pdf.openPage(0)) {
                         int[] size=pdfRenderTargetSize(page.getWidth(),page.getHeight(),resolution,bounds[0],bounds[1],memorySafePixelCap());width=size[0];height=size[1];target=size;extra=" · "+pdf.getPageCount()+" 页";
@@ -4789,12 +4415,12 @@ public class MainActivity extends Activity {
                 if(format==0||format==7||format==11)message+=" · 质量 "+q+"/100";
                 if(format==3||(format>=4&&format<=6)) {
                     double actual=fpsHint>0?fpsHint:seconds>0?Math.min(format==3?Math.min(100,fps):fps,limit/seconds):fps;
-                    message+=String.format(Locale.CHINA," · %.2f FPS · 上限 %d 帧",actual,limit);
+                    message+=String.format(Locale.CHINA," · %.2f FPS",actual);
                     if(seconds>0)message+=String.format(Locale.CHINA," · %.2f 秒",seconds);
                     if(format>=4&&format<=6){int rate=bitrate>0?bitrate:Mp4Encoder.autoBitrate(videoCodecSpec(format).mime,size[0],size[1],Math.max(1,(int)Math.round(actual)));message+=String.format(Locale.CHINA," · %s %.2f Mbps",bitrate==0?"自动码率":"码率",rate/1e6);}
                 }
                 if(items.size()>1)message+=" · 首项尺寸 / 共 "+items.size()+" 项";
-                final String result=message+extra+"\n实际导出会按设备能力与剩余内存复核。";
+                final String result=message+extra;
                 runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration)recommendationText.setText(result);});
             } catch(Exception error){runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration)recommendationText.setText("暂未读到推荐参数："+safeMessage(error));});}
             finally{if(sample!=null)sample.recycle();}
@@ -4828,6 +4454,16 @@ public class MainActivity extends Activity {
         Uri data = intent.getData();
         if (data != null && !sharedUris.contains(data)) sharedUris.add(data);
 
+        if(movieEditor!=null && !sharedUris.isEmpty()){
+            if(!movieEditor.loading){
+                movieEditor.pause();
+                ClipData media=ClipData.newRawUri("media",sharedUris.get(0));
+                for(int i=1;i<sharedUris.size();i++)media.addItem(new ClipData.Item(sharedUris.get(i)));
+                Intent batch=new Intent();batch.setClipData(media);
+                movieEditor.load(null,batch,false);
+            }
+            return;
+        }
         int added = 0;
         int flags = intent.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
@@ -4865,6 +4501,10 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(requestCode==REQUEST_CLIPS){
+            if(resultCode==RESULT_OK && data!=null && movieEditor!=null)movieEditor.load(null,data,false);
+            return;
+        }
         if (requestCode == REQUEST_MUSIC) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 backgroundMusic = data.getData();
@@ -4884,7 +4524,7 @@ public class MainActivity extends Activity {
             } else {
                 cleanupPending();
                 setBusy(false);
-                statusText.setText("已取消保存。转换缓存已清理。");
+                showStatus("已取消保存。转换缓存已清理。");
             }
             return;
         }
@@ -4901,7 +4541,7 @@ public class MainActivity extends Activity {
             } else {
                 cleanupPending();
                 setBusy(false);
-                statusText.setText("已取消选择保存文件夹。转换缓存已清理。");
+                showStatus("已取消选择保存文件夹。转换缓存已清理。");
             }
         }
     }
@@ -4922,6 +4562,7 @@ public class MainActivity extends Activity {
         }
         updateSelectionUi();
         if (added > 0) {
+            if(allTimed(selectedItems))setSelectedOutputFormat(selectedItems.stream().anyMatch(SelectedItem::isVideo)&&h264Supported?4:3);
             toast("已新增 " + added + " 个文件" + (duplicates > 0 ? "，跳过重复 " + duplicates + " 个" : ""));
             boolean importedVideo = false;
             for (int i = firstNewIndex; i < selectedItems.size(); i++) {
@@ -4934,7 +4575,7 @@ public class MainActivity extends Activity {
                     try { showAnimationEditor(this::updateActionState); }
                     catch (RuntimeException error) {
                         Log.e("FormatConverter", "Unable to open imported video", error);
-                        toast("剪辑窗口暂时无法打开，请点视频 / GIF 剪辑重试");
+                        toast("剪辑窗口暂时无法打开，请点视频剪辑重试");
                     }
                 });
             }
@@ -4954,8 +4595,8 @@ public class MainActivity extends Activity {
         String mime = getContentResolver().getType(uri);
         long size = queryFileSize(uri);
         SourceFormat sourceFormat = detectSourceFormat(uri, name, mime);
+        if(!hasEditableSource())animationEdits=AnimationEdits.NONE;
         selectedItems.add(new SelectedItem(uri, name, mime, size, sourceFormat));
-        animationEdits = freshAnimationEdits();
         int takeFlags = flags & Intent.FLAG_GRANT_READ_URI_PERMISSION;
         if (takeFlags != 0) {
             try {
@@ -5051,937 +4692,630 @@ public class MainActivity extends Activity {
         beginConversionInternal(staticBatch ? BatchMode.SEPARATE : BatchMode.SINGLE);
     }
 
+    private static final int REQUEST_CLIPS = 1005;
+    private MovieEditor movieEditor;
+
     private void showAnimationEditor(Runnable afterSave) {
-        if (busy || activeEditorDialog != null || isFinishing() || isDestroyed()) return;
-        final List<SelectedItem> editorItems = new ArrayList<>();
-        for (SelectedItem item : selectedItems) if (item.isVideo()) editorItems.add(item);
-        if (editorItems.isEmpty()) {
-            for (SelectedItem item : selectedItems) {
-                if (item.sourceFormat == SourceFormat.GIF) { editorItems.add(item); break; }
-            }
+        if (busy || activeEditorDialog!=null || isFinishing() || isDestroyed()) return;
+        List<SelectedItem> inputs=new ArrayList<>();
+        for(SelectedItem item:selectedItems)if(item.editable())inputs.add(item);
+        if(inputs.isEmpty()){toast("请先添加视频、GIF 或图片");return;}
+        movieEditor=new MovieEditor(afterSave);
+        movieEditor.open(inputs);
+    }
+
+    private void showGuide(){
+        new AlertDialog.Builder(this).setTitle("使用说明")
+                .setMessage("转换文件\n添加文件后选择输出格式。长按拖动可排序，点文件名可重命名。转换完成后选择保存位置。\n\n"
+                    +"剪辑与拼接\n进入剪辑，点 ＋ 追加视频、GIF 或图片。每张图片默认 3 秒，可点“时长”修改。拖动时间轴定位，分割后点选片段即可截取、调序或删除。变速和调色作用于整条时间轴。\n\n"
+                    +"导出\nMP4 可保留原声或配乐，倒放片段预览时静音。GIF 无声。只改 GIF 的重复次数或播放方式时，保留自动帧率和自动帧数，选择原始或智能分辨率即可保留原帧。\n\n"
+                    +"所有转换在本机完成。文档转换主要保留正文。")
+                .setPositiveButton("知道了",null).show();
+    }
+
+    private final class MovieEditor {
+        final Runnable afterSave;
+        final Uri oldMusic=backgroundMusic;
+        final float oldOriginal=originalVolume,oldVolume=musicVolume;
+        final boolean oldLoop=musicLoop;
+        final double oldStart=musicStartSeconds,oldFade=audioFadeSeconds;
+        final AnimationEdits initial=currentAnimationEdits();
+        final List<SelectedItem> clips=new ArrayList<>(), library=new ArrayList<>(), original=new ArrayList<>();
+        final java.util.ArrayDeque<History> undo=new java.util.ArrayDeque<>(),redo=new java.util.ArrayDeque<>();
+        final Handler handler=new Handler(Looper.getMainLooper());
+        final EditorVideoPlayer player=new EditorVideoPlayer(MainActivity.this);
+        final EditorTimelineView timeline=new EditorTimelineView(MainActivity.this);
+        final TextView clock=text("",12,Color.WHITE,true);
+        final TextView fileName=text("正在读取素材…",13,PRIMARY_TEXT,true);
+        final Button play=tool("▶",this::playPause);
+        final Button add=tool("＋",this::addSources);
+        final Button back=tool("撤销",()->restore(undo,redo));
+        final Button forward=tool("重做",()->restore(redo,undo));
+        final Button remove=tool("删除",this::delete);
+        final Button flip=tool("倒放",()->{if(clips.get(this.index).still())duration();else reverse();});
+        final Button mute=tool("静音",this::mute);
+        final Button earlier=tool("前移",()->move(-1)),later=tool("后移",()->move(1));
+        final Button[] tabs=new Button[4];
+        final LinearLayout[] pages=new LinearLayout[4];
+        final LinearLayout strip=column();
+        final android.widget.HorizontalScrollView rail=new android.widget.HorizontalScrollView(MainActivity.this);
+        final Spinner crop=createSpinner(EDIT_CROP_OPTIONS),rotation=createSpinner(EDIT_ROTATION_OPTIONS);
+        final CheckBox mirrorX=new CheckBox(MainActivity.this),mirrorY=new CheckBox(MainActivity.this);
+        final SeekBar brightness=new SeekBar(MainActivity.this),contrast=new SeekBar(MainActivity.this),
+                saturation=new SeekBar(MainActivity.this),rate=new SeekBar(MainActivity.this);
+        final TextView speedLabel=text("",14,PRIMARY_TEXT,true);
+        AlertDialog dialog;
+        long[] starts={0};
+        int index=-1;
+        boolean committed,loading,closed;
+        double speed=1;
+        Future<?> probeJob;
+
+        MovieEditor(Runnable onSave){afterSave=onSave;}
+        final class History {
+            final List<SelectedItem> items=new ArrayList<>(clips);
+            final long position=cursor();
         }
-        if (editorItems.isEmpty()) { toast("请先添加视频或 GIF"); return; }
-        final Uri savedMusic = backgroundMusic;
-        final float savedOriginalVolume = originalVolume, savedMusicVolume = musicVolume;
-        final boolean savedMusicLoop = musicLoop;
-        final double savedMusicStart = musicStartSeconds, savedAudioFade = audioFadeSeconds;
-        final boolean[] editsCommitted = {false};
-        final AnimationEdits current = animationEdits == null
-                ? freshAnimationEdits() : animationEdits;
-        final double timelineSeconds = Math.max(0.1, estimateEditTimelineSeconds(editorItems));
-        final List<AnimationEdits.TimeRange> deletedRanges =
-                new ArrayList<>(current.deletedRanges);
-        final List<AnimationEdits.TimeRange> reversedRanges =
-                new ArrayList<>(current.reversedRanges);
-
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(12), dp(4), dp(12), dp(10));
-        scroll.addView(content, new ScrollView.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Segment gaps and source clip borders are visual, so no helper sentence is needed.
-
-        final double[] splitPoints = {Double.NaN, Double.NaN};
-        final java.util.ArrayDeque<EditorTimelineState> undoHistory =
-                new java.util.ArrayDeque<>();
-        final java.util.ArrayDeque<EditorTimelineState> redoHistory =
-                new java.util.ArrayDeque<>();
-
-        final EditorVideoPlayer[] videoPreview = {null};
-        final ImageView[] gifPreviewView = {null};
-        final GifDrawable[] gifPreview = {null};
-        final int[] previewVideoIndex = {-1};
-        final double[] previewVideoOffsetSeconds = {0.0};
-        final double[] previewVideoDurations = new double[editorItems.size()];
-        final long[] pendingVideoSeekMs = {0L};
-        final boolean[] playWanted = {false};
-        final boolean[] editorClosed = {false};
-        final boolean[] timelineDragging = {false};
-        final boolean separateVideoPreviews = false; // Editor and direct MP4 export use one timeline.
-
-        final int[] previewCropMode = {current.cropMode};
-        final int[] previewRotation = {current.rotationDegrees};
-        final boolean[] previewFlipHorizontal = {current.flipHorizontal};
-        final boolean[] previewFlipVertical = {current.flipVertical};
-        final int[] previewBrightness = {current.brightness};
-        final int[] previewContrast = {current.contrast};
-        final int[] previewSaturation = {current.saturation};
-        final AnimationEdits[] previewVisualEdits = {new AnimationEdits(
-                0, 0, 1.0,
-                previewCropMode[0], previewRotation[0],
-                previewFlipHorizontal[0], previewFlipVertical[0],
-                previewBrightness[0], previewContrast[0], previewSaturation[0],
-                deletedRanges, reversedRanges)};
-
-        FrameLayout previewFrame = new FrameLayout(this);
-        previewFrame.setBackgroundColor(0xFF111111);
-        LinearLayout.LayoutParams previewParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(228));
-        content.addView(previewFrame, previewParams);
-
-        if (hasOnlyVideos(editorItems)) {
-            try {
-                for (int i = 0; i < editorItems.size(); i++) {
-                    previewVideoDurations[i] = Math.max(
-                            0.1, videoDurationSeconds(editorItems.get(i)));
-                }
-                EditorVideoPlayer preview = new EditorVideoPlayer(this);
-                videoPreview[0] = preview;
-                preview.setBackgroundColor(0xFF111111);
-                preview.setContentDescription("视频剪辑预览");
-                previewVideoIndex[0] = 0;
-                preview.setExpectedDurationMs((int) Math.min(Integer.MAX_VALUE,
-                        Math.round(previewVideoDurations[0] * 1000.0)));
-                preview.setOnPreparedListener(player -> {
-                    if (editorClosed[0]) return;
-                    int duration = Math.max(1, player.getDuration());
-                    int seek = (int) Math.min(duration - 1L,
-                            Math.max(0L, pendingVideoSeekMs[0]));
-                    if (seek > 0) preview.seekTo(seek);
-                    if (playWanted[0]) preview.start();
-                });
-                preview.setOnCompletionListener(player -> {
-                    if (editorClosed[0]) return;
-                    if (!separateVideoPreviews
-                            && previewVideoIndex[0] >= 0
-                            && previewVideoIndex[0] + 1 < editorItems.size()
-                            && playWanted[0]) {
-                        int next = previewVideoIndex[0] + 1;
-                        previewVideoOffsetSeconds[0] +=
-                                previewVideoDurations[previewVideoIndex[0]];
-                        previewVideoIndex[0] = next;
-                        pendingVideoSeekMs[0] = 0L;
-                        preview.setExpectedDurationMs((int) Math.min(Integer.MAX_VALUE,
-                                Math.round(previewVideoDurations[next] * 1000.0)));
-                        preview.setVideoURI(editorItems.get(next).uri);
-                        preview.start();
-                    } else {
-                        playWanted[0] = false;
-                    }
-                });
-                preview.setVideoURI(editorItems.get(0).uri);
-                preview.seekTo(1);
-                previewFrame.addView(preview, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                preview.applyVisualEdits(previewVisualEdits[0]);
-            } catch (Throwable previewError) {
-                Log.e("FormatConverter", "Video editor preview unavailable", previewError);
-                if (videoPreview[0] != null) {
-                    try { videoPreview[0].stopPlayback(); } catch (Throwable ignored) { }
-                }
-                videoPreview[0] = null;
-                previewVideoIndex[0] = -1;
-                previewFrame.removeAllViews();
-                TextView previewFallback = text(
-                        "当前视频无法生成预览，但仍可拖动时间轴并保存剪辑设置。",
-                        12, 0xFFD7D8DE, false);
-                previewFallback.setGravity(Gravity.CENTER);
-                previewFrame.addView(previewFallback, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-            }
-        } else if (editorItems.size() == 1
-                && editorItems.get(0).sourceFormat == SourceFormat.GIF) {
-            try {
-                GifDrawable drawable = new GifDrawable(
-                        getContentResolver(), editorItems.get(0).uri);
-                ImageView preview = new ImageView(this);
-                preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                preview.setBackgroundColor(0xFF111111);
-                preview.setImageDrawable(drawable);
-                preview.setContentDescription("GIF 剪辑预览");
-                drawable.stop();
-                drawable.seekTo(0);
-                previewFrame.addView(preview, new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT));
-                gifPreviewView[0] = preview;
-                gifPreview[0] = drawable;
-            } catch (Exception ignored) { }
+        LinearLayout column(){
+            LinearLayout v=new LinearLayout(MainActivity.this);
+            v.setOrientation(LinearLayout.VERTICAL);return v;
         }
-
-        TextView audioStatus = text("", 1, SECONDARY_TEXT, false);
-        audioStatus.setVisibility(View.GONE);
-        if (videoPreview[0] != null) {
-            videoPreview[0].setAudioStatusListener(audioStatus::setText);
-            videoPreview[0].setPreviewVolume(originalVolume);
-        } else audioStatus.setText("GIF 本身没有原声，可在声音设置中添加配乐。");
-        Button editorAudio = createButton("声音设置 / 添加背景音乐", false);
-        content.addView(editorAudio, matchWrap());
-        editorAudio.setOnClickListener(v -> {
-            if (pauseEditorPreview != null) pauseEditorPreview.run();
-            showAudioSettings();
-        });
-        refreshEditorAudio = () -> {
-            if (videoPreview[0] != null) {
-                videoPreview[0].setPreviewVolume(originalVolume);
-                videoPreview[0].setBackgroundMusic(backgroundMusic, musicVolume, musicLoop,
-                        musicStartSeconds, audioFadeSeconds);
-            }
-            editorAudio.setText(backgroundMusic == null ? "声音设置 / 添加背景音乐"
-                    : "声音设置 · 已添加背景音乐");
-        };
-        refreshEditorAudio.run();
-
-        final List<Double> sourceClipBoundaries = new ArrayList<>();
-        if (previewVideoDurations.length > 1) {
-            double sourceCursor = 0.0;
-            for (int i = 0; i < previewVideoDurations.length - 1; i++) {
-                sourceCursor += Math.max(0.0, previewVideoDurations[i]);
-                if (sourceCursor > 0.01 && sourceCursor < timelineSeconds - 0.01) {
-                    sourceClipBoundaries.add(sourceCursor);
-                }
-            }
+        Button tool(String title,Runnable action){
+            Button b=createEditorButton(title,false);
+            b.setOnClickListener(v->{if(!loading&&!closed && !clips.isEmpty())action.run();});
+            return b;
         }
-
-        final EditorTimelineView timeline = new EditorTimelineView(this);
-        timeline.setDurationSeconds(timelineSeconds);
-        timeline.setSourceBoundaries(sourceClipBoundaries);
-        timeline.setPositionSeconds(0.0);
-        timeline.setSplitPoints(splitPoints[0], splitPoints[1]);
-        timeline.setRanges(deletedRanges, reversedRanges);
-
-        final Button playPauseButton = createEditorButton("▶", true);
-        playPauseButton.setContentDescription("播放");
-        if (hasOnlyVideos(editorItems) && videoPreview[0] == null) {
-            playPauseButton.setEnabled(false);
-            applyEditorButtonStyle(playPauseButton, false, true);
+        void row(LinearLayout parent,Button... buttons){
+            LinearLayout r=horizontalRow();addCompactButtons(r,buttons);parent.addView(r,matchWrap());
         }
-        final TextView timeText = text(
-                "0:00.00 / " + formatTimelineTime(timeline.getVisibleDurationSeconds()),
-                11, 0xFFFFFFFF, true);
-        timeText.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout bottomOverlay = new LinearLayout(this);
-        bottomOverlay.setOrientation(LinearLayout.VERTICAL);
-        bottomOverlay.setPadding(dp(8), dp(5), dp(8), dp(3));
-        bottomOverlay.setBackgroundColor(0x99000000);
-
-        LinearLayout transportRow = new LinearLayout(this);
-        transportRow.setOrientation(LinearLayout.HORIZONTAL);
-        transportRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(dp(42), dp(36));
-        playParams.setMarginEnd(dp(8));
-        transportRow.addView(playPauseButton, playParams);
-        transportRow.addView(timeText, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        bottomOverlay.addView(transportRow, matchWrap());
-        bottomOverlay.addView(timeline, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
-
-        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM);
-        previewFrame.addView(bottomOverlay, overlayParams);
-
-        final Handler editorHandler = new Handler(Looper.getMainLooper());
-
-        final Runnable[] updatePreviewVisual = new Runnable[1];
-        updatePreviewVisual[0] = () -> {
-            previewVisualEdits[0] = new AnimationEdits(
-                    0, 0, 1.0,
-                    previewCropMode[0], previewRotation[0],
-                    previewFlipHorizontal[0], previewFlipVertical[0],
-                    previewBrightness[0], previewContrast[0], previewSaturation[0],
-                    deletedRanges, reversedRanges);
-
-            if (gifPreviewView[0] != null) {
-                Paint previewPaint = FrameEditor.createPaint(previewVisualEdits[0]);
-                gifPreviewView[0].setColorFilter(previewPaint.getColorFilter());
-                gifPreviewView[0].setRotation(previewRotation[0]);
-                gifPreviewView[0].setScaleX(previewFlipHorizontal[0] ? -1f : 1f);
-                gifPreviewView[0].setScaleY(previewFlipVertical[0] ? -1f : 1f);
-                gifPreviewView[0].setScaleType(previewCropMode[0] == AnimationEdits.CROP_NONE
-                        ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
-            }
-
-            if (videoPreview[0] != null) {
-                videoPreview[0].applyVisualEdits(previewVisualEdits[0]);
-            }
-        };
-
-        final java.util.function.DoubleConsumer seekPreviewTo = secondsValue -> {
-            double seconds = Math.max(0.0, Math.min(timelineSeconds, secondsValue));
-            for (AnimationEdits.TimeRange deleted : deletedRanges) {
-                if (seconds >= deleted.startSeconds && seconds < deleted.endSeconds) {
-                    seconds = deleted.endSeconds < timelineSeconds
-                            ? deleted.endSeconds : Math.max(0.0, deleted.startSeconds - 0.001);
-                    break;
-                }
-            }
-            timeline.setPositionSeconds(seconds);
-            timeText.setText(formatTimelineTime(timeline.getVisibleOffsetSeconds(seconds)) + " / "
-                    + formatTimelineTime(timeline.getVisibleDurationSeconds()));
-
-            if (videoPreview[0] != null) {
-                double offset = 0.0;
-                int itemIndex = 0;
-                double localSeconds = seconds;
-                if (!separateVideoPreviews) {
-                    for (; itemIndex < previewVideoDurations.length - 1; itemIndex++) {
-                        double next = offset + previewVideoDurations[itemIndex];
-                        if (seconds < next) break;
-                        offset = next;
-                    }
-                    localSeconds = Math.max(0.0, seconds - offset);
-                } else {
-                    itemIndex = 0;
-                    localSeconds = Math.min(previewVideoDurations[0], seconds);
-                }
-                previewVideoOffsetSeconds[0] = offset;
-                long localMs = Math.max(0L, Math.round(localSeconds * 1000.0));
-                pendingVideoSeekMs[0] = localMs;
-                if (itemIndex != previewVideoIndex[0]) {
-                    previewVideoIndex[0] = itemIndex;
-                    videoPreview[0].setExpectedDurationMs((int) Math.min(Integer.MAX_VALUE,
-                            Math.round(previewVideoDurations[itemIndex] * 1000.0)));
-                    videoPreview[0].setVideoURI(editorItems.get(itemIndex).uri);
-                    videoPreview[0].seekTo((int) Math.min(Integer.MAX_VALUE, localMs));
-                    if (playWanted[0]) videoPreview[0].start();
-                } else {
-                    videoPreview[0].seekTo((int) Math.min(Integer.MAX_VALUE, localMs));
-                }
-                updatePreviewVisual[0].run();
-                int mixMs = (int) Math.min(Integer.MAX_VALUE,
-                        Math.round(timeline.getVisibleOffsetSeconds(seconds) * 1000.0));
-                int mixDurationMs = (int) Math.min(Integer.MAX_VALUE,
-                        Math.round(timeline.getVisibleDurationSeconds() * 1000.0));
-                videoPreview[0].setBackgroundTimelinePosition(mixMs, mixDurationMs);
-            } else if (gifPreview[0] != null) {
-                int milliseconds = (int) Math.min(
-                        Math.max(0, gifPreview[0].getDuration() - 1),
-                        Math.round(seconds * 1000.0));
-                gifPreview[0].seekTo(milliseconds);
-            }
-        };
-
-        timeline.setOnSeekListener((seconds, finished) -> {
-            timelineDragging[0] = !finished;
-            seekPreviewTo.accept(seconds);
-            if (finished) timelineDragging[0] = false;
-        });
-
-        playPauseButton.setOnClickListener(v -> {
-            if (videoPreview[0] != null) {
-                if (playWanted[0] || videoPreview[0].isPlaying()) {
-                    playWanted[0] = false;
-                    videoPreview[0].pause();
-                    playPauseButton.setText("▶");
-                    playPauseButton.setContentDescription("播放");
-                    updatePreviewVisual[0].run();
-                } else {
-                    playWanted[0] = true;
-                    videoPreview[0].start();
-                    playPauseButton.setText("❚❚");
-                    playPauseButton.setContentDescription("暂停");
-                }
-            } else if (gifPreview[0] != null) {
-                if (gifPreview[0].isPlaying()) {
-                    gifPreview[0].stop();
-                    playPauseButton.setText("▶");
-                    playPauseButton.setContentDescription("播放");
-                } else {
-                    gifPreview[0].start();
-                    playPauseButton.setText("❚❚");
-                    playPauseButton.setContentDescription("暂停");
-                }
-            }
-        });
-
-        pauseEditorPreview = () -> {
-            playWanted[0] = false;
-            if (videoPreview[0] != null) videoPreview[0].pause();
-            if (gifPreview[0] != null) gifPreview[0].stop();
-            playPauseButton.setText("▶");
-            playPauseButton.setContentDescription("播放");
-        };
-
-        final Runnable[] ticker = new Runnable[1];
-        ticker[0] = () -> {
-            if (editorClosed[0]) return;
-            if (!timelineDragging[0]) {
-                double seconds = timeline.getPositionSeconds();
-                if (videoPreview[0] != null && previewVideoIndex[0] >= 0) {
-                    seconds = previewVideoOffsetSeconds[0]
-                            + videoPreview[0].getCurrentPosition() / 1000.0;
-                    seconds = Math.max(0.0, Math.min(timelineSeconds, seconds));
-                    double skippedTo = seconds;
-                    for (AnimationEdits.TimeRange deleted : deletedRanges) {
-                        if (seconds >= deleted.startSeconds && seconds < deleted.endSeconds) {
-                            skippedTo = Math.min(timelineSeconds, deleted.endSeconds);
-                            break;
-                        }
-                    }
-                    if (skippedTo > seconds + 0.0005) {
-                        seekPreviewTo.accept(skippedTo);
-                        seconds = skippedTo;
-                    } else {
-                        timeline.setPositionSeconds(seconds);
-                    }
-                    int mixMs = (int) Math.min(Integer.MAX_VALUE,
-                            Math.round(timeline.getVisibleOffsetSeconds(seconds) * 1000.0));
-                    int mixDurationMs = (int) Math.min(Integer.MAX_VALUE,
-                            Math.round(timeline.getVisibleDurationSeconds() * 1000.0));
-                    videoPreview[0].setBackgroundTimelinePosition(mixMs, mixDurationMs);
-                    if (!videoPreview[0].isPlaying()) {
-                        playWanted[0] = false;
-                        playPauseButton.setText("▶");
-                        playPauseButton.setContentDescription("播放");
-                    }
-                } else if (gifPreview[0] != null) {
-                    seconds = gifPreview[0].getCurrentPosition() / 1000.0;
-                    double skippedTo = seconds;
-                    for (AnimationEdits.TimeRange deleted : deletedRanges) {
-                        if (seconds >= deleted.startSeconds && seconds < deleted.endSeconds) {
-                            skippedTo = Math.min(timelineSeconds, deleted.endSeconds);
-                            break;
-                        }
-                    }
-                    if (skippedTo > seconds + 0.0005) {
-                        seekPreviewTo.accept(skippedTo);
-                        seconds = skippedTo;
-                    } else {
-                        timeline.setPositionSeconds(seconds);
-                    }
-                }
-                timeText.setText(formatTimelineTime(timeline.getVisibleOffsetSeconds(seconds)) + " / "
-                        + formatTimelineTime(timeline.getVisibleDurationSeconds()));
-            }
-            editorHandler.postDelayed(ticker[0], 100L);
-        };
-
-        final TextView editState = text(
-                "播放中也可直接点“分割”，会按点击瞬间的位置落点。",
-                11, SECONDARY_TEXT, false);
-        editState.setPadding(0, dp(5), 0, dp(2));
-
-        final Button splitButton = createEditorButton("分割", true);
-        final Button deleteBetweenButton = createEditorButton("删除片段", false);
-        final Button reverseBetweenButton = createEditorButton("倒放片段", false);
-        final Button undoButton = createEditorButton("↶ 撤销", false);
-        final Button redoButton = createEditorButton("↷ 还原", false);
-
-        LinearLayout actionRow = horizontalRow();
-        actionRow.setPadding(0, dp(7), 0, 0);
-        addCompactButtons(actionRow, splitButton, deleteBetweenButton, reverseBetweenButton);
-        content.addView(actionRow, matchWrap());
-        LinearLayout historyRow = horizontalRow();
-        historyRow.setPadding(0, dp(5), 0, 0);
-        addCompactButtons(historyRow, undoButton, redoButton);
-        content.addView(historyRow, matchWrap());
-        editState.setVisibility(View.GONE);
-
-        Runnable updateTimelineState = () -> {
-            timeline.setSplitPoints(splitPoints[0], splitPoints[1]);
-            timeline.setRanges(deletedRanges, reversedRanges);
-            timeText.setText(formatTimelineTime(
-                    timeline.getVisibleOffsetSeconds(timeline.getPositionSeconds())) + " / "
-                    + formatTimelineTime(timeline.getVisibleDurationSeconds()));
-            if (videoPreview[0] != null) {
-                double source = previewVideoIndex[0] >= 0
-                        ? previewVideoOffsetSeconds[0] + videoPreview[0].getCurrentPosition() / 1000.0
-                        : timeline.getPositionSeconds();
-                videoPreview[0].setBackgroundTimelinePosition(
-                        (int) Math.min(Integer.MAX_VALUE, Math.round(
-                                timeline.getVisibleOffsetSeconds(source) * 1000.0)),
-                        (int) Math.min(Integer.MAX_VALUE, Math.round(
-                                timeline.getVisibleDurationSeconds() * 1000.0)));
-            }
-            boolean hasFirstPoint = !Double.isNaN(splitPoints[0]);
-            boolean hasTwoPoints = hasFirstPoint && !Double.isNaN(splitPoints[1]);
-            boolean validReverseRange = hasTwoPoints
-                    && Math.abs(splitPoints[1] - splitPoints[0]) >= 0.01;
-            // Imported clip borders and deleted gaps are persistent edit boundaries.
-            // After one new split, the neighboring natural boundary can be used immediately.
-            boolean hasNaturalSegments = timeline.getEditingBoundaries().size() > 2;
-            boolean canDeleteSegment = hasFirstPoint || hasNaturalSegments;
-            deleteBetweenButton.setEnabled(canDeleteSegment);
-            reverseBetweenButton.setEnabled(validReverseRange);
-            applyEditorButtonStyle(deleteBetweenButton, canDeleteSegment, false);
-            applyEditorButtonStyle(reverseBetweenButton, validReverseRange, false);
-            boolean canUndo = !undoHistory.isEmpty();
-            boolean canRedo = !redoHistory.isEmpty();
-            undoButton.setEnabled(canUndo);
-            redoButton.setEnabled(canRedo);
-            applyEditorButtonStyle(undoButton, canUndo, false);
-            applyEditorButtonStyle(redoButton, canRedo, false);
-
-            if (hasFirstPoint && !hasTwoPoints) {
-                editState.setText(String.format(Locale.CHINA,
-                        hasNaturalSegments
-                                ? "切点 %.2f 秒；会优先和最近的空隙边界组成一段，直接删除即可。"
-                                : "切点 %.2f 秒；把光标移到要删的一侧后点“删除片段”，或再加一个切点。",
-                        splitPoints[0]));
-            } else if (hasTwoPoints) {
-                editState.setText(String.format(Locale.CHINA,
-                        "切点 %.2f / %.2f 秒；删除按当前光标所在分段，倒放仍作用于两切点之间。",
-                        Math.min(splitPoints[0], splitPoints[1]),
-                        Math.max(splitPoints[0], splitPoints[1])));
-            } else if (hasNaturalSegments) {
-                editState.setText("空隙是片段边界；再分割一次会自动取最近边界，便于继续微调。");
-            } else {
-                editState.setText("已删除 " + deletedRanges.size() + " 段 · 已倒放 "
-                        + reversedRanges.size() + " 段");
-            }
-        };
-
-        Runnable pushUndoState = () -> {
-            undoHistory.push(new EditorTimelineState(
-                    deletedRanges, reversedRanges, splitPoints[0], splitPoints[1]));
-            while (undoHistory.size() > 50) undoHistory.removeLast();
-            redoHistory.clear();
-        };
-        updateTimelineState.run();
-
-        splitButton.setOnClickListener(v -> {
-            // Capture the real playback position at the instant the user taps Split.
-            // Do not pause playback: this makes live splitting behave like a normal video editor.
-            double point = timeline.getPositionSeconds();
-            if (videoPreview[0] != null && previewVideoIndex[0] >= 0) {
-                point = previewVideoOffsetSeconds[0]
-                        + Math.max(0, videoPreview[0].getCurrentPosition()) / 1000.0;
-            } else if (gifPreview[0] != null) {
-                point = Math.max(0, gifPreview[0].getCurrentPosition()) / 1000.0;
-            }
-            point = Math.max(0.0, Math.min(timelineSeconds, point));
-            timeline.setPositionSeconds(point);
-            timeText.setText(formatTimelineTime(timeline.getVisibleOffsetSeconds(point)) + " / "
-                    + formatTimelineTime(timeline.getVisibleDurationSeconds()));
-
-            pushUndoState.run();
-            if (Double.isNaN(splitPoints[0]) || !Double.isNaN(splitPoints[1])) {
-                splitPoints[0] = point;
-                splitPoints[1] = Double.NaN;
-            } else {
-                splitPoints[1] = point;
-            }
-            updateTimelineState.run();
-        });
-
-        deleteBetweenButton.setOnClickListener(v -> {
-            // Natural clip borders and previous deletion gaps act like permanent split points.
-            // A single new split is therefore enough to shave a few more seconds from either side.
-            double point = timeline.getPositionSeconds();
-            if (videoPreview[0] != null && previewVideoIndex[0] >= 0) {
-                point = previewVideoOffsetSeconds[0]
-                        + Math.max(0, videoPreview[0].getCurrentPosition()) / 1000.0;
-            } else if (gifPreview[0] != null) {
-                point = Math.max(0, gifPreview[0].getCurrentPosition()) / 1000.0;
-            }
-            point = Math.max(0.0, Math.min(timelineSeconds, point));
-
-            List<Double> boundaries = new ArrayList<>(timeline.getEditingBoundaries());
-            if (!Double.isNaN(splitPoints[0])) {
-                boundaries.add(Math.max(0.0, Math.min(timelineSeconds, splitPoints[0])));
-            }
-            if (!Double.isNaN(splitPoints[1])) {
-                boundaries.add(Math.max(0.0, Math.min(timelineSeconds, splitPoints[1])));
-            }
-            Collections.sort(boundaries);
-
-            // Remove accidental duplicate cut positions so a zero-length segment is never chosen.
-            List<Double> unique = new ArrayList<>();
-            for (double boundary : boundaries) {
-                if (unique.isEmpty() || Math.abs(boundary - unique.get(unique.size() - 1)) >= 0.01) {
-                    unique.add(boundary);
-                }
-            }
-            if (unique.size() < 2) return;
-
-            double startPoint = unique.get(0);
-            double endPoint = unique.get(1);
-            boolean picked = false;
-
-            // With one new split inside an already segmented timeline, pressing Delete right away
-            // trims from that split to the nearest persistent clip edge. This matches the common
-            // gallery/editor gesture: an old cut supplies one edge, so the user only marks once.
-            if (!Double.isNaN(splitPoints[0]) && Double.isNaN(splitPoints[1])
-                    && Math.abs(point - splitPoints[0]) < 0.03) {
-                List<Double> persistent = timeline.getEditingBoundaries();
-                if (persistent.size() > 2) {
-                    double split = splitPoints[0];
-                    double leftBoundary = Double.NaN;
-                    double rightBoundary = Double.NaN;
-                    for (double boundary : persistent) {
-                        if (boundary < split - 0.01) leftBoundary = boundary;
-                        else if (boundary > split + 0.01) {
-                            rightBoundary = boundary;
-                            break;
-                        }
-                    }
-                    double leftDistance = Double.isNaN(leftBoundary)
-                            ? Double.POSITIVE_INFINITY : split - leftBoundary;
-                    double rightDistance = Double.isNaN(rightBoundary)
-                            ? Double.POSITIVE_INFINITY : rightBoundary - split;
-                    if (leftDistance < Double.POSITIVE_INFINITY
-                            || rightDistance < Double.POSITIVE_INFINITY) {
-                        if (leftDistance <= rightDistance) {
-                            startPoint = leftBoundary;
-                            endPoint = split;
-                        } else {
-                            startPoint = split;
-                            endPoint = rightBoundary;
-                        }
-                        picked = endPoint - startPoint >= 0.01;
-                    }
-                }
-            }
-
-            if (!picked) {
-                for (int i = 0; i + 1 < unique.size(); i++) {
-                    double candidateStart = unique.get(i);
-                    double candidateEnd = unique.get(i + 1);
-                    boolean last = i + 2 == unique.size();
-                    if ((point >= candidateStart && point < candidateEnd)
-                            || (last && point <= candidateEnd)) {
-                        startPoint = candidateStart;
-                        endPoint = candidateEnd;
-                        break;
-                    }
-                }
-            }
-            if (endPoint - startPoint < 0.01) return;
-
-            for (AnimationEdits.TimeRange deleted : deletedRanges) {
-                if (point >= deleted.startSeconds && point < deleted.endSeconds) {
-                    toast("当前光标所在片段已经删除");
-                    return;
-                }
-            }
-
-            pushUndoState.run();
-            deletedRanges.add(new AnimationEdits.TimeRange(startPoint, endPoint));
-            splitPoints[0] = Double.NaN;
-            splitPoints[1] = Double.NaN;
-            double resumePoint = endPoint < timelineSeconds - 0.001
-                    ? endPoint : Math.max(0.0, startPoint - 0.001);
-            seekPreviewTo.accept(Math.min(timelineSeconds, resumePoint));
-            updateTimelineState.run();
-            updatePreviewVisual[0].run();
-        });
-
-        reverseBetweenButton.setOnClickListener(v -> {
-            if (Double.isNaN(splitPoints[0]) || Double.isNaN(splitPoints[1])) return;
-            double startPoint = Math.min(splitPoints[0], splitPoints[1]);
-            double endPoint = Math.max(splitPoints[0], splitPoints[1]);
-            if (endPoint - startPoint < 0.01) return;
-            pushUndoState.run();
-            reversedRanges.add(new AnimationEdits.TimeRange(startPoint, endPoint));
-            splitPoints[0] = Double.NaN;
-            splitPoints[1] = Double.NaN;
-            updateTimelineState.run();
-            updatePreviewVisual[0].run();
-        });
-
-        undoButton.setOnClickListener(v -> {
-            if (undoHistory.isEmpty()) return;
-            redoHistory.push(new EditorTimelineState(
-                    deletedRanges, reversedRanges, splitPoints[0], splitPoints[1]));
-            EditorTimelineState state = undoHistory.pop();
-            deletedRanges.clear();
-            deletedRanges.addAll(state.deletedRanges);
-            reversedRanges.clear();
-            reversedRanges.addAll(state.reversedRanges);
-            splitPoints[0] = state.splitPoint1;
-            splitPoints[1] = state.splitPoint2;
-            updateTimelineState.run();
-            updatePreviewVisual[0].run();
-        });
-
-        redoButton.setOnClickListener(v -> {
-            if (redoHistory.isEmpty()) return;
-            undoHistory.push(new EditorTimelineState(
-                    deletedRanges, reversedRanges, splitPoints[0], splitPoints[1]));
-            EditorTimelineState state = redoHistory.pop();
-            deletedRanges.clear();
-            deletedRanges.addAll(state.deletedRanges);
-            reversedRanges.clear();
-            reversedRanges.addAll(state.reversedRanges);
-            splitPoints[0] = state.splitPoint1;
-            splitPoints[1] = state.splitPoint2;
-            updateTimelineState.run();
-            updatePreviewVisual[0].run();
-        });
-
-        boolean timedSource = hasTimedSourceSelected();
-        final boolean finalTimedSource = timedSource;
-        final EditText startEdit = numberField("开始秒数", formatEditorNumber(
-                current.trimStartSeconds), true);
-        final EditText durationEdit = numberField("保留时长；0=全部", formatEditorNumber(
-                current.trimDurationSeconds), true);
-        if (timedSource) {
-            addLabelWithTop(content, editorItems.size() > 1
-                    ? "精确截取（每个视频，可选）" : "精确截取（可选）", PRIMARY_TEXT);
-            LinearLayout timeRow = horizontalRow();
-            addTwoFields(timeRow, startEdit, durationEdit);
-            content.addView(timeRow, matchWrap());
+        void style(Button b,boolean enabled,boolean active){
+            b.setEnabled(enabled);applyEditorButtonStyle(b,enabled,active);
         }
+        void open(List<SelectedItem> inputs){
+            LinearLayout body=column();
+            body.setPadding(dp(12),dp(12),dp(12),dp(4));
+            body.setBackgroundColor(0xFFF9FAFE);
+            LinearLayout stage=column();
+            stage.setBackground(roundRect(0xFF171A28,16));
+            stage.setClipToOutline(true);
+            int previewHeight=Math.min(256,Math.max(144,getResources().getConfiguration().screenHeightDp*29/100));
+            stage.addView(player,new LinearLayout.LayoutParams(-1,dp(previewHeight)));
+            player.setContentDescription("剪辑预览");
+            player.setOnClickListener(v->{if(index>=0&&!loading)playPause();});
+            LinearLayout transport=horizontalRow();
+            transport.setGravity(Gravity.CENTER_VERTICAL);
+            transport.setPadding(dp(6),dp(3),dp(6),0);
+            play.setContentDescription("播放");style(play,true,true);
+            transport.addView(play,new LinearLayout.LayoutParams(dp(48),dp(44)));
+            clock.setGravity(Gravity.CENTER);
+            clock.setSingleLine(true);
+            clock.setAutoSizeTextTypeUniformWithConfiguration(9,13,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            transport.addView(clock,new LinearLayout.LayoutParams(0,dp(44),1f));
+            add.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE);
+            add.setTextSize(24);add.setContentDescription("添加片段");style(add,true,true);
+            transport.addView(add,new LinearLayout.LayoutParams(dp(48),dp(44)));
+            stage.addView(transport,matchWrap());
+            stage.addView(timeline,new LinearLayout.LayoutParams(-1,dp(46)));
+            body.addView(stage,matchWrap());
 
-        final double[] selectedSpeed = {Math.max(0.25, Math.min(10.0, current.speed))};
-        final TextView speedValue = addLabelWithTop(content,
-                "速度 · " + formatSpeedMultiplier(selectedSpeed[0]), PRIMARY_TEXT);
-        final SeekBar speedSeek = new SeekBar(this);
-        speedSeek.setMin(25);
-        speedSeek.setMax(1000);
-        speedSeek.setProgress((int) Math.round(selectedSpeed[0] * 100.0));
-        content.addView(speedSeek, matchWrap());
-        final double[] speedAnchors = {0.5, 1.0, 1.5, 2.0, 4.0, 10.0};
-        final Runnable updateSpeedValue = () -> speedValue.setText(
-                "速度 · " + formatSpeedMultiplier(selectedSpeed[0]));
-        speedSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                selectedSpeed[0] = Math.max(0.25, Math.min(10.0, progress / 100.0));
-                updateSpeedValue.run();
+            fileName.setSingleLine(true);fileName.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            fileName.setPadding(dp(3),dp(10),dp(3),dp(5));
+            body.addView(fileName,matchWrap());
+            strip.setOrientation(LinearLayout.HORIZONTAL);
+            rail.setHorizontalScrollBarEnabled(false);
+            rail.addView(strip);
+            body.addView(rail,matchWrap());
+            String[] labels={"片段","变速","画面","调色"};
+            for(int i=0;i<tabs.length;i++){
+                final int n=i;tabs[i]=tool(labels[i],()->selectTab(n));pages[i]=column();
             }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                double nearest = selectedSpeed[0];
-                double distance = Double.MAX_VALUE;
-                for (double anchor : speedAnchors) {
-                    double currentDistance = Math.abs(selectedSpeed[0] - anchor);
-                    if (currentDistance < distance) {
-                        nearest = anchor;
-                        distance = currentDistance;
-                    }
-                }
-                // Close values magnetically snap to common speeds, while the rest stay fully free.
-                if (distance <= 0.04) {
-                    selectedSpeed[0] = nearest;
-                    speedSeek.setProgress((int) Math.round(nearest * 100.0));
-                    speedSeek.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
-                }
-                updateSpeedValue.run();
-            }
-        });
-        LinearLayout speedAnchorRow = horizontalRow();
-        Button speed05 = createEditorButton("0.5×", false);
-        Button speed10 = createEditorButton("1×", false);
-        Button speed15 = createEditorButton("1.5×", false);
-        Button speed20 = createEditorButton("2×", false);
-        Button speed40 = createEditorButton("4×", false);
-        Button speed100 = createEditorButton("10×", false);
-        Button[] speedButtons = {speed05, speed10, speed15, speed20, speed40, speed100};
-        for (Button button : speedButtons) button.setTextSize(12);
-        speed05.setOnClickListener(v -> speedSeek.setProgress(50));
-        speed10.setOnClickListener(v -> speedSeek.setProgress(100));
-        speed15.setOnClickListener(v -> speedSeek.setProgress(150));
-        speed20.setOnClickListener(v -> speedSeek.setProgress(200));
-        speed40.setOnClickListener(v -> speedSeek.setProgress(400));
-        speed100.setOnClickListener(v -> speedSeek.setProgress(1000));
-        addCompactButtons(speedAnchorRow, speed05, speed10, speed15, speed20, speed40, speed100);
-        content.addView(speedAnchorRow, matchWrap());
-
-        addLabelWithTop(content, "画面", PRIMARY_TEXT);
-        final Spinner cropSpinner = createSpinner(EDIT_CROP_OPTIONS);
-        cropSpinner.setSelection(current.cropMode);
-        content.addView(cropSpinner, matchWrap());
-        final Spinner rotationSpinner = createSpinner(EDIT_ROTATION_OPTIONS);
-        rotationSpinner.setSelection((current.rotationDegrees / 90) & 3);
-        LinearLayout.LayoutParams rotationParams = matchWrap();
-        rotationParams.topMargin = dp(4);
-        content.addView(rotationSpinner, rotationParams);
-
-        final CheckBox flipHorizontal = new CheckBox(this);
-        flipHorizontal.setText("水平镜像");
-        flipHorizontal.setChecked(current.flipHorizontal);
-        final CheckBox flipVertical = new CheckBox(this);
-        flipVertical.setText("垂直镜像");
-        flipVertical.setChecked(current.flipVertical);
-        LinearLayout flipRow = horizontalRow();
-        flipRow.addView(flipHorizontal, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        flipRow.addView(flipVertical, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        content.addView(flipRow, matchWrap());
-
-        addLabelWithTop(content, "基础调色", PRIMARY_TEXT);
-        final TextView brightnessText = text("", 12, SECONDARY_TEXT, false);
-        final SeekBar brightnessSeek = new SeekBar(this);
-        brightnessSeek.setMax(100);
-        brightnessSeek.setProgress(current.brightness + 50);
-        final TextView contrastText = text("", 12, SECONDARY_TEXT, false);
-        final SeekBar contrastSeek = new SeekBar(this);
-        contrastSeek.setMax(100);
-        contrastSeek.setProgress(current.contrast - 50);
-        final TextView saturationText = text("", 12, SECONDARY_TEXT, false);
-        final SeekBar saturationSeek = new SeekBar(this);
-        saturationSeek.setMax(200);
-        saturationSeek.setProgress(current.saturation);
-
-        Runnable updateColorPreview = () -> {
-            previewBrightness[0] = brightnessSeek.getProgress() - 50;
-            previewContrast[0] = contrastSeek.getProgress() + 50;
-            previewSaturation[0] = saturationSeek.getProgress();
-            brightnessText.setText("亮度 " + previewBrightness[0]);
-            contrastText.setText("对比度 " + previewContrast[0] + "%");
-            saturationText.setText("饱和度 " + previewSaturation[0] + "%");
-            updatePreviewVisual[0].run();
-        };
-        brightnessSeek.setOnSeekBarChangeListener(seekListener(updateColorPreview));
-        contrastSeek.setOnSeekBarChangeListener(seekListener(updateColorPreview));
-        saturationSeek.setOnSeekBarChangeListener(seekListener(updateColorPreview));
-
-        AdapterView.OnItemSelectedListener visualSpinnerListener =
-                new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> parent, View view,
-                                                 int position, long id) {
-                previewCropMode[0] = cropSpinner.getSelectedItemPosition();
-                previewRotation[0] = rotationSpinner.getSelectedItemPosition() * 90;
-                updatePreviewVisual[0].run();
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) { }
-        };
-        cropSpinner.setOnItemSelectedListener(visualSpinnerListener);
-        rotationSpinner.setOnItemSelectedListener(visualSpinnerListener);
-        flipHorizontal.setOnCheckedChangeListener((button, checked) -> {
-            previewFlipHorizontal[0] = checked;
-            updatePreviewVisual[0].run();
-        });
-        flipVertical.setOnCheckedChangeListener((button, checked) -> {
-            previewFlipVertical[0] = checked;
-            updatePreviewVisual[0].run();
-        });
-
-        updateColorPreview.run();
-        content.addView(brightnessText);
-        content.addView(brightnessSeek, matchWrap());
-        content.addView(contrastText);
-        content.addView(contrastSeek, matchWrap());
-        content.addView(saturationText);
-        content.addView(saturationSeek, matchWrap());
-
-        addLabelWithTop(content, "直接导出", PRIMARY_TEXT);
-        final Spinner editorOutput = createSpinner(new String[]{
-                "MP4 · H.264（兼容优先）", "MP4 · H.265", "MP4 · AV1（需设备支持）"});
-        int existingFormat = selectedOutputFormat();
-        editorOutput.setSelection(existingFormat >= 4 && existingFormat <= 6 ? existingFormat - 4 : 0);
-        content.addView(editorOutput, matchWrap());
-        Button resetEditor = createButton("重置剪辑", false);
-        content.addView(resetEditor, matchWrap());
-        Runnable saveEdits = () -> {
-            animationEdits = new AnimationEdits(
-                    finalTimedSource ? parseDouble(startEdit.getText().toString(), 0) : 0,
-                    finalTimedSource ? parseDouble(durationEdit.getText().toString(), 0) : 0,
-                    selectedSpeed[0],
-                    cropSpinner.getSelectedItemPosition(), rotationSpinner.getSelectedItemPosition() * 90,
-                    flipHorizontal.isChecked(), flipVertical.isChecked(),
-                    brightnessSeek.getProgress() - 50, contrastSeek.getProgress() + 50,
-                    saturationSeek.getProgress(), deletedRanges, reversedRanges);
-            saveEditorColorDefaults(animationEdits);
-            editsCommitted[0] = true;
-            if (afterSave != null) afterSave.run();
-            updateControlStates();
-        };
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("视频 / GIF 剪辑")
-                .setView(scroll)
-                .setPositiveButton("导出 MP4", null)
-                .setNeutralButton("保存剪辑", null)
-                .setNegativeButton("取消", null)
-                .create();
-        resetEditor.setOnClickListener(v -> {
-            startEdit.setText("0"); durationEdit.setText("0");
-            selectedSpeed[0] = 1.0;
-            speedSeek.setProgress(100);
-            updateSpeedValue.run();
-            cropSpinner.setSelection(0); rotationSpinner.setSelection(0);
-            flipHorizontal.setChecked(false); flipVertical.setChecked(false);
-            brightnessSeek.setProgress(DEFAULT_EDITOR_BRIGHTNESS + 50);
-            contrastSeek.setProgress(DEFAULT_EDITOR_CONTRAST - 50);
-            saturationSeek.setProgress(DEFAULT_EDITOR_SATURATION);
-            deletedRanges.clear(); reversedRanges.clear();
-            undoHistory.clear(); redoHistory.clear();
-            splitPoints[0] = Double.NaN; splitPoints[1] = Double.NaN;
-            updateTimelineState.run(); updateColorPreview.run();
-            toast("已重置画面与时间轴；声音设置保留");
-        });
-        dialog.setOnDismissListener(ignored -> {
-            editorClosed[0] = true;
-            if (activeAudioDialog != null) activeAudioDialog.dismiss();
-            activeEditorDialog = null;
-            pauseEditorPreview = null;
-            refreshEditorAudio = null;
-            if (!editsCommitted[0]) {
-                backgroundMusic = savedMusic;
-                originalVolume = savedOriginalVolume; musicVolume = savedMusicVolume;
-                musicLoop = savedMusicLoop; musicStartSeconds = savedMusicStart;
-                audioFadeSeconds = savedAudioFade;
-            }
-            editorHandler.removeCallbacksAndMessages(null);
-            if (videoPreview[0] != null) {
-                try { videoPreview[0].stopPlayback(); } catch (Exception ignoredError) { }
-            }
-            if (gifPreview[0] != null) {
-                if (gifPreviewView[0] != null) gifPreviewView[0].setImageDrawable(null);
-                try { gifPreview[0].stop(); } catch (Exception ignoredError) { }
-                try { gifPreview[0].recycle(); } catch (Exception ignoredError) { }
-            }
-        });
-        dialog.show();
-        activeEditorDialog = dialog;
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            saveEdits.run();
-            dialog.dismiss();
-        });
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            if (busy) return;
-            saveEdits.run();
-            int outputFormat = editorOutput.getSelectedItemPosition() + 4;
-            if (pauseEditorPreview != null) pauseEditorPreview.run();
-            if (videoPreview[0] != null) videoPreview[0].stopPlayback();
-            dialog.dismiss();
-            // Dismiss callbacks finish before export captures settings and starts its codecs.
-            selectedRecycler.post(() -> {
-                if (isFinishing() || isDestroyed() || busy) return;
-                setSelectedOutputFormat(outputFormat);
-                updateControlStates();
-                beginConversionInternal(BatchMode.SINGLE, editorItems, outputFormat);
+            row(body,tabs);
+            for(LinearLayout page:pages)body.addView(page,matchWrap());
+            row(pages[0],tool("分割",this::split),tool("截取",this::trim),tool("复制",this::copy),remove);
+            row(pages[0],earlier,later,flip,mute);
+            row(pages[0],back,forward,tool("声音",()->{pause();showAudioSettings();}),tool("重置",this::reset));
+            setupSpeed();
+            setupVisuals();
+            selectTab(0);
+            ScrollView scroll=new ScrollView(MainActivity.this);
+            scroll.addView(body);
+            dialog=new AlertDialog.Builder(MainActivity.this).setView(scroll)
+                    .setNegativeButton("取消",null).setNeutralButton("保存剪辑",null)
+                    .setPositiveButton("导出",null).create();
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnDismissListener(d->close());
+            activeEditorDialog=dialog;
+            dialog.show();
+            if(dialog.getWindow()!=null)dialog.getWindow().setLayout(
+                    Math.min(dp(620),getResources().getDisplayMetrics().widthPixels),ViewGroup.LayoutParams.WRAP_CONTENT);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->commit(-1));
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{if(!loading && index>=0)exportOptions();});
+            pauseEditorPreview=this::pause;
+            refreshEditorAudio=this::audio;
+            player.setOnCompletionListener(p->{
+                if(closed || index<0)return;
+                if(index+1<clips.size())seek(starts[index+1],true);
+                else {showPosition(total());setPlay(false);}
             });
-        });
-        seekPreviewTo.accept(0.0);
-        editorHandler.post(ticker[0]);
-    }
+            timeline.setOnSeekListener((us,done)->{
+                if(index<0 || loading)return;
+                if(player.isPlaying())pause();
+                seek(us,false);
+            });
+            audio();
+            load(inputs,null,true);
+        }
 
-    private double estimateEditTimelineSeconds(List<SelectedItem> editorItems) {
-        if (editorItems.isEmpty()) return 1.0;
-        double totalSeconds = 0.0;
-        for (SelectedItem item : editorItems) {
-            double itemSeconds = 0.0;
-            if (item.isVideo()) {
-                itemSeconds = videoDurationSeconds(item);
-            } else if (item.sourceFormat == SourceFormat.GIF) {
-                try {
-                    itemSeconds = Math.max(1, new pl.droidsonroids.gif.GifAnimationMetaData(
-                            getContentResolver(), item.uri).getDuration()) / 1000.0;
-                } catch (Exception ignored) { }
+        void audio(){
+            player.setPreviewVolume(originalVolume);
+            player.setBackgroundMusic(backgroundMusic,musicVolume,musicLoop,musicStartSeconds,audioFadeSeconds);
+        }
+        void close(){
+            closed=true;
+            handler.removeCallbacksAndMessages(null);
+            if(probeJob!=null)probeJob.cancel(true);
+            if(activeAudioDialog!=null)activeAudioDialog.dismiss();
+            activeEditorDialog=null;movieEditor=null;pauseEditorPreview=null;refreshEditorAudio=null;
+            if(!committed){
+                backgroundMusic=oldMusic;originalVolume=oldOriginal;musicVolume=oldVolume;
+                musicLoop=oldLoop;musicStartSeconds=oldStart;audioFadeSeconds=oldFade;
             }
-            totalSeconds += itemSeconds;
+            player.stopPlayback();
         }
-        if (totalSeconds <= 0.0) {
-            totalSeconds = editorItems.size() / (double) Math.max(1, selectedFps());
+        void selectTab(int n){
+            for(int i=0;i<tabs.length;i++){
+                style(tabs[i],true,i==n);
+                pages[i].setVisibility(i==n?View.VISIBLE:View.GONE);
+            }
         }
-        return Math.max(0.1, Math.min(86_400.0, totalSeconds));
-    }
+        void setupSpeed(){
+            LinearLayout page=pages[1];
+            speedLabel.setPadding(dp(4),dp(14),0,dp(5));page.addView(speedLabel);
+            rate.setMin(25);rate.setMax(1000);
+            page.addView(rate,new LinearLayout.LayoutParams(-1,dp(48)));
+            rate.setOnSeekBarChangeListener(seekListener(()->{
+                speed=rate.getProgress()/100.0;
+                speedLabel.setText("全片速度  "+formatSpeedMultiplier(speed));
+                player.setSpeed(speed);
+                if(index>=0){
+                    for(int i=0;i<clips.size();i++)((Button)strip.getChildAt(i)).setText((i+1)+"  ·  "+formatTimelineTime(clips.get(i).window.length()/1e6/speed));
+                    showPosition(cursor());
+                }
+            }));
+            rate.setProgress((int)Math.round(initial.speed*100));
+            Button[] anchors=new Button[6];int j=0;
+            for(int value:new int[]{50,100,150,200,400,1000})
+                anchors[j++]=tool(formatSpeedMultiplier(value/100.0),()->rate.setProgress(value));
+            row(page,anchors[0],anchors[1],anchors[2]);row(page,anchors[3],anchors[4],anchors[5]);
+        }
+        void colorBar(SeekBar bar,String title,int max,int value,int offset){
+            LinearLayout line=horizontalRow();line.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name=text(title+" "+(value+offset),13,PRIMARY_TEXT,false);
+            line.addView(name,new LinearLayout.LayoutParams(dp(88),-2));
+            bar.setMax(max);bar.setProgress(value);bar.setContentDescription(title);
+            bar.setOnSeekBarChangeListener(seekListener(()->{
+                name.setText(title+" "+(bar.getProgress()+offset));visual();
+            }));
+            line.addView(bar,new LinearLayout.LayoutParams(0,dp(44),1f));pages[3].addView(line,matchWrap());
+        }
+        void setupVisuals(){
+            crop.setSelection(initial.cropMode);rotation.setSelection(initial.rotationDegrees/90);
+            pages[2].addView(crop,new LinearLayout.LayoutParams(-1,dp(48)));
+            pages[2].addView(rotation,new LinearLayout.LayoutParams(-1,dp(48)));
+            mirrorX.setText("水平镜像");mirrorY.setText("垂直镜像");
+            mirrorX.setChecked(initial.flipHorizontal);mirrorY.setChecked(initial.flipVertical);
+            LinearLayout mirrors=horizontalRow();addTwoFields(mirrors,mirrorX,mirrorY);pages[2].addView(mirrors);
+            colorBar(brightness,"亮度",100,initial.brightness+50,-50);
+            colorBar(contrast,"对比度",100,initial.contrast-50,50);
+            colorBar(saturation,"饱和度",200,initial.saturation,0);
+            row(pages[3],tool("恢复原色",this::neutral));
+            AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){
+                @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){visual();}
+                @Override public void onNothingSelected(AdapterView<?> parent){}
+            };
+            crop.setOnItemSelectedListener(listener);rotation.setOnItemSelectedListener(listener);
+            mirrorX.setOnCheckedChangeListener((b,c)->visual());mirrorY.setOnCheckedChangeListener((b,c)->visual());
+            visual();
+        }
+        AnimationEdits settings(){
+            return new AnimationEdits(0,0,speed,crop.getSelectedItemPosition(),rotation.getSelectedItemPosition()*90,
+                    mirrorX.isChecked(),mirrorY.isChecked(),brightness.getProgress()-50,contrast.getProgress()+50,saturation.getProgress());
+        }
+        void visual(){player.applyVisualEdits(settings());}
+        void neutral(){brightness.setProgress(50);contrast.setProgress(50);saturation.setProgress(100);}
+        void reset(){
+            pause();
+            new AlertDialog.Builder(MainActivity.this).setTitle("恢复初始片段和画面？")
+                    .setNegativeButton("取消",null).setPositiveButton("恢复",(d,w)->{
+                        checkpoint();clips.clear();clips.addAll(original);
+                        neutral();rate.setProgress(100);crop.setSelection(0);rotation.setSelection(0);
+                        mirrorX.setChecked(false);mirrorY.setChecked(false);rebuild(0);
+                    }).show();
+        }
 
-    private double videoDurationSeconds(SelectedItem item) {
-        if (item == null || !item.isVideo()) return 0.0;
-        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        try {
-            retriever.setDataSource(this, item.uri);
-            String duration = retriever.extractMetadata(
-                    MediaMetadataRetriever.METADATA_KEY_DURATION);
-            return Math.max(0L, parseLong(duration, 0L)) / 1000.0;
-        } catch (Throwable ignored) {
-            // The conversion preflight reports a precise error if the system decoder cannot
-            // read this item; leaving it at zero keeps the editor usable for the other clips.
-            return 0.0;
-        } finally {
-            try { retriever.release(); } catch (Throwable ignored) { }
+        void addSources(){
+            pause();
+            new AlertDialog.Builder(MainActivity.this).setTitle("添加片段")
+                    .setItems(new String[]{"从添加的导入","从相册导入"},(d,w)->{
+                        if(w==0)chooseAdded();else openAlbum();
+                    }).show();
+        }
+        void chooseAdded(){
+            String[] names=new String[library.size()];
+            for(int i=0;i<names.length;i++)names[i]=(i+1)+"  "+library.get(i).name;
+            List<SelectedItem> picked=new ArrayList<>();
+            new AlertDialog.Builder(MainActivity.this).setTitle("已添加的素材")
+                    .setMultiChoiceItems(names,null,(d,n,yes)->{
+                        if(yes)picked.add(library.get(n));else picked.remove(library.get(n));
+                    }).setNegativeButton("取消",null).setPositiveButton("追加",(d,w)->{
+                        if(picked.isEmpty())return;
+                        checkpoint();long start=total();
+                        for(SelectedItem item:picked)clips.add(item.duplicate());
+                        rebuild(start);
+                    }).show();
+        }
+        void openAlbum(){
+            if(Build.VERSION.SDK_INT>=33){
+                Intent pick=new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES);
+                pick.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,android.provider.MediaStore.getPickImagesMaxLimit());
+                try{ startActivityForResult(pick,REQUEST_CLIPS);return; }
+                catch(android.content.ActivityNotFoundException ignored){}
+            }
+            Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
+                    .putExtra(Intent.EXTRA_MIME_TYPES,new String[]{"video/*","image/*"})
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try{startActivityForResult(pick,REQUEST_CLIPS);}
+            catch(android.content.ActivityNotFoundException e){toast("找不到相册或文件选择器");}
+        }
+        void load(List<SelectedItem> inputs,Intent result,boolean first){
+            loading=true;
+            fileName.setText("正在读取素材…");
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(false);
+            probeJob=executor.submit(()->{
+                List<SelectedItem> ready=new ArrayList<>();
+                List<Uri> uris=new ArrayList<>();
+                if(result!=null){
+                    ClipData data=result.getClipData();
+                    if(data!=null)for(int i=0;i<data.getItemCount();i++)uris.add(data.getItemAt(i).getUri());
+                    else if(result.getData()!=null)uris.add(result.getData());
+                }
+                int n=first?inputs.size():uris.size();
+                java.util.Map<Uri,VideoFrameDecoder.Info> metadata=new java.util.HashMap<>();
+                for(int i=0;i<n;i++){
+                    if(Thread.currentThread().isInterrupted())return;
+                    try{
+                        SelectedItem item;
+                        if(first)item=inputs.get(i);
+                        else{
+                            Uri uri=uris.get(i);
+                            String name=queryDisplayName(uri),mime=getContentResolver().getType(uri);
+                            SourceFormat type=detectSourceFormat(uri,name,mime);
+
+                            item=new SelectedItem(uri,name,mime,queryFileSize(uri),type);
+                            if(!item.editable())continue;
+                        }
+                        VideoFrameDecoder.Info info=metadata.get(item.uri);
+                        if(info==null){
+                            info=item.info!=null?item.info:TimedMedia.probe(MainActivity.this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still());
+                            metadata.put(item.uri,info);
+                        }
+                        if(info.durationUs<=0)continue;
+                        SelectedItem prepared=item.duplicate();
+                        prepared.info=info;
+                        if(prepared.window==null)prepared.window=new ClipWindow(0,info.durationUs);
+                        ready.add(prepared);
+                    }catch(Exception ignored){}
+                }
+                handler.post(()->{
+                    if(closed||isDestroyed())return;
+                    loading=false;
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setEnabled(true);
+                    if(first && ready.size()!=n){
+                        toast("有素材无法读取，请检查格式或访问权限");dialog.dismiss();return;
+                    }
+                    if(ready.size()<n)toast("已跳过 "+(n-ready.size())+" 个不支持的文件");
+                    if(ready.isEmpty()){if(index>=0)caption();return;}
+                    if(first)original.addAll(ready);else checkpoint();
+                    long start=total();
+                    for(SelectedItem item:ready){
+                        boolean known=false;
+                        for(SelectedItem source:library)if(source.uri.equals(item.uri)){known=true;break;}
+                        if(!known)library.add(item.fullSource());
+                        clips.add(item);
+                    }
+                    rebuild(start);
+                });
+            });
+        }
+
+        long total(){return starts[starts.length-1];}
+        long cursor(){return index<0?0:Math.min(starts[index+1],starts[index]+player.getCurrentPosition()*1000L);}
+        void caption(){
+            SelectedItem item=clips.get(index);
+            fileName.setText((index+1)+" / "+clips.size()+"   "+item.name+(item.reversed?" · 倒放":"")+(item.muted?" · 静音":""));
+        }
+        void showPosition(long us){
+            if(index<0)return;
+            timeline.setPosition(us,index);
+            clock.setText(formatTimelineTime(us/1e6/speed)+" / "+formatTimelineTime(total()/1e6/speed));
+            player.setBackgroundTimelinePosition((int)Math.min(Integer.MAX_VALUE,us/1000.0/speed),
+                    (int)Math.min(Integer.MAX_VALUE,total()/1000.0/speed));
+        }
+        void setPlay(boolean playing){
+            play.setText(playing?"Ⅱ":"▶");play.setContentDescription(playing?"暂停":"播放");
+            handler.removeCallbacks(tick);
+            if(playing)handler.postDelayed(tick,67);
+        }
+        final Runnable tick=new Runnable(){
+            @Override public void run(){
+                if(closed||index<0)return;
+                showPosition(cursor());
+                if(player.isPlaying())handler.postDelayed(this,67);else setPlay(false);
+            }
+        };
+        void pause(){
+            if(player.isPlaying())player.pause();
+            setPlay(false);
+        }
+        void playPause(){
+            if(player.isPlaying()){pause();return;}
+            if(cursor()>=total()-1000)seek(0,true);
+            else {player.start();setPlay(true);}
+        }
+        void rebuild(long us){
+            pause();index=-1;
+            starts=new long[clips.size()+1];
+            boolean[] reversed=new boolean[clips.size()];
+            strip.removeAllViews();
+            for(int i=0;i<clips.size();i++){
+                SelectedItem item=clips.get(i);
+                final int slot=i;
+                starts[i+1]=starts[i]+item.window.length();
+                reversed[i]=item.reversed;
+                Button chip=tool((i+1)+"  ·  "+formatTimelineTime(item.window.length()/1e6/speed),()->{
+                    pause();seek(starts[slot],false);
+                });
+                chip.setContentDescription("片段 "+(i+1)+" "+item.name);
+                LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,dp(44));
+                p.setMarginEnd(dp(6));chip.setPadding(dp(12),0,dp(12),0);
+                strip.addView(chip,p);
+            }
+            timeline.setClips(starts,reversed);
+            style(back,!undo.isEmpty(),false);style(forward,!redo.isEmpty(),false);
+            style(remove,clips.size()>1,false);
+            if(clips.size()>1)remove.setTextColor(0xFFAF374C);
+            seek(Math.max(0,Math.min(us,total())),false);
+        }
+        void seek(long us,boolean playing){
+            int next=java.util.Arrays.binarySearch(starts,us);
+            if(next<0)next=-next-2;
+            next=Math.max(0,Math.min(next,clips.size()-1));
+            if(next!=index){
+                if(index>=0)style((Button)strip.getChildAt(index),true,false);
+                index=next;
+                SelectedItem item=clips.get(index);
+                caption();
+                Button chip=(Button)strip.getChildAt(index);style(chip,true,true);
+                rail.post(()->{if(!closed)rail.smoothScrollTo(Math.max(0,chip.getLeft()-(rail.getWidth()-chip.getWidth())/2),0);});
+                style(earlier,index>0,false);style(later,index+1<clips.size(),false);
+                flip.setText(item.still()?"时长":"倒放");
+                style(flip,true,item.reversed);style(mute,item.isVideo(),item.muted);
+                player.setClip(item.uri,item.window,item.sourceFormat==SourceFormat.GIF,item.still(),item.reversed,item.muted);
+            }
+            player.seekTo((int)Math.max(0,(us-starts[index])/1000));
+            showPosition(us);
+            if(playing)player.start();
+            setPlay(playing);
+        }
+        void checkpoint(){
+            pause();undo.push(new History());redo.clear();
+            if(undo.size()>50)undo.removeLast();
+        }
+        void restore(java.util.ArrayDeque<History> from,java.util.ArrayDeque<History> to){
+            if(from.isEmpty())return;
+            pause();to.push(new History());History history=from.pop();
+            clips.clear();clips.addAll(history.items);rebuild(history.position);
+        }
+        void split(){
+            long us=cursor(),local=us-starts[index];
+            SelectedItem item=clips.get(index);
+            long length=item.window.length();
+            if(local<10000 || length-local<10000){toast("请将播放头移到片段中间");return;}
+            checkpoint();
+            clips.set(index,item.slice(0,local));
+            clips.add(index+1,item.slice(local,length));
+            rebuild(us);
+        }
+        void delete(){
+            if(clips.size()<2)return;
+            checkpoint();
+            clips.remove(index);
+            rebuild(starts[Math.min(index,clips.size()-1)]);
+        }
+        void copy(){
+            checkpoint();clips.add(index+1,clips.get(index).duplicate());rebuild(starts[index+1]);
+        }
+        void move(int direction){
+            int target=index+direction;
+            if(target<0 || target>=clips.size())return;
+            checkpoint();Collections.swap(clips,index,target);
+            long us=target<index?starts[target]:starts[index]+clips.get(index).window.length();
+            rebuild(us);
+        }
+        void reverse(){
+            checkpoint();SelectedItem next=clips.get(index).duplicate();
+            next.reversed=!next.reversed;clips.set(index,next);rebuild(starts[index]);
+        }
+        void mute(){
+            long position=cursor();checkpoint();SelectedItem next=clips.get(index).duplicate();
+            next.muted=!next.muted;clips.set(index,next);rebuild(position);
+        }
+        void duration(){
+            pause();
+            SelectedItem item=clips.get(index);
+            EditText value=numberField("秒",java.math.BigDecimal.valueOf(item.window.length(),6).stripTrailingZeros().toPlainString(),true);
+            LinearLayout box=column();box.setPadding(dp(22),dp(12),dp(22),0);box.addView(value,fieldParams());
+            AlertDialog duration=new AlertDialog.Builder(MainActivity.this).setTitle("图片时长（秒）")
+                    .setView(box).setNegativeButton("取消",null).setPositiveButton("确定",null).show();
+            duration.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                long length=Math.round(parseDouble(value.getText().toString(),-1)*1e6);
+                if(length<10000 || length>86400000000L){toast("请输入 0.01–86400 秒");return;}
+                duration.dismiss();checkpoint();
+                SelectedItem next=item.duplicate();next.window=new ClipWindow(0,length);
+                clips.set(index,next);rebuild(starts[index]);
+            });
+        }
+        void trim(){
+            pause();
+            SelectedItem item=clips.get(index);
+            long length=item.window.length();
+            LinearLayout fields=column();fields.setPadding(dp(20),dp(10),dp(20),0);
+            EditText start=numberField("开始", "0",true);
+            EditText end=numberField("结束",java.math.BigDecimal.valueOf(length,6).stripTrailingZeros().toPlainString(),true);
+            fields.addView(text("开始时间（秒）",13,SECONDARY_TEXT,false));fields.addView(start,fieldParams());
+            fields.addView(text("结束时间（秒）",13,SECONDARY_TEXT,false));fields.addView(end,fieldParams());
+            AlertDialog trim=new AlertDialog.Builder(MainActivity.this).setTitle("截取当前片段")
+                    .setView(fields).setNegativeButton("取消",null).setPositiveButton("确定",null).show();
+            trim.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                long from=Math.round(parseDouble(start.getText().toString(),-1)*1e6);
+                long to=Math.round(parseDouble(end.getText().toString(),-1)*1e6);
+                if(from<0 || to>length || to-from<10000){toast("请输入片段范围内的起止时间");return;}
+                trim.dismiss();checkpoint();clips.set(index,item.slice(from,to));rebuild(starts[index]);
+            });
+        }
+        void exportOptions(){
+            pause();
+            LinearLayout options=column();options.setPadding(dp(20),dp(10),dp(20),dp(12));
+            List<Integer> ids=new ArrayList<>();List<String> labels=new ArrayList<>();
+            if(h264Supported){ids.add(4);labels.add("MP4 · H.264");}
+            if(h265Supported){ids.add(5);labels.add("MP4 · H.265");}
+            if(av1Supported){ids.add(6);labels.add("MP4 · AV1");}
+            ids.add(3);labels.add("GIF");
+            Spinner format=createSpinner(labels.toArray(new String[0]));
+            boolean video=false;for(SelectedItem clip:clips)if(clip.isVideo()||clip.still())video=true;
+            int previous=selectedOutputFormat();
+            format.setSelection(Math.max(0,ids.indexOf(previous>=4 && previous<=6?previous:video?4:3)));
+            options.addView(format,matchWrap());
+            addLabelWithTop(options,"分辨率",PRIMARY_TEXT);
+            Spinner size=createSpinner(RESOLUTION_OPTIONS);
+            size.setSelection(resolutionSpinner.getSelectedItemPosition());options.addView(size,matchWrap());
+            LinearLayout dimensions=horizontalRow();
+            EditText width=numberField("宽",customWidthEdit.getText().toString(),false);
+            EditText height=numberField("高",customHeightEdit.getText().toString(),false);
+            addTwoFields(dimensions,width,height);options.addView(dimensions,matchWrap());
+            addLabelWithTop(options,"帧率",PRIMARY_TEXT);
+            Spinner fps=createSpinner(FPS_OPTIONS);fps.setSelection(fpsSpinner.getSelectedItemPosition());options.addView(fps,matchWrap());
+            EditText custom=numberField("1–120 FPS",customFpsEdit.getText().toString(),false);
+            options.addView(custom,fieldParams());
+            addLabelWithTop(options,"处理帧数上限",PRIMARY_TEXT);
+            Spinner limit=createSpinner(FRAME_LIMIT_OPTIONS);limit.setSelection(frameLimitSpinner.getSelectedItemPosition());
+            options.addView(limit,matchWrap());
+            EditText customLimit=numberField("自定义帧数",customFrameLimitEdit.getText().toString(),false);options.addView(customLimit,fieldParams());
+            TextView bitrateTitle=addLabelWithTop(options,"视频码率",PRIMARY_TEXT);
+            Spinner bitrate=createSpinner(BITRATE_OPTIONS);bitrate.setSelection(bitrateSpinner.getSelectedItemPosition());options.addView(bitrate,matchWrap());
+            EditText customRate=numberField("Mbps",customBitrateEdit.getText().toString(),false);options.addView(customRate,fieldParams());
+            TextView repeatLabel=addLabelWithTop(options,"重复次数",PRIMARY_TEXT);
+            EditText repeats=numberField("1–100",String.valueOf(selectedVideoLoops()),false);
+            options.addView(repeats,fieldParams());
+            EditText movieRepeats=numberField("1–100",String.valueOf(selectedLoops()),false);
+            options.addView(movieRepeats,fieldParams());
+            Spinner replay=createSpinner(new String[]{"无限循环","播放一次"});
+            replay.setSelection(gifReplaySpinner.getSelectedItemPosition());
+            options.addView(replay,matchWrap());
+            Spinner reverse=createSpinner(REVERSE_LOOP_OPTIONS);
+            reverse.setSelection(reverseLoopSpinner.getSelectedItemPosition());options.addView(reverse,matchWrap());
+            EditText which=numberField("倒放轮次",customReverseLoopEdit.getText().toString(),false);options.addView(which,fieldParams());
+            Runnable refresh=()->{
+                boolean gif=ids.get(format.getSelectedItemPosition())==3;
+                setViewsVisible(!gif,bitrateTitle,bitrate);
+                setViewsVisible(!gif && bitrate.getSelectedItemPosition()==7,customRate);
+                setViewsVisible(limit.getSelectedItemPosition()==5,customLimit);
+                setViewsVisible(gif,replay,repeats,reverse);
+                setViewsVisible(!gif,movieRepeats);
+                setViewsVisible(gif && reverse.getSelectedItemPosition()==6,which);
+                setViewsVisible(fps.getSelectedItemPosition()==8,custom);
+                setViewsVisible(size.getSelectedItemPosition()==7,dimensions);
+                repeatLabel.setText(gif?"动画内容重复次数":"整片播放次数");
+            };
+            AdapterView.OnItemSelectedListener watch=new AdapterView.OnItemSelectedListener(){
+                @Override public void onItemSelected(AdapterView<?> a,View v,int p,long id){refresh.run();}
+                @Override public void onNothingSelected(AdapterView<?> a){}
+            };
+            for(Spinner s:new Spinner[]{format,size,fps,reverse,limit,bitrate})s.setOnItemSelectedListener(watch);
+            refresh.run();
+            ScrollView scroll=new ScrollView(MainActivity.this);scroll.addView(options);
+            AlertDialog export=new AlertDialog.Builder(MainActivity.this).setTitle("导出设置").setView(scroll)
+                    .setNegativeButton("取消",null).setPositiveButton("导出",null).show();
+            export.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+                int out=ids.get(format.getSelectedItemPosition());
+                int count=parseInt((out==3?repeats:movieRepeats).getText().toString(),0);
+                if(count<1 || count>100){toast("重复次数须为 1–100");return;}
+                int reverseIndex=reverse.getSelectedItemPosition();
+                int turn=reverseIndex==6?parseInt(which.getText().toString(),0):new int[]{0,1,2,3,5,10,0,0,0}[reverseIndex];
+                if(out==3 && (turn>count || reverseIndex==6 && turn<1)){toast("请检查倒放轮次");return;}
+                if(fps.getSelectedItemPosition()==8){
+                    int f=parseInt(custom.getText().toString(),0);
+                    if(f<1||f>120){toast("请输入 1–120 FPS");return;}
+                }
+                if(size.getSelectedItemPosition()==7){
+                    int w=parseInt(width.getText().toString(),0),h=parseInt(height.getText().toString(),0);
+                    if(w<16||h<16||w>8192||h>8192){toast("宽和高须在 16–8192 之间");return;}
+                }
+                if(limit.getSelectedItemPosition()==5){
+                    int cap=parseInt(customLimit.getText().toString(),0);
+                    if(cap<1||cap>10000){toast("请输入 1–10000 帧");return;}
+                }
+                if(out!=3 && bitrate.getSelectedItemPosition()==7){
+                    int mbps=parseInt(customRate.getText().toString(),0);
+                    if(mbps<1||mbps>120){toast("请输入 1–120 Mbps");return;}
+                }
+                frameLimitSpinner.setSelection(limit.getSelectedItemPosition());
+                customFrameLimitEdit.setText(customLimit.getText());
+                bitrateSpinner.setSelection(bitrate.getSelectedItemPosition());
+                customBitrateEdit.setText(customRate.getText());
+                if(out==3){
+                    gifReplaySpinner.setSelection(replay.getSelectedItemPosition());
+                    customReverseLoopEdit.setText(which.getText());reverseLoopSpinner.setSelection(reverseIndex);
+                    videoGifOutputSpinner.setSelection(0);
+                }
+                Spinner times=out==3?videoLoopSpinner:loopSpinner;
+                (out==3?customVideoLoopEdit:customLoopEdit).setText(String.valueOf(count));
+                int preset=java.util.Arrays.asList(1,2,3,5,10).indexOf(count);
+                times.setSelection(preset<0?5:preset);
+                resolutionSpinner.setSelection(size.getSelectedItemPosition());
+                fpsSpinner.setSelection(fps.getSelectedItemPosition());customFpsEdit.setText(custom.getText());
+                customWidthEdit.setText(width.getText());customHeightEdit.setText(height.getText());
+                export.dismiss();commit(out);
+            });
+        }
+        void commit(int format){
+            if(index<0||loading||closed||busy)return;
+            pause();animationEdits=settings();
+            List<SelectedItem> output=new ArrayList<>(clips);
+            int n=0;
+            for(int i=0;i<selectedItems.size();){
+                if(!selectedItems.get(i).editable()){i++;continue;}
+                if(n<output.size())selectedItems.set(i++,output.get(n++));
+                else selectedItems.remove(i);
+            }
+            while(n<output.size())selectedItems.add(output.get(n++));
+            committed=true;
+            dialog.dismiss();
+            selectedAdapter.notifyDataSetChanged();updateSelectionUi();
+            if(format<0){
+                videoGifOutputSpinner.setSelection(0);
+                if(selectedOutputFormat()<3 || selectedOutputFormat()>6)setSelectedOutputFormat(
+                        h264Supported && clips.stream().anyMatch(c->c.isVideo() || c.still())?4:3);
+                if(afterSave!=null)afterSave.run();return;
+            }
+            selectedRecycler.post(()->{
+                if(isDestroyed()||isFinishing()||busy)return;
+                setSelectedOutputFormat(format);updateControlStates();
+                beginConversionInternal(BatchMode.SINGLE,output,format);
+            });
         }
     }
 
@@ -5990,26 +5324,6 @@ public class MainActivity extends Activity {
         while (value.endsWith("0")) value = value.substring(0, value.length() - 1);
         if (value.endsWith(".")) value = value.substring(0, value.length() - 1);
         return value + "×";
-    }
-
-    private static int nearestSpeedIndex(double speed) {
-        int best = 0;
-        double bestDistance = Double.MAX_VALUE;
-        for (int i = 0; i < EDIT_SPEED_VALUES.length; i++) {
-            double distance = Math.abs(EDIT_SPEED_VALUES[i] - speed);
-            if (distance < bestDistance) {
-                best = i;
-                bestDistance = distance;
-            }
-        }
-        return best;
-    }
-
-    private static String formatEditorNumber(double value) {
-        if (Math.abs(value - Math.rint(value)) < 0.0001) {
-            return String.format(Locale.CHINA, "%.0f", value);
-        }
-        return String.format(Locale.CHINA, "%.2f", value);
     }
 
     private void beginConversionInternal(BatchMode batchMode) {
@@ -6022,8 +5336,8 @@ public class MainActivity extends Activity {
                                          final int selectedFormat) {
         if (busy || inputs.isEmpty()) return;
         final int quality = qualitySeek.getProgress();
-        final int fps = selectedFps();
-        final int frameLimit = selectedFrameLimit();
+        final int fps = exportFps(selectedFormat);
+        final int frameLimit = exportLimit(selectedFormat);
         final int bitrate = selectedBitrate();
         final int loops = selectedLoops();
         final int videoLoops = selectedVideoLoops();
@@ -6041,7 +5355,7 @@ public class MainActivity extends Activity {
         runningSettings = new ConversionSettings(
                 resolutionPosition, customWidth, customHeight,
                 animationEdits == null ? freshAnimationEdits() : animationEdits,
-                gifReplaySpinner.getSelectedItemPosition() == 1 ? -1 : 0);
+                gifReplaySpinner.getSelectedItemPosition() == 1 ? -1 : 0, automaticTiming());
 
         exportAudioSettings = new AudioPipeline.Settings(backgroundMusic, originalVolume, musicVolume,
                 musicLoop, musicStartSeconds, audioFadeSeconds);
@@ -6111,29 +5425,11 @@ public class MainActivity extends Activity {
                         throw error;
                     }
                 } else if (selectedFormat >= 4 && selectedFormat <= 6) {
-                    SelectedItem item = items.get(0);
-                    if (item.isVideo()) {
-                        singleResult = videosToMp4(items, fps, frameLimit, bitrate, loops, selectedFormat);
-                    } else {
-                        singleResult = gifToMp4(item.uri, item.name, fps, frameLimit,
-                                bitrate, loops, selectedFormat);
-                        singleResult = attachVideoAudio(singleResult, Collections.emptyList(), loops);
-                    }
-                } else if (selectedFormat == 3) {
-                    SelectedItem first = items.get(0);
-                    if (first.isVideo()) {
-                        if (separateVideoGifs) {
-                            batchResult = videosToGifBatch(items, fps, frameLimit,
-                                    videoLoops, reverseLoop);
-                        } else {
-                            singleResult = videosToGif(items, fps, frameLimit,
-                                    videoLoops, reverseLoop);
-                        }
-                    } else if (items.size() == 1 && first.sourceFormat == SourceFormat.GIF) {
-                        singleResult = gifToGif(first.uri, first.name, fps, frameLimit, videoLoops, reverseLoop);
-                    } else {
-                        singleResult = imagesToGif(items, fps, frameLimit);
-                    }
+                    singleResult=videosToMp4(items,fps,frameLimit,bitrate,loops,selectedFormat);
+                } else if(selectedFormat==3){
+                    if(separateVideoGifs)batchResult=videosToGifBatch(items,fps,frameLimit,videoLoops,reverseLoop);
+                    else if(allTimed(items))singleResult=videosToGif(items,fps,frameLimit,videoLoops,reverseLoop);
+                    else singleResult=imagesToGif(items,fps,frameLimit);
                 } else if (items.size() == 1) {
                     singleResult = convertStaticImage(
                             items.get(0), selectedFormat, quality, qualityWasTouched);
@@ -6160,17 +5456,17 @@ public class MainActivity extends Activity {
                     updateProgress(1000, "转换完成");
                     if (completedBatch != null) {
                         pendingBatchFiles = new ArrayList<>(completedBatch.files);
-                        statusText.setText("转换完成，请选择保存文件夹。");
+                        showStatus("转换完成，请选择保存文件夹。");
                         launchSaveFolderPicker();
                     } else if (completedSingle != null) {
                         pendingOutput = completedSingle.file;
                         pendingFileName = completedSingle.fileName;
-                        statusText.setText("转换完成，请选择保存位置。");
+                        showStatus("转换完成，请选择保存位置。");
                         launchSavePicker(completedSingle);
                     } else {
                         cleanupPending();
                         setBusy(false);
-                        statusText.setText("转换失败：没有生成输出文件。");
+                        showStatus("转换失败：没有生成输出文件。");
                     }
                 });
             } catch (Throwable error) {
@@ -6184,7 +5480,7 @@ public class MainActivity extends Activity {
                         cleanupPending();
                         setBusy(false);
                         String message = safeMessage(error);
-                        statusText.setText("转换失败：" + message);
+                        showStatus("转换失败：" + message);
                         toast("转换失败");
                     }
                 });
@@ -6218,22 +5514,15 @@ public class MainActivity extends Activity {
 
     private ConversionResult videosToMp4(List<SelectedItem> items,int fps,int frameLimit,int bitrate,int loops,int format) throws Exception {
         AnimationEdits edits=currentAnimationEdits();
-        List<VideoFrameDecoder.Info> infos=new ArrayList<>();
-        List<Long> starts=new ArrayList<>(),ends=new ArrayList<>();
-        for(SelectedItem item:items) {
-            checkCancelled();
-            VideoFrameDecoder.Info info=VideoFrameDecoder.probe(this,item.uri);
-            long start=Math.min(Math.max(0,Math.round(edits.trimStartSeconds*1e6)),Math.max(0,info.durationUs-1));
-            long end=edits.trimDurationSeconds<=0?info.durationUs:Math.min(info.durationUs,start+Math.round(edits.trimDurationSeconds*1e6));
-            if(end<=start)throw new IOException("视频截取范围为空");
-            infos.add(info);starts.add(start);ends.add(end);
-        }
-        VideoTimeline timeline=buildVideoTimeline(items,infos,starts,ends,edits);
+        VideoTimeline timeline=buildVideoTimeline(items);
         List<AudioPipeline.Segment> segments=new ArrayList<>();
-        for(int i=0;i<timeline.items.size();i++)segments.add(new AudioPipeline.Segment(
-                timeline.items.get(i).uri,timeline.startsUs.get(i),timeline.endsUs.get(i),timeline.reversed.get(i),edits.speed));
-        if(segments.isEmpty())throw new IOException("删除后没有保留片段");
-        int[] edited=FrameEditor.editedSize(infos.get(0).orientedWidth(),infos.get(0).orientedHeight(),edits);
+        for(int i=0;i<items.size();i++){
+            SelectedItem item=items.get(i);
+            segments.add(new AudioPipeline.Segment(item.uri,timeline.startsUs.get(i),timeline.endsUs.get(i),
+                    item.reversed,edits.speed,timeline.infos.get(i),item.muted));
+        }
+        VideoFrameDecoder.Info first=timeline.infos.get(0);
+        int[] edited=FrameEditor.editedSize(first.orientedWidth(),first.orientedHeight(),edits);
         int[] bounds=selectedBounds(edited[0],edited[1],false);
         int[] size=fitSize(edited[0],edited[1],bounds[0],bounds[1],true);
         VideoCodecSpec codec=videoCodecSpec(format);
@@ -6351,10 +5640,10 @@ public class MainActivity extends Activity {
 
         File output = cacheFile(".gif");
         double playbackFps = Math.min(100.0, requestedFps * edits.speed);
-        int delayMs = Math.max(10, (int) Math.round(1000.0 / playbackFps));
+        double delayMs = Math.max(10,1000.0/playbackFps);
         ensureCacheCapacity(estimatedGifOutputBytes(canvasWidth, canvasHeight, count));
         int[] gifPixels = new int[canvasWidth * canvasHeight];
-        byte[] gifIndexes = new byte[canvasWidth * canvasHeight];
+        byte[] gifIndexes = new byte[canvasWidth * canvasHeight+GifPalette.EXTRA];
         Bitmap renderedFrame = Bitmap.createBitmap(
                 canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888);
         Canvas renderedCanvas = new Canvas(renderedFrame);
@@ -6374,7 +5663,7 @@ public class MainActivity extends Activity {
                 if (raw == null) continue;
                 try {
                     FrameEditor.drawBitmap(
-                            renderedCanvas, raw, 0xFFFFFFFF, edits, editPaint);
+                            renderedCanvas, raw, Color.TRANSPARENT, edits, editPaint);
                     offerGifFrame(
                             encoder, gifWriter, renderedFrame, gifPixels, gifIndexes);
                 } finally {
@@ -6436,447 +5725,144 @@ public class MainActivity extends Activity {
         }
     }
 
-    private ConversionResult videosToGif(
-            List<SelectedItem> items, int requestedFps, int frameLimit,
-            int videoLoops, int reverseLoop) throws Exception {
-        videoLoops = GifPlaybackPlan.passCount(videoLoops, reverseLoop);
-        if (frameLimit < videoLoops) throw new IOException("帧数上限小于循环轮次，请增加帧数上限");
-        if (items.isEmpty()) throw new IOException("没有可转换的视频");
-        for (SelectedItem item : items) {
-            if (!item.isVideo()) throw new IOException("视频转 GIF 不能与图片混选");
-        }
-
-        final List<SelectedItem> originalItems = items;
-        final AnimationEdits edits = currentAnimationEdits();
-        final double startSeconds = edits.trimStartSeconds;
-        final double durationSeconds = edits.trimDurationSeconds;
-
-        updateProgress(5, "正在读取视频信息……");
-        List<VideoFrameDecoder.Info> sourceInfos = new ArrayList<>();
-        List<Long> sourceStartsUs = new ArrayList<>();
-        List<Long> sourceEndsUs = new ArrayList<>();
-        for (int i = 0; i < items.size(); i++) {
-            checkCancelled();
-            VideoFrameDecoder.Info info = VideoFrameDecoder.probe(this, items.get(i).uri);
-            if (info.durationUs <= 0) {
-                throw new IOException("无法读取视频时长：" + items.get(i).name);
-            }
-            long startUs = Math.min(Math.max(0L, Math.round(startSeconds * 1_000_000.0)),
-                    Math.max(0L, info.durationUs - 1));
-            long endUs = durationSeconds <= 0
-                    ? info.durationUs
-                    : Math.min(info.durationUs,
-                            saturatingAdd(startUs,
-                                    Math.max(1L, Math.round(
-                                            durationSeconds * 1_000_000.0))));
-            if (endUs <= startUs) {
-                throw new IOException("截取时间范围无效：" + items.get(i).name);
-            }
-            sourceInfos.add(info);
-            sourceStartsUs.add(startUs);
-            sourceEndsUs.add(endUs);
-            updateProgress(5 + (int) ((i + 1) * 45L / items.size()),
-                    "读取视频信息：" + (i + 1) + " / " + items.size());
-        }
-
-        VideoTimeline timeline = buildVideoTimeline(
-                items, sourceInfos, sourceStartsUs, sourceEndsUs, edits);
-        final List<SelectedItem> timelineItems = timeline.items;
-        final List<VideoFrameDecoder.Info> infos = timeline.infos;
-        final List<Long> startsUs = timeline.startsUs;
-        final List<Long> endsUs = timeline.endsUs;
-        final List<Boolean> timelineReversed = timeline.reversed;
-        if (timelineItems.isEmpty()) throw new IOException("分割删除后没有可用视频片段");
-
-        long onePassDurationUs = 0L;
-        for (int i = 0; i < startsUs.size(); i++) {
-            onePassDurationUs = saturatingAdd(
-                    onePassDurationUs, Math.max(1L, endsUs.get(i) - startsUs.get(i)));
-        }
-        double requestedOutputFps = Math.min(100.0, Math.max(1.0, requestedFps));
-        long onePassRequestedFrames = Math.max(1L, (long) Math.ceil(
-                onePassDurationUs * requestedOutputFps
-                        / (1_000_000.0 * edits.speed)));
-
-        long totalRequested = Math.max(1L,
-                saturatingMultiply(onePassRequestedFrames, Math.max(1, videoLoops)));
-        long[] segmentDurations = new long[startsUs.size()];
-        for (int i=0;i<segmentDurations.length;i++) segmentDurations[i]=Math.max(1L,endsUs.get(i)-startsUs.get(i));
-        int[] allocatedFrames=GifPlaybackPlan.allocateSegments(segmentDurations,edits.speed,
-                requestedFps,frameLimit,videoLoops);
-        long allocatedOnePass=0;for(int count:allocatedFrames)allocatedOnePass+=count;
-        double actualFps=Math.min(100,allocatedOnePass*1e6*edits.speed/onePassDurationUs);
-        final double finalActualFps = actualFps;
-        final double sourceSampleFps = Math.max(0.2,
-                Math.min(240.0, finalActualFps / edits.speed));
-
-        VideoFrameDecoder.Info firstInfo = infos.get(0);
-        long smartOutputFrames = Math.max(1L, Math.min((long) frameLimit, totalRequested));
-        int[] requested = isSmartResolution()
-                ? smartVideoGifBounds(
-                        timelineItems, infos, startsUs, endsUs, smartOutputFrames)
-                : selectedBounds(
-                        FrameEditor.editedSize(
-                                firstInfo.orientedWidth(), firstInfo.orientedHeight(), edits)[0],
-                        FrameEditor.editedSize(
-                                firstInfo.orientedWidth(), firstInfo.orientedHeight(), edits)[1],
-                        true);
-        int[] editedFirstSize = FrameEditor.editedSize(
-                firstInfo.orientedWidth(), firstInfo.orientedHeight(), edits);
-        int[] canvasSize = fitSize(
-                editedFirstSize[0], editedFirstSize[1],
-                requested[0], requested[1], true);
-        final int canvasWidth = Math.max(1, canvasSize[0]);
-        final int canvasHeight = Math.max(1, canvasSize[1]);
-        int delayMs = Math.max(10, (int) Math.round(1000.0 / actualFps));
-        if (isSmartResolution()) {
-            updateProgress(50, "智能推荐：" + canvasWidth + "×" + canvasHeight
-                    + "，约 " + smartOutputFrames + " 帧");
-        }
-
-        List<Integer> segmentFrameCounts = new ArrayList<>();
-        long plannedOnePass = 0;
-        for (int i = 0; i < startsUs.size(); i++) {
-            int count = allocatedFrames[i];
-            segmentFrameCounts.add(count);
-            plannedOnePass += count;
-        }
-        final int plannedTotalFrames = (int) Math.max(1L,
-                Math.min((long) frameLimit,
-                        saturatingMultiply(plannedOnePass, Math.max(1L, videoLoops))));
-        final int[] emittedTotal = {0};
-
-        boolean needsIndexedCache = videoLoops > 1 || reverseLoop != 0;
-        for (boolean reversed : timelineReversed) {
-            if (reversed) {
-                needsIndexedCache = true;
-                break;
-            }
-        }
-
-        long canvasPixels = (long) canvasWidth * canvasHeight;
-        long outputEstimate = estimatedGifOutputBytes(
-                canvasWidth, canvasHeight, plannedTotalFrames);
-        long indexedCacheEstimate = needsIndexedCache
-                ? saturatingMultiply(canvasPixels,
-                        Math.min((long) frameLimit, plannedOnePass))
-                : 0L;
-        ensureCacheCapacity(saturatingAdd(outputEstimate, indexedCacheEstimate));
-
-        File output = cacheFile(".gif");
-        int[] gifPixels = new int[canvasWidth * canvasHeight];
-        byte[] gifIndexes = new byte[canvasWidth * canvasHeight];
-        Bitmap renderedFrame = Bitmap.createBitmap(
-                canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888);
-        Canvas renderedCanvas = new Canvas(renderedFrame);
-        Paint editPaint = FrameEditor.createPaint(edits);
-
-        try (OutputStream out = new BufferedOutputStream(
-                     new FileOutputStream(output), 256 * 1024);
-             FastGifEncoder encoder = new FastGifEncoder(
-                     out, canvasWidth, canvasHeight, currentGifLoopCount(), this::isCancellationRequested)) {
-            SeamlessGifWriter gifWriter = new SeamlessGifWriter(encoder, delayMs);
-            if (!needsIndexedCache) {
-                for (int itemIndex = 0;
-                     itemIndex < timelineItems.size()
-                             && emittedTotal[0] < plannedTotalFrames;
-                     itemIndex++) {
-                    checkCancelled();
-                    SelectedItem item = timelineItems.get(itemIndex);
-                    int remaining = plannedTotalFrames - emittedTotal[0];
-                    int expectedNow = Math.min(
-                            segmentFrameCounts.get(itemIndex), remaining);
-                    String prefix = "第 " + (itemIndex + 1) + "/"
-                            + timelineItems.size() + " 段";
-                    if (itemIndex > 0) gifWriter.markSegmentBoundary();
-
-                    final long segmentStartUs = startsUs.get(itemIndex);
-                    final int[] emittedSegment = {0};
-                    final boolean[] hasIndexedFrame = {false};
-                    int[] decodeBounds = FrameEditor.decodeBounds(
-                            infos.get(itemIndex).orientedWidth(),
-                            infos.get(itemIndex).orientedHeight(),
-                            canvasWidth, canvasHeight, edits);
-
-                    VideoFrameDecoder.decode(
-                            this, item.uri, segmentStartUs, endsUs.get(itemIndex),
-                            sourceSampleFps, expectedNow,
-                            decodeBounds[0], decodeBounds[1],
-                            this::isCancellationRequested,
-                            (bitmap, index, expected, ptsUs) -> {
-                                checkCancelled();
-                                try {
-                                    FrameEditor.drawBitmap(
-                                            renderedCanvas, bitmap, 0xFFFFFFFF,
-                                            edits, editPaint);
-                                    renderedFrame.getPixels(
-                                            gifPixels, 0, canvasWidth,
-                                            0, 0, canvasWidth, canvasHeight);
-                                    encoder.indexPixels(gifPixels, gifIndexes);
-                                    hasIndexedFrame[0] = true;
-                                } finally {
-                                    bitmap.recycle();
-                                }
-                                int desired = desiredFramesAtPresentation(
-                                        ptsUs, segmentStartUs, expectedNow,
-                                        finalActualFps, edits.speed);
-                                while (emittedSegment[0] < desired
-                                        && emittedTotal[0] < plannedTotalFrames) {
-                                    gifWriter.offer(gifIndexes);
-                                    emittedSegment[0]++;
-                                    emittedTotal[0]++;
-                                }
-                                int progress = 50 + (int) (emittedTotal[0] * 940L
-                                        / plannedTotalFrames);
-                                updateProgress(Math.min(990, progress),
-                                        prefix + "：已完成 " + emittedTotal[0] + " / "
-                                                + plannedTotalFrames + " 帧（"
-                                                + String.format(
-                                                        Locale.CHINA, "%.1f", finalActualFps)
-                                                + " FPS）");
-                            });
-                    while (hasIndexedFrame[0]
-                            && emittedSegment[0] < expectedNow
-                            && emittedTotal[0] < plannedTotalFrames) {
-                        gifWriter.offer(gifIndexes);
-                        emittedSegment[0]++;
-                        emittedTotal[0]++;
-                    }
-                }
-            } else {
-                List<IndexedFrameStore> segmentStores = new ArrayList<>();
-                List<IndexedFrameStore> uniqueStores = new ArrayList<>();
-                List<Integer> decodeItemIndexes = new ArrayList<>();
-                java.util.Map<String, IndexedFrameStore> cacheByKey =
-                        new java.util.HashMap<>();
-                int cacheExpected = 0;
-
-                try {
-                    for (int i = 0; i < timelineItems.size(); i++) {
-                        String key = timelineItems.get(i).uri.toString()
-                                + '\n' + startsUs.get(i)
-                                + '\n' + endsUs.get(i)
-                                + '\n' + segmentFrameCounts.get(i);
-                        IndexedFrameStore store = cacheByKey.get(key);
-                        if (store == null) {
-                            store = new IndexedFrameStore(
-                                    new File(getCacheDir(),
-                                            "gif_frames_" + System.nanoTime() + ".cache"),
-                                    encoder.pixelCount(),
-                                    this::isCancellationRequested);
-                            cacheByKey.put(key, store);
-                            uniqueStores.add(store);
-                            decodeItemIndexes.add(i);
-                            cacheExpected += segmentFrameCounts.get(i);
-                        }
-                        segmentStores.add(store);
-                    }
-
-                    final int expectedCacheFrames = Math.max(1, cacheExpected);
-                    final int[] cachedFrames = {0};
-                    for (int decodePosition = 0;
-                         decodePosition < decodeItemIndexes.size();
-                         decodePosition++) {
-                        checkCancelled();
-                        int itemIndex = decodeItemIndexes.get(decodePosition);
-                        SelectedItem item = timelineItems.get(itemIndex);
-                        IndexedFrameStore store = segmentStores.get(itemIndex);
-                        int expectedNow = segmentFrameCounts.get(itemIndex);
-                        String prefix = "缓存第 " + (decodePosition + 1) + "/"
-                                + decodeItemIndexes.size() + " 段";
-
-                        final long segmentStartUs = startsUs.get(itemIndex);
-                        final int[] cachedSegment = {0};
-                        final boolean[] hasIndexedFrame = {false};
-                        int[] decodeBounds = FrameEditor.decodeBounds(
-                                infos.get(itemIndex).orientedWidth(),
-                                infos.get(itemIndex).orientedHeight(),
-                                canvasWidth, canvasHeight, edits);
-                        VideoFrameDecoder.decode(
-                                this, item.uri,
-                                segmentStartUs, endsUs.get(itemIndex),
-                                sourceSampleFps, expectedNow,
-                                decodeBounds[0], decodeBounds[1],
-                                this::isCancellationRequested,
-                                (bitmap, index, expected, ptsUs) -> {
-                                    checkCancelled();
-                                    try {
-                                        FrameEditor.drawBitmap(
-                                                renderedCanvas, bitmap, 0xFFFFFFFF,
-                                                edits, editPaint);
-                                        renderedFrame.getPixels(
-                                                gifPixels, 0, canvasWidth,
-                                                0, 0, canvasWidth, canvasHeight);
-                                        encoder.indexPixels(gifPixels, gifIndexes);
-                                        hasIndexedFrame[0] = true;
-                                    } finally {
-                                        bitmap.recycle();
-                                    }
-                                    int desired = desiredFramesAtPresentation(
-                                            ptsUs, segmentStartUs, expectedNow,
-                                            finalActualFps, edits.speed);
-                                    while (cachedSegment[0] < desired) {
-                                        store.add(gifIndexes);
-                                        cachedSegment[0]++;
-                                        cachedFrames[0]++;
-                                    }
-                                    int progress = 50 + (int) (cachedFrames[0] * 350L
-                                            / expectedCacheFrames);
-                                    updateProgress(Math.min(400, progress),
-                                            prefix + "：" + (index + 1) + " / "
-                                                    + expected + " 帧");
-                                });
-                        while (hasIndexedFrame[0] && cachedSegment[0] < expectedNow) {
-                            store.add(gifIndexes);
-                            cachedSegment[0]++;
-                            cachedFrames[0]++;
-                        }
-                        if (store.size() == 0) {
-                            throw new IOException(
-                                    "没有从视频中解码到可用帧：" + item.name);
-                        }
-                    }
-
-                    for (int pass = 1;
-                         pass <= videoLoops
-                                 && emittedTotal[0] < plannedTotalFrames;
-                         pass++) {
-                        checkCancelled();
-                        boolean reverseWholePass = GifPlaybackPlan.reversed(pass, reverseLoop);
-                        for (int sequencePos = 0;
-                             sequencePos < timelineItems.size()
-                                     && emittedTotal[0] < plannedTotalFrames;
-                             sequencePos++) {
-                            int itemIndex = reverseWholePass
-                                    ? timelineItems.size() - 1 - sequencePos
-                                    : sequencePos;
-                            SelectedItem item = timelineItems.get(itemIndex);
-                            IndexedFrameStore store = segmentStores.get(itemIndex);
-                            // Reverse the edited timeline: a second reverse restores local forward order.
-                            boolean reverseSegment = timelineReversed.get(itemIndex)
-                                    ^ reverseWholePass;
-                            int count = store.size();
-                            String prefix = "第 " + pass + "/" + videoLoops
-                                    + " 轮 · " + (sequencePos + 1) + "/"
-                                    + timelineItems.size() + " 段";
-                            if (emittedTotal[0] > 0) {
-                                gifWriter.markSegmentBoundary();
-                            }
-
-                            for (int position = 0;
-                                 position < count
-                                         && emittedTotal[0] < plannedTotalFrames;
-                                 position++) {
-                                checkCancelled();
-                                int frameIndex = reverseSegment
-                                        ? count - 1 - position : position;
-                                store.read(frameIndex, gifIndexes);
-                                gifWriter.offer(gifIndexes);
-                                emittedTotal[0]++;
-                                int progress = 400 + (int) (emittedTotal[0] * 590L
-                                        / plannedTotalFrames);
-                                updateProgress(Math.min(990, progress),
-                                        prefix + "：已写入 " + emittedTotal[0]
-                                                + " / " + plannedTotalFrames + " 帧");
-                            }
-                        }
-                    }
-                } finally {
-                    for (IndexedFrameStore store : uniqueStores) store.close();
-                }
-            }
-
-            checkCancelled();
-            if (emittedTotal[0] <= 0) {
-                throw new IOException("没有解码到可用视频帧");
-            }
-            updateProgress(995, "正在优化循环接缝并完成 GIF……");
-            gifWriter.finishFrames(currentGifLoopCount() == 0);
-            if (gifWriter.writtenFrames() <= 0) {
-                throw new IOException("没有可写入的 GIF 帧");
-            }
-            encoder.finish();
-        } finally {
-            renderedFrame.recycle();
-        }
-
-        checkCancelled();
-        if (output.length() == 0) throw new IOException("GIF 生成失败");
-        String name = originalItems.size() == 1 && videoLoops == 1
-                ? safeBaseName(originalItems.get(0).name) + ".gif"
-                : "videos_to_gif.gif";
-        return new ConversionResult(output, "image/gif", name);
+    private static boolean originalGif(SelectedItem item,AnimationEdits edits,int resolution,
+                                       int reverse,boolean automatic){
+        return item.sourceFormat==SourceFormat.GIF && !item.reversed && reverse==0
+                && resolution<=1 && automatic && !edits.hasTimelineEdits() && !edits.hasVisualEdits()
+                && (item.window==null || (item.window.startUs==0 && item.info!=null
+                && item.window.endUs==item.info.durationUs));
     }
 
-    private VideoTimeline buildVideoTimeline(
-            List<SelectedItem> items,
-            List<VideoFrameDecoder.Info> infos,
-            List<Long> startsUs,
-            List<Long> endsUs,
-            AnimationEdits edits) {
-        // Split points are selected against the full preview timeline. Intersect them with each
-        // clip's trimmed source window so combining trim + split/delete never shifts a cut.
-        double totalSourceSeconds = 0.0;
-        for (VideoFrameDecoder.Info info : infos) {
-            totalSourceSeconds += Math.max(0L, info.durationUs) / 1_000_000.0;
-        }
-        List<AnimationEdits.PlaybackRange> playbackRanges =
-                edits.playbackRanges(0.0, totalSourceSeconds);
-        VideoTimeline timeline = new VideoTimeline();
-        double itemSourceTimelineStart = 0.0;
-        for (int i = 0; i < items.size(); i++) {
-            long sourceStartUs = startsUs.get(i);
-            long sourceEndUs = endsUs.get(i);
-            double fullSourceDuration = Math.max(0L, infos.get(i).durationUs)
-                    / 1_000_000.0;
-            double trimmedTimelineStart = itemSourceTimelineStart
-                    + sourceStartUs / 1_000_000.0;
-            double trimmedTimelineEnd = itemSourceTimelineStart
-                    + sourceEndUs / 1_000_000.0;
-            List<VideoSlice> slices = new ArrayList<>();
-            for (AnimationEdits.PlaybackRange playback : playbackRanges) {
-                double intersectionStart = Math.max(
-                        trimmedTimelineStart, playback.startSeconds);
-                double intersectionEnd = Math.min(
-                        trimmedTimelineEnd, playback.endSeconds);
-                if (intersectionEnd - intersectionStart < 0.001) continue;
-                long localStartUs = Math.round(
-                        (intersectionStart - itemSourceTimelineStart) * 1_000_000.0);
-                long localEndUs = Math.round(
-                        (intersectionEnd - itemSourceTimelineStart) * 1_000_000.0);
-                localStartUs = Math.max(sourceStartUs, Math.min(sourceEndUs - 1, localStartUs));
-                localEndUs = Math.max(localStartUs + 1, Math.min(sourceEndUs, localEndUs));
-                slices.add(new VideoSlice(
-                        localStartUs, localEndUs, playback.reversed));
-            }
-            if (items.get(i).reversed) {
-                Collections.reverse(slices);
-                List<VideoSlice> reversedSlices = new ArrayList<>();
-                for (VideoSlice slice : slices) {
-                    reversedSlices.add(new VideoSlice(
-                            slice.startUs, slice.endUs, true));
+    private ConversionResult gifToGif(Uri uri,String name,int fps,int limit,int repeats,int reverse)
+            throws Exception {
+        SelectedItem item=new SelectedItem(uri,name,"image/gif",-1,SourceFormat.GIF);
+        return videosToGif(Collections.singletonList(item),fps,limit,repeats,reverse);
+    }
+
+    private ConversionResult videosToGif(List<SelectedItem> items,int requestedFps,int frameLimit,
+                                         int repeats,int reverseMode)throws Exception {
+        AnimationEdits edits=currentAnimationEdits();
+        SelectedItem first=items.get(0);
+        ConversionSettings options=runningSettings;
+        if(options!=null && repeats*items.size()<=100 && originalGif(first,edits,
+                options.resolutionPosition,reverseMode,options.automaticTiming)){
+            boolean same=true;
+            for(SelectedItem item:items)if(!item.uri.equals(first.uri) ||
+                    !originalGif(item,edits,options.resolutionPosition,reverseMode,true)){same=false;break;}
+            if(same){
+                File output=cacheFile(".gif");
+                updateProgress(30,"正在保留 GIF 原帧");
+                try(InputStream input=getContentResolver().openInputStream(first.uri)){
+                    GifLoopEditor.write(input,output,repeats*items.size(),currentGifLoopCount()==0,this::checkCancelled);
                 }
-                slices = reversedSlices;
+                checkCancelled();
+                updateProgress(990,"已保留原始色表和帧时长");
+                return new ConversionResult(output,"image/gif",safeBaseName(first.name)+"_loop.gif");
             }
-            for (VideoSlice slice : slices) {
-                timeline.items.add(items.get(i));
-                timeline.infos.add(infos.get(i));
-                timeline.startsUs.add(slice.startUs);
-                timeline.endsUs.add(slice.endUs);
-                timeline.reversed.add(slice.reversed);
+        }
+        int passes=GifPlaybackPlan.passCount(repeats,reverseMode);
+        if(reverseMode>passes)throw new IOException("倒放轮次超出重复次数");
+        VideoTimeline timeline=buildVideoTimeline(items);
+        int count=items.size();
+        long[] durations=new long[count];
+        for(int i=0;i<count;i++){
+            durations[i]=timeline.endsUs.get(i)-timeline.startsUs.get(i);
+        }
+        int[] counts=GifPlaybackPlan.allocateSegments(durations,edits.speed,requestedFps,frameLimit,passes);
+        int[] offsets=new int[count+1];
+        boolean cache=passes>1 || reverseMode!=0;
+        for(int i=0;i<count;i++){
+            // Static photos use a single palette and a real frame delay, even for long holds.
+            if(items.get(i).still())counts[i]=1;
+            offsets[i+1]=offsets[i]+counts[i];
+            cache|=items.get(i).reversed;
+        }
+        int total=offsets[count]*passes;
+        VideoFrameDecoder.Info info=timeline.infos.get(0);
+        int[] edited=FrameEditor.editedSize(info.orientedWidth(),info.orientedHeight(),edits);
+        int[] bounds=isSmartResolution()?smartVideoGifBounds(items,timeline.infos,timeline.startsUs,timeline.endsUs,total)
+                :selectedBounds(edited[0],edited[1],true);
+        int[] size=fitSize(edited[0],edited[1],bounds[0],bounds[1],true);
+        int w=size[0],h=size[1],bytes=w*h+GifPalette.EXTRA;
+        ensureCacheCapacity(saturatingAdd(estimatedGifOutputBytes(w,h,total),cache?(long)bytes*offsets[count]:0));
+        File output=cacheFile(".gif");
+        Bitmap frame=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
+        Canvas canvas=new Canvas(frame);
+        Paint paint=FrameEditor.createPaint(edits);
+        int[] pixels=new int[w*h];
+        byte[] indexed=new byte[bytes];
+        try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),262144);
+            FastGifEncoder encoder=new FastGifEncoder(out,w,h,currentGifLoopCount(),this::isCancellationRequested);
+            IndexedFrameStore store=cache?new IndexedFrameStore(new File(getCacheDir(),
+                    "gif_frames_"+System.nanoTime()+".cache"),bytes,this::isCancellationRequested):null){
+            SeamlessGifWriter writer=new SeamlessGifWriter(encoder,1000.0/requestedFps);
+            for(int i=0;i<count;i++){
+                checkCancelled();
+                SelectedItem item=items.get(i);
+                VideoFrameDecoder.Info src=timeline.infos.get(i);
+                int[] decode=FrameEditor.decodeBounds(src.orientedWidth(),src.orientedHeight(),w,h,edits);
+                long start=timeline.startsUs.get(i),end=timeline.endsUs.get(i);
+                int planned=counts[i],base=offsets[i];
+                int[] produced={0};
+                double hz=planned*1e6/(end-start);
+                double delay=durations[i]/1000.0/edits.speed/planned;
+                TimedMedia.decode(this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still(),start,end,hz,planned,decode[0],decode[1],
+                        this::isCancellationRequested,(bitmap,index,expected,pts)->{
+                            checkCancelled();
+                            try{FrameEditor.drawBitmap(canvas,bitmap,Color.TRANSPARENT,edits,paint);}
+                            finally{bitmap.recycle();}
+                            frame.getPixels(pixels,0,w,0,0,w,h);
+                            encoder.indexPixels(pixels,indexed);
+                            int desired=item.isVideo()?(int)Math.min(planned,1+Math.round((pts-start)*hz/1e6)):index+1;
+                            while(produced[0]<desired){
+                                if(store==null)writer.offer(indexed,delay);else store.add(indexed);
+                                produced[0]++;
+                            }
+                            int n=base+produced[0];
+                            updateProgress((int)((store==null?980L:450L)*n/offsets[count]),"处理画面 "+n+" / "+offsets[count]);
+                        });
+                if(produced[0]==0)throw new IOException("无法读取画面："+item.name);
+                while(produced[0]++<planned){
+                    checkCancelled();if(store==null)writer.offer(indexed,delay);else store.add(indexed);
+                }
             }
-            itemSourceTimelineStart += fullSourceDuration;
+            if(store!=null){
+                int written=0;
+                for(int pass=1;pass<=passes;pass++){
+                    boolean backwards=GifPlaybackPlan.reversed(pass,reverseMode);
+                    for(int j=0;j<count;j++){
+                        int i=backwards?count-1-j:j;
+                        boolean reverse=items.get(i).reversed^backwards;
+                        for(int f=0;f<counts[i];f++){
+                            checkCancelled();
+                            store.read(offsets[i]+(reverse?counts[i]-1-f:f),indexed);
+                            writer.offer(indexed,durations[i]/1000.0/edits.speed/counts[i]);
+                            written++;
+                            updateProgress(450+(int)(530L*written/total),"写入 GIF "+written+" / "+total);
+                        }
+                    }
+                }
+            }
+            writer.finishFrames(currentGifLoopCount()==0);
+            encoder.finish();
+        }finally{frame.recycle();}
+        return new ConversionResult(output,"image/gif",safeBaseName(first.name)+(count>1?"_merged.gif":"_edited.gif"));
+    }
+
+    private VideoTimeline buildVideoTimeline(List<SelectedItem> items)throws IOException{
+        VideoTimeline timeline=new VideoTimeline();
+        java.util.Map<Uri,VideoFrameDecoder.Info> cache=new java.util.HashMap<>();
+        for(SelectedItem item:items){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("转换已取消");
+            VideoFrameDecoder.Info info=item.info!=null?item.info:cache.get(item.uri);
+            if(info==null)info=TimedMedia.probe(this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still());
+            cache.put(item.uri,info);
+            long start=item.window==null||item.still()?0:item.window.startUs;
+            long end=item.window==null?info.durationUs:item.still()?item.window.length():Math.min(item.window.endUs,info.durationUs);
+            if(start>=end)throw new IOException("片段时长无效："+item.name);
+            timeline.infos.add(info);timeline.startsUs.add(start);timeline.endsUs.add(end);
         }
         return timeline;
-    }
-
-    private static int desiredFramesAtPresentation(
-            long presentationUs, long segmentStartUs, int expectedFrames,
-            double outputFps, double speed) {
-        double sourceElapsedUs = Math.max(0L, presentationUs - segmentStartUs);
-        long desired = 1L + (long) Math.floor(
-                sourceElapsedUs * outputFps / (1_000_000.0 * speed));
-        return (int) Math.max(1L, Math.min((long) expectedFrames, desired));
     }
 
     private static boolean isTimeInsideRanges(
@@ -6886,128 +5872,6 @@ public class MainActivity extends Activity {
         }
         return false;
     }
-
-    private ConversionResult gifToMp4(
-            Uri uri, String name, int requestedFps, int frameLimit,
-            int bitrate, int loops, int outputFormat) throws Exception {
-        VideoCodecSpec codecSpec = videoCodecSpec(outputFormat);
-        if (!Mp4Encoder.hasSurfaceEncoder(codecSpec.mime)) {
-            throw new IOException("本机没有可用的 " + codecSpec.label + " 硬件或系统编码器");
-        }
-        File output = cacheFile(".mp4");
-        AnimationEdits edits = currentAnimationEdits();
-        GifDrawable gif = null;
-        Bitmap frameBitmap = null;
-        Bitmap sourceBitmap = null;
-        try {
-            gif = new GifDrawable(getContentResolver(), uri);
-            gif.stop();
-            int sourceWidth = Math.max(1, gif.getIntrinsicWidth());
-            int sourceHeight = Math.max(1, gif.getIntrinsicHeight());
-            int durationMs = Math.max(1, gif.getDuration());
-            int clipStartMs = Math.min(durationMs - 1,
-                    Math.max(0, (int) Math.round(edits.trimStartSeconds * 1000.0)));
-            int clipEndMs = edits.trimDurationSeconds <= 0.0
-                    ? durationMs
-                    : Math.min(durationMs, clipStartMs + Math.max(1,
-                            (int) Math.round(edits.trimDurationSeconds * 1000.0)));
-            double clipStartSeconds = clipStartMs / 1000.0;
-            double clipEndSeconds = clipEndMs / 1000.0;
-            double keptDurationSeconds = edits.keptDurationSeconds(
-                    clipStartSeconds, clipEndSeconds);
-            if (keptDurationSeconds <= 0.0005) {
-                throw new IOException("分割删除后没有可用 GIF 片段");
-            }
-
-            int[] editedSourceSize = FrameEditor.editedSize(
-                    sourceWidth, sourceHeight, edits);
-            int[] requested = selectedBounds(
-                    editedSourceSize[0], editedSourceSize[1], false);
-            int[] size = fitSize(
-                    editedSourceSize[0], editedSourceSize[1],
-                    requested[0], requested[1], false);
-            size[0] = makeEven(Math.max(16, size[0]));
-            size[1] = makeEven(Math.max(16, size[1]));
-
-            double totalOutputDurationSeconds = keptDurationSeconds
-                    * Math.max(1, loops) / edits.speed;
-            int requestedCount = Math.max(1,
-                    (int) Math.ceil(totalOutputDurationSeconds * requestedFps));
-            int frameCount = Math.min(frameLimit, requestedCount);
-            double actualFps = frameCount / totalOutputDurationSeconds;
-            int encoderFps = Math.max(1, Math.min(120, (int) Math.round(actualFps)));
-
-            try (Mp4Encoder encoder = new Mp4Encoder(
-                    output, size[0], size[1], encoderFps, bitrate,
-                    codecSpec.mime, codecSpec.label)) {
-                frameBitmap = Bitmap.createBitmap(
-                        encoder.width, encoder.height, Bitmap.Config.ARGB_8888);
-                Canvas canvas = new Canvas(frameBitmap);
-                Canvas sourceCanvas = null;
-                Paint editPaint = FrameEditor.createPaint(edits);
-                if (edits.hasVisualEdits()) {
-                    int[] decodeBounds = FrameEditor.decodeBounds(
-                            sourceWidth, sourceHeight,
-                            encoder.width, encoder.height, edits);
-                    sourceBitmap = Bitmap.createBitmap(
-                            decodeBounds[0], decodeBounds[1], Bitmap.Config.ARGB_8888);
-                    sourceCanvas = new Canvas(sourceBitmap);
-                    gif.setBounds(0, 0, sourceBitmap.getWidth(), sourceBitmap.getHeight());
-                } else {
-                    int[] drawSize = fitSize(
-                            sourceWidth, sourceHeight,
-                            encoder.width, encoder.height, true);
-                    int left = (encoder.width - drawSize[0]) / 2;
-                    int top = (encoder.height - drawSize[1]) / 2;
-                    gif.setBounds(left, top, left + drawSize[0], top + drawSize[1]);
-                }
-
-                for (int i = 0; i < frameCount; i++) {
-                    checkCancelled();
-                    double outputTimeSeconds = frameCount <= 1
-                            ? 0.0
-                            : i * totalOutputDurationSeconds / frameCount;
-                    double keptTimelineSecond = (outputTimeSeconds * edits.speed)
-                            % keptDurationSeconds;
-                    double sourceSecond = edits.sourceSecondAtKeptOffset(
-                            clipStartSeconds, clipEndSeconds, keptTimelineSecond);
-                    int gifTimeMs = Math.min(durationMs - 1,
-                            (int) Math.round(sourceSecond * 1000.0));
-                    gif.seekToBlocking(gifTimeMs);
-                    checkCancelled();
-                    if (sourceBitmap != null && sourceCanvas != null) {
-                        sourceCanvas.drawColor(0xFF000000);
-                        gif.draw(sourceCanvas);
-                        FrameEditor.drawBitmap(
-                                canvas, sourceBitmap, 0xFF000000, edits, editPaint);
-                    } else {
-                        canvas.drawColor(0xFF000000);
-                        gif.draw(canvas);
-                    }
-                    long presentationUs = Math.round(outputTimeSeconds * 1_000_000.0);
-                    encoder.encodeFrame(frameBitmap, presentationUs);
-                    checkCancelled();
-                    updateProgress((int) ((i + 1) * 1000L / frameCount),
-                            String.format(Locale.CHINA,
-                                    "GIF 转 %s MP4：%d / %d 帧，%dx%d，%.1f Mbps",
-                                    codecSpec.shortLabel, i + 1, frameCount,
-                                    encoder.width, encoder.height,
-                                    encoder.bitrate / 1_000_000.0));
-                }
-                encoder.finish();
-            }
-        } finally {
-            if (sourceBitmap != null) sourceBitmap.recycle();
-            if (frameBitmap != null) frameBitmap.recycle();
-            if (gif != null) gif.recycle();
-        }
-
-        if (output.length() == 0) throw new IOException("MP4 生成失败");
-        return new ConversionResult(
-                output, "video/mp4",
-                safeBaseName(name) + "_" + codecSpec.fileSuffix + ".mp4");
-    }
-
 
     private BatchConversionResult convertStaticBatchFiles(
             List<SelectedItem> items, int format, int quality,
@@ -8142,30 +7006,6 @@ public class MainActivity extends Activity {
         return gifMemorySafeBounds(width, height);
     }
 
-    private int[] smartAnimatedGifBounds(
-            int sourceWidth, int sourceHeight, int durationMs,
-            int frameCount, long sourceBytes) {
-        long pixels = Math.max(1L, (long) sourceWidth * sourceHeight);
-        double bytesPerPixelFrame = sourceBytes > 0
-                ? sourceBytes / (double) Math.max(1L, pixels * Math.max(1L, frameCount))
-                : 0.12;
-        int width;
-        int height;
-        if (frameCount > 240 || durationMs > 20_000 || bytesPerPixelFrame < 0.045) {
-            width = 480;
-            height = 360;
-        } else if (frameCount <= 90 && durationMs <= 8_000
-                && bytesPerPixelFrame >= 0.10
-                && Runtime.getRuntime().maxMemory() >= 192L * 1024 * 1024) {
-            width = 960;
-            height = 720;
-        } else {
-            width = 640;
-            height = 480;
-        }
-        return gifMemorySafeBounds(width, height);
-    }
-
     private int[] gifMemorySafeBounds(int requestedWidth, int requestedHeight) {
         int width = Math.max(1, Math.min(4096, requestedWidth));
         int height = Math.max(1, Math.min(4096, requestedHeight));
@@ -8183,135 +7023,6 @@ public class MainActivity extends Activity {
             height = Math.max(1, (int) Math.floor(height * scale));
         }
         return new int[]{width, height};
-    }
-
-    private ConversionResult gifToGif(
-            Uri uri, String name, int requestedFps, int frameLimit,
-            int repetitions, int reverseMode) throws Exception {
-        File output = cacheFile(".gif");
-        AnimationEdits edits = currentAnimationEdits();
-        GifDrawable gif = null;
-        Bitmap frameBitmap = null;
-        Bitmap sourceBitmap = null;
-        try {
-            gif = new GifDrawable(getContentResolver(), uri);
-            gif.stop();
-            int sourceWidth = Math.max(1, gif.getIntrinsicWidth());
-            int sourceHeight = Math.max(1, gif.getIntrinsicHeight());
-            int durationMs = Math.max(1, gif.getDuration());
-            int clipStartMs = Math.min(durationMs - 1,
-                    Math.max(0, (int) Math.round(edits.trimStartSeconds * 1000.0)));
-            int clipEndMs = edits.trimDurationSeconds <= 0.0
-                    ? durationMs
-                    : Math.min(durationMs, clipStartMs + Math.max(1,
-                            (int) Math.round(edits.trimDurationSeconds * 1000.0)));
-            double clipStartSeconds = clipStartMs / 1000.0;
-            double clipEndSeconds = clipEndMs / 1000.0;
-            double keptDurationSeconds = edits.keptDurationSeconds(
-                    clipStartSeconds, clipEndSeconds);
-            if (keptDurationSeconds <= 0.0005) {
-                throw new IOException("分割删除后没有可用 GIF 片段");
-            }
-            double outputDurationSeconds = keptDurationSeconds / edits.speed;
-            GifPlaybackPlan plan = new GifPlaybackPlan(outputDurationSeconds,
-                    requestedFps, frameLimit, repetitions, reverseMode);
-            int frameCount = plan.totalFrames;
-            int[] editedSourceSize = FrameEditor.editedSize(
-                    sourceWidth, sourceHeight, edits);
-            int[] requested = isSmartResolution()
-                    ? smartAnimatedGifBounds(
-                            editedSourceSize[0], editedSourceSize[1],
-                            (int) Math.max(1, Math.min(Integer.MAX_VALUE, Math.round(plan.totalSeconds * 1000.0))),
-                            frameCount,
-                            queryFileSize(uri))
-                    : selectedBounds(
-                            editedSourceSize[0], editedSourceSize[1], true);
-            int[] size = fitSize(
-                    editedSourceSize[0], editedSourceSize[1],
-                    requested[0], requested[1], true);
-            double actualFps = plan.actualFps;
-            int delayMs = Math.max(10, (int) Math.round(1000.0 / actualFps));
-            boolean cacheFrames = plan.passes > 1 || reverseMode != 0;
-            long cacheBytes = cacheFrames ? (long) size[0] * size[1] * plan.framesPerPass : 0;
-            ensureCacheCapacity(saturatingAdd(estimatedGifOutputBytes(size[0], size[1], frameCount), cacheBytes));
-            frameBitmap = Bitmap.createBitmap(size[0], size[1], Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(frameBitmap);
-            Canvas sourceCanvas = null;
-            Paint editPaint = FrameEditor.createPaint(edits);
-            if (edits.hasVisualEdits()) {
-                int[] decodeBounds = FrameEditor.decodeBounds(
-                        sourceWidth, sourceHeight, size[0], size[1], edits);
-                sourceBitmap = Bitmap.createBitmap(
-                        decodeBounds[0], decodeBounds[1], Bitmap.Config.ARGB_8888);
-                sourceCanvas = new Canvas(sourceBitmap);
-                gif.setBounds(0, 0, sourceBitmap.getWidth(), sourceBitmap.getHeight());
-            } else {
-                int[] drawSize = fitSize(
-                        sourceWidth, sourceHeight, size[0], size[1], true);
-                int left = (size[0] - drawSize[0]) / 2;
-                int top = (size[1] - drawSize[1]) / 2;
-                gif.setBounds(left, top, left + drawSize[0], top + drawSize[1]);
-            }
-            int[] pixels = new int[size[0] * size[1]];
-            byte[] indexes = new byte[size[0] * size[1]];
-            try (OutputStream out = new BufferedOutputStream(
-                         new FileOutputStream(output), 256 * 1024);
-                 FastGifEncoder encoder = new FastGifEncoder(
-                         out, size[0], size[1], currentGifLoopCount(), this::isCancellationRequested)) {
-                SeamlessGifWriter gifWriter = new SeamlessGifWriter(encoder, delayMs);
-                File frameCache = new File(getCacheDir(), "gif_edit_" + System.nanoTime() + ".cache");
-                try (IndexedFrameStore store = cacheFrames
-                        ? new IndexedFrameStore(frameCache, encoder.pixelCount(), this::isCancellationRequested) : null) {
-                    boolean[] boundaries = new boolean[plan.framesPerPass];
-                    double previousSourceSecond = -1.0;
-                    for (int i = 0; i < plan.framesPerPass; i++) {
-                        checkCancelled();
-                        double keptOffset = i * keptDurationSeconds / plan.framesPerPass;
-                        double sourceSecond = edits.sourceSecondAtKeptOffset(clipStartSeconds, clipEndSeconds, keptOffset);
-                        boundaries[i] = previousSourceSecond >= 0
-                                && Math.abs(sourceSecond - previousSourceSecond) > Math.max(.05, edits.speed * 2.5 / actualFps);
-                        previousSourceSecond = sourceSecond;
-                        int gifTimeMs = Math.min(durationMs - 1, Math.max(0,(int)Math.round(sourceSecond * 1000)));
-                        // seekTo() queues asynchronous work; export must wait for the requested frame.
-                        gif.seekToBlocking(gifTimeMs);
-                        checkCancelled();
-                        if (sourceBitmap != null && sourceCanvas != null) {
-                            sourceCanvas.drawColor(0xFFFFFFFF); gif.draw(sourceCanvas);
-                            FrameEditor.drawBitmap(canvas, sourceBitmap, 0xFFFFFFFF, edits, editPaint);
-                        } else { canvas.drawColor(0xFFFFFFFF); gif.draw(canvas); }
-                        frameBitmap.getPixels(pixels,0,size[0],0,0,size[0],size[1]);
-                        encoder.indexPixels(pixels,indexes);
-                        if (store != null) store.add(indexes);
-                        else {if(boundaries[i])gifWriter.markSegmentBoundary();gifWriter.offer(indexes);}
-                        updateProgress((int)((i+1L)*(cacheFrames?450:990)/plan.framesPerPass),
-                                "GIF 帧处理："+(i+1)+"/"+plan.framesPerPass+" · "+size[0]+"×"+size[1]);
-                    }
-                    if (store != null) for (int pass=1;pass<=plan.passes;pass++) {
-                        boolean reverse=GifPlaybackPlan.reversed(pass,reverseMode);
-                        if(pass>1)gifWriter.markSegmentBoundary();
-                        for(int position=0;position<plan.framesPerPass;position++) {
-                            checkCancelled();int index=plan.frameIndex(pass,position,reverseMode);
-                            if(position>0 && boundaries[reverse?index+1:index])gifWriter.markSegmentBoundary();
-                            store.read(index,indexes);gifWriter.offer(indexes);
-                            long written=(long)(pass-1)*plan.framesPerPass+position+1;
-                            updateProgress(450+(int)(written*540/plan.totalFrames),
-                                    String.format(Locale.CHINA,"第 %d/%d 轮%s · %.2f FPS",pass,plan.passes,reverse?"倒放":"正放",actualFps));
-                        }
-                    }
-                }
-                checkCancelled();
-                gifWriter.finishFrames(currentGifLoopCount() == 0);
-                encoder.finish();
-            }
-        } finally {
-            if (sourceBitmap != null) sourceBitmap.recycle();
-            if (frameBitmap != null) frameBitmap.recycle();
-            if (gif != null) gif.recycle();
-        }
-        checkCancelled();
-        if (output.length() == 0) throw new IOException("GIF 生成失败");
-        return new ConversionResult(output, "image/gif",
-                safeBaseName(name) + "_converted.gif");
     }
 
     private Bitmap decodeBitmap(Uri uri, int maxWidth, int maxHeight, long maxPixels)
@@ -8382,9 +7093,21 @@ public class MainActivity extends Activity {
         return new int[]{Math.max(1, width), Math.max(1, height)};
     }
 
+    private boolean automaticTiming(){
+        return fpsSpinner.getSelectedItemPosition()==9 && frameLimitSpinner.getSelectedItemPosition()==6;
+    }
+    private int exportFps(int format){
+        if(fpsSpinner.getSelectedItemPosition()!=9)return selectedFps();
+        return format>=4 && format<=6?30:format==3 && hasTimedSourceSelected()?20:12;
+    }
+    private int exportLimit(int format){
+        if(frameLimitSpinner.getSelectedItemPosition()==6 && format>=4 && format<=6)return Integer.MAX_VALUE;
+        return selectedFrameLimit();
+    }
     private int selectedFps() {
         int[] values = {5, 10, 12, 15, 20, 24, 30, 60};
         int pos = fpsSpinner.getSelectedItemPosition();
+        if(pos<0 || pos==9)return 12;
         if (pos < values.length) return values[pos];
         return clamp(parseInt(customFpsEdit.getText().toString(), 12), 1, 120);
     }
@@ -8392,6 +7115,7 @@ public class MainActivity extends Activity {
     private int selectedFrameLimit() {
         int[] values = {300, 600, 1000, 2000, 5000};
         int pos = frameLimitSpinner.getSelectedItemPosition();
+        if(pos<0 || pos==6)return 10000;
         if (pos < values.length) return values[pos];
         return clamp(parseInt(customFrameLimitEdit.getText().toString(), 1000), 1, 10000);
     }
@@ -8433,11 +7157,25 @@ public class MainActivity extends Activity {
         return runningSettings == null ? 0 : runningSettings.gifLoopCount;
     }
 
+    private boolean hasEditableSource(){
+        for(SelectedItem item:selectedItems)if(item.editable())return true;
+        return false;
+    }
     private boolean hasTimedSourceSelected() {
         for (SelectedItem item : selectedItems) {
-            if (item.isVideo() || item.sourceFormat == SourceFormat.GIF) return true;
+            if(item.timed())return true;
         }
         return false;
+    }
+
+    private static boolean allTimed(List<SelectedItem> items){
+        if(items.isEmpty())return false;
+        boolean timed=false;
+        for(SelectedItem item:items){
+            if(!item.editable())return false;
+            timed|=item.timed();
+        }
+        return timed;
     }
 
     private boolean hasOnlyVideosSelected() {
@@ -8596,7 +7334,7 @@ public class MainActivity extends Activity {
         if (batch.isEmpty()) {
             cleanupPending();
             setBusy(false);
-            statusText.setText("没有可保存的批量文件。");
+            showStatus("没有可保存的批量文件。");
             return;
         }
         cancelRequested = false;
@@ -8644,7 +7382,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    statusText.setText("已分别保存 " + batch.size() + " 个文件。");
+                    showStatus("已分别保存 " + batch.size() + " 个文件。");
                     toast("批量保存完成");
                 });
             } catch (Throwable error) {
@@ -8657,8 +7395,8 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    if (cancelled) statusText.setText("已取消保存，未完成文件已清理。");
-                    else statusText.setText("批量保存失败：" + safeMessage(error));
+                    if (cancelled) showStatus("已取消保存，未完成文件已清理。");
+                    else showStatus("批量保存失败：" + safeMessage(error));
                 });
             } finally {
                 taskRunning = false;
@@ -8672,7 +7410,7 @@ public class MainActivity extends Activity {
         final String savedName = pendingFileName;
         if (source == null || !source.exists()) {
             setBusy(false);
-            statusText.setText("临时文件不存在，无法保存。");
+            showStatus("临时文件不存在，无法保存。");
             return;
         }
         cancelRequested = false;
@@ -8704,7 +7442,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    statusText.setText("保存成功：" + savedName);
+                    showStatus("保存成功：" + savedName);
                     toast("已保存");
                 });
                 }
@@ -8718,8 +7456,8 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    if (cancelled) statusText.setText("已取消保存，临时文件已清理。");
-                    else statusText.setText("保存失败：" + safeMessage(error));
+                    if (cancelled) showStatus("已取消保存，临时文件已清理。");
+                    else showStatus("保存失败：" + safeMessage(error));
                 });
             } finally {
                 taskRunning = false;
@@ -8779,45 +7517,20 @@ public class MainActivity extends Activity {
 
 
     private AnimationEdits freshAnimationEdits() {
-        SharedPreferences prefs = getSharedPreferences(EDITOR_PREFS, MODE_PRIVATE);
-        int brightness = clamp(prefs.getInt(
-                PREF_EDITOR_BRIGHTNESS, DEFAULT_EDITOR_BRIGHTNESS), -50, 50);
-        int contrast = clamp(prefs.getInt(
-                PREF_EDITOR_CONTRAST, DEFAULT_EDITOR_CONTRAST), 50, 150);
-        int saturation = clamp(prefs.getInt(
-                PREF_EDITOR_SATURATION, DEFAULT_EDITOR_SATURATION), 0, 200);
-        return new AnimationEdits(
-                0.0, 0.0, 1.0, AnimationEdits.CROP_NONE, 0,
-                false, false, brightness, contrast, saturation,
-                Collections.emptyList(), Collections.emptyList());
-    }
-
-    private void saveEditorColorDefaults(AnimationEdits edits) {
-        if (edits == null) return;
-        getSharedPreferences(EDITOR_PREFS, MODE_PRIVATE).edit()
-                .putInt(PREF_EDITOR_BRIGHTNESS, edits.brightness)
-                .putInt(PREF_EDITOR_CONTRAST, edits.contrast)
-                .putInt(PREF_EDITOR_SATURATION, edits.saturation)
-                .apply();
-    }
-
-    private void resetEditorColorDefaults() {
-        getSharedPreferences(EDITOR_PREFS, MODE_PRIVATE).edit()
-                .putInt(PREF_EDITOR_BRIGHTNESS, DEFAULT_EDITOR_BRIGHTNESS)
-                .putInt(PREF_EDITOR_CONTRAST, DEFAULT_EDITOR_CONTRAST)
-                .putInt(PREF_EDITOR_SATURATION, DEFAULT_EDITOR_SATURATION)
-                .apply();
+        return AnimationEdits.NONE;
     }
 
     private void confirmClearSelection() {
         if (selectedItems.isEmpty() || busy) return;
         new AlertDialog.Builder(this)
                 .setTitle("清空选择")
-                .setMessage("是否清空所有已选择的图片和视频？")
+                .setMessage("清空文件和剪辑设置？")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("清空", (dialog, which) -> {
                     selectedItems.clear();
-                    animationEdits = freshAnimationEdits();
+                    animationEdits = AnimationEdits.NONE;
+                    backgroundMusic=null;originalVolume=1f;musicVolume=.5f;
+                    musicLoop=true;musicStartSeconds=0;audioFadeSeconds=0;
                     selectedAdapter.notifyDataSetChanged();
                     updateSelectionUi();
                 })
@@ -8857,14 +7570,20 @@ public class MainActivity extends Activity {
         updateControlStates();
     }
 
+    private void showStatus(String message){
+        statusText.setText(message);
+        statusText.setVisibility(View.VISIBLE);
+    }
+
     private void updateActionState() {
         if (convertButton == null || busy) return;
         ActionState state = evaluateActionState();
         convertButton.setEnabled(state.enabled);
         convertButton.setText(state.enabled ? state.label : "当前无需转换");
         applyButtonStyle(convertButton, state.enabled, true);
-        statusText.setText(state.enabled ? "" : state.reason);
-        statusText.setVisibility(state.enabled ? View.GONE : View.VISIBLE);
+        boolean show=!state.enabled && !selectedItems.isEmpty();
+        statusText.setText(show?state.reason:"");
+        statusText.setVisibility(show?View.VISIBLE:View.GONE);
     }
 
     private static String textOutputNames(int format) {
@@ -9021,9 +7740,7 @@ public class MainActivity extends Activity {
         }
 
         if (format >= 4 && format <= 6) {
-            if (!hasOnlyVideosSelected() && (selectedItems.size() != 1 || selectedItems.get(0).sourceFormat != SourceFormat.GIF)) {
-                return ActionState.disabled("MP4 输出支持一个 GIF 或一个/多个视频；不同种类请分开转换。");
-            }
+            if(!allTimed(selectedItems))return ActionState.disabled("请选择视频或 GIF");
             if (format == 4 && !h264Supported) return ActionState.disabled("本机没有可用的 H.264 编码器。");
             if (format == 5 && !h265Supported) return ActionState.disabled("本机没有可用的 H.265 编码器。");
             if (format == 6 && !av1Supported) return ActionState.disabled("本机没有可用的 AV1 编码器，或系统版本低于 Android 14。");
@@ -9032,50 +7749,14 @@ public class MainActivity extends Activity {
         }
 
         if (format == 3) {
-            boolean timedGif = videoCount > 0 || (selectedItems.size()==1
-                    && selectedItems.get(0).sourceFormat==SourceFormat.GIF);
-            if (timedGif) {
+            if(allTimed(selectedItems)){
                 int passes=GifPlaybackPlan.passCount(selectedVideoLoops(),selectedReverseLoop());
                 if(selectedReverseLoop()>passes)return ActionState.disabled("倒放轮次不能大于内容重复次数。");
-                if(selectedFrameLimit()<passes)return ActionState.disabled("帧数上限不足以容纳所有循环，请增加上限或减少重复次数。");
+                if(selectedFrameLimit()<passes)return ActionState.disabled("帧数上限不足，请增加上限或减少重复次数。");
+                boolean separate=hasOnlyVideosSelected() && selectedItems.size()>1 && videoGifOutputSpinner.getSelectedItemPosition()==1;
+                return ActionState.enabled(separate?"批量生成 GIF":selectedItems.size()>1?"合成 GIF":"导出 GIF","");
             }
-            if (pdfCount > 0) {
-                return ActionState.disabled("PDF 无法直接转 GIF，请先把 PDF 导出为图片。");
-            }
-            if (videoCount > 0) {
-                if (videoCount != selectedItems.size()) {
-                    return ActionState.disabled("视频转 GIF 暂不与静态图片混选；请只保留视频，或只保留图片。");
-                }
-                int videoLoops = selectedVideoLoops();
-                int reverseLoop = selectedReverseLoop();
-                if (reverseLoop > videoLoops) {
-                    return ActionState.disabled("“第几次循环倒放”不能大于视频循环次数。");
-                }
-                boolean separateVideoGifs = selectedItems.size() > 1
-                        && videoGifOutputSpinner != null
-                        && videoGifOutputSpinner.getSelectedItemPosition() == 1;
-                String label = selectedItems.size() == 1
-                        ? "视频转 GIF"
-                        : separateVideoGifs
-                                ? "批量生成 GIF（" + selectedItems.size() + " 个）"
-                                : "合成视频 GIF（" + selectedItems.size() + " 段）";
-                boolean hasManualReverse = false;
-                for (SelectedItem item : selectedItems) {
-                    if (item.reversed) { hasManualReverse = true; break; }
-                }
-                String reverseHint = (hasManualReverse || reverseLoop != 0)
-                        ? " 倒放会先建立帧缓存，因此速度稍慢。"
-                        : "";
-                String modeHint = separateVideoGifs
-                        ? "每个视频生成 1 个 GIF，最后统一选择保存文件夹。"
-                        : "多个视频按列表顺序合成 1 个 GIF。";
-                return ActionState.enabled(label,
-                        modeHint + " 视频声音不会写入 GIF。" + reverseHint);
-            }
-            if (selectedItems.size() == 1
-                    && selectedItems.get(0).sourceFormat == SourceFormat.GIF) {
-                return ActionState.enabled("重新编码 GIF", "支持重复、指定轮次倒放、全部倒放与往返播放；保留截取、变速、裁切等剪辑设置。");
-            }
+            if(videoCount>0||pdfCount>0)return ActionState.disabled("请选择视频和 GIF，或选择多张图片。");
             if (selectedItems.size() == 1) {
                 return ActionState.disabled("单张普通静态图片生成的 GIF 只有一帧，没有实际动画效果；请再添加图片，或改选 JPEG、PNG、WebP 等格式。");
             }
@@ -9152,7 +7833,7 @@ public class MainActivity extends Activity {
         cancelRequested = true;
         cancelButton.setEnabled(false);
         applyButtonStyle(cancelButton, false, false);
-        statusText.setText("已请求取消，正在安全停止当前步骤……");
+        showStatus("已请求取消，正在安全停止当前步骤……");
         progressText.setText("正在取消；通常会在当前一帧处理完成后停止");
         Future<?> task = currentTask;
         boolean futureCancelled = task != null && task.cancel(true);
@@ -9169,7 +7850,7 @@ public class MainActivity extends Activity {
                 || (pendingBatchFiles != null && !pendingBatchFiles.isEmpty()))) {
             cleanupPending();
             setBusy(false);
-            statusText.setText("已取消转换。");
+            showStatus("已取消转换。");
         }
     }
 
@@ -9180,7 +7861,7 @@ public class MainActivity extends Activity {
         // Keep stale completion callbacks from reopening the save picker. A new task explicitly
         // clears this flag before it starts.
         cancelRequested = true;
-        statusText.setText("已取消转换。");
+        showStatus("已取消转换。");
     }
 
     private void deleteActiveWorkFile() {
@@ -9734,22 +8415,24 @@ public class MainActivity extends Activity {
         button.setMinimumHeight(0);
         button.setMinWidth(0);
         button.setMinimumWidth(0);
-        button.setPadding(dp(8), 0, dp(8), 0);
+        button.setSingleLine(true);
+        button.setAutoSizeTextTypeUniformWithConfiguration(10,14,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        button.setPadding(dp(3), 0, dp(3), 0);
         applyEditorButtonStyle(button, true, primary);
         return button;
     }
 
     private void applyEditorButtonStyle(Button button, boolean enabled, boolean primary) {
-        button.setTextColor(enabled ? 0xFFFFFFFF : 0xFFEEF0F5);
-        int color = !enabled ? 0xFFB6B8C2 : (primary ? PRIMARY : 0xFF666978);
-        button.setBackground(roundRect(color, 10));
-        button.setAlpha(enabled ? 1f : 0.72f);
+        button.setTextColor(!enabled?0xFF979BAA:primary?Color.WHITE:0xFF35385D);
+        int fill=!enabled?0xFFEFEFF4:primary?PRIMARY:0xFFE9EAF6;
+        button.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x335757D9),roundRect(fill,11),null));
     }
 
     private void addCompactButtons(LinearLayout row, Button... buttons) {
         for (int i = 0; i < buttons.length; i++) {
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                    0, dp(40), 1f);
+                    0, dp(46), 1f);
             if (i > 0) params.setMarginStart(dp(3));
             if (i + 1 < buttons.length) params.setMarginEnd(dp(3));
             row.addView(buttons[i], params);
@@ -9757,7 +8440,7 @@ public class MainActivity extends Activity {
     }
 
     private static String formatTimelineTime(double seconds) {
-        double safe = Math.max(0.0, seconds);
+        double safe = Math.round(Math.max(0.0, seconds)*100)/100.0;
         int minutes = (int) (safe / 60.0);
         double remaining = safe - minutes * 60.0;
         return String.format(Locale.CHINA, "%d:%05.2f", minutes, remaining);
@@ -9977,6 +8660,8 @@ public class MainActivity extends Activity {
             holder.detail.setText(sourceFormatLabel(item.sourceFormat)
                     + (item.size >= 0 ? " · " + humanSize(item.size) : "")
                     + (item.copied ? " · 副本" : "")
+                    + (item.window==null?"":" · "+formatTimelineTime(item.window.length()/1e6))
+                    + (item.muted?" · 静音":"")
                     + (item.reversed ? " · 倒放" : ""));
             holder.remove.setAlpha(locked ? 0.4f : 1f);
             holder.itemView.setContentDescription(item.isVideo()
@@ -9997,7 +8682,7 @@ public class MainActivity extends Activity {
                 int p = holder.getBindingAdapterPosition();
                 if (p == RecyclerView.NO_POSITION) return;
                 SelectedItem removed = selectedItems.remove(p);
-                animationEdits = freshAnimationEdits();
+                if(!hasEditableSource())animationEdits=AnimationEdits.NONE;
                 thumbnailCache.remove(removed.uri.toString());
                 notifyItemRemoved(p);
                 notifyItemRangeChanged(p, selectedItems.size() - p);
@@ -10138,9 +8823,9 @@ public class MainActivity extends Activity {
             if ("复制".equals(title)) {
                 SelectedItem copy = new SelectedItem(item.uri, item.name, item.mime,
                         item.size, item.sourceFormat, item.reversed, true);
+                copy.window=item.window;copy.info=item.info;copy.muted=item.muted;
                 int insertAt = Math.min(selectedItems.size(), position + 1);
                 selectedItems.add(insertAt, copy);
-                animationEdits = freshAnimationEdits();
                 selectedAdapter.notifyItemInserted(insertAt);
                 selectedAdapter.notifyItemRangeChanged(insertAt,
                         selectedItems.size() - insertAt);
@@ -10150,7 +8835,6 @@ public class MainActivity extends Activity {
             }
             if ("倒放".equals(title) || "取消倒放".equals(title)) {
                 item.reversed = !item.reversed;
-                animationEdits = freshAnimationEdits();
                 selectedAdapter.notifyItemChanged(position);
                 updateSelectionUi();
                 toast(item.reversed ? "此视频片段将倒放" : "已恢复正向播放");
@@ -10217,6 +8901,32 @@ public class MainActivity extends Activity {
             this.copied = copied;
         }
         boolean isVideo() { return sourceFormat == SourceFormat.VIDEO; }
+        boolean still(){
+            switch(sourceFormat){
+                case JPEG:case PNG:case BMP:case WEBP:case HEIC:case OTHER_IMAGE:return true;
+                default:return false;
+            }
+        }
+        boolean editable(){return isVideo()||sourceFormat==SourceFormat.GIF||still();}
+        boolean timed(){return isVideo()||sourceFormat==SourceFormat.GIF||still()&&window!=null;}
+        VideoFrameDecoder.Info info;
+        ClipWindow window;
+        boolean muted;
+        SelectedItem duplicate(){
+            SelectedItem next=new SelectedItem(uri,name,mime,size,sourceFormat,reversed,copied);
+            next.window=window;next.muted=muted;next.info=info;
+            return next;
+        }
+        SelectedItem fullSource(){
+            SelectedItem next=duplicate();
+            next.window=new ClipWindow(0,info.durationUs);
+            next.muted=false;next.reversed=false;
+            return next;
+        }
+        SelectedItem slice(long start,long end){
+            SelectedItem next=duplicate();next.window=window.slice(start,end,reversed);
+            return next;
+        }
     }
 
     private static final class ConversionSettings {
@@ -10225,9 +8935,11 @@ public class MainActivity extends Activity {
         final int customHeight;
         final AnimationEdits edits;
         final int gifLoopCount;
+        final boolean automaticTiming;
         ConversionSettings(
                 int resolutionPosition, int customWidth, int customHeight,
-                AnimationEdits edits, int gifLoopCount) {
+                AnimationEdits edits, int gifLoopCount,boolean automaticTiming) {
+            this.automaticTiming=automaticTiming;
             this.gifLoopCount = gifLoopCount;
             this.resolutionPosition = resolutionPosition;
             this.customWidth = customWidth;
@@ -10246,54 +8958,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final class VideoSlice {
-        final long startUs;
-        final long endUs;
-        final boolean reversed;
-
-        VideoSlice(long startUs, long endUs, boolean reversed) {
-            this.startUs = startUs;
-            this.endUs = endUs;
-            this.reversed = reversed;
-        }
-    }
-
     private static final class VideoTimeline {
-        final List<SelectedItem> items = new ArrayList<>();
         final List<VideoFrameDecoder.Info> infos = new ArrayList<>();
         final List<Long> startsUs = new ArrayList<>();
         final List<Long> endsUs = new ArrayList<>();
-        final List<Boolean> reversed = new ArrayList<>();
-    }
-
-    private static final class EditorTimelineState {
-        final List<AnimationEdits.TimeRange> deletedRanges;
-        final List<AnimationEdits.TimeRange> reversedRanges;
-        final double splitPoint1;
-        final double splitPoint2;
-
-        EditorTimelineState(
-                List<AnimationEdits.TimeRange> deletedRanges,
-                List<AnimationEdits.TimeRange> reversedRanges,
-                double splitPoint1, double splitPoint2) {
-            this.deletedRanges = new ArrayList<>(deletedRanges);
-            this.reversedRanges = new ArrayList<>(reversedRanges);
-            this.splitPoint1 = splitPoint1;
-            this.splitPoint2 = splitPoint2;
-        }
-    }
-
-    private static String editorSplitStateText(double[] splitPoints) {
-        if (splitPoints == null || splitPoints.length < 2
-                || Double.isNaN(splitPoints[0])) {
-            return "尚未设置分割点";
-        }
-        if (Double.isNaN(splitPoints[1])) {
-            return String.format(Locale.CHINA,
-                    "第 1 个分割点：%.2f 秒", splitPoints[0]);
-        }
-        return String.format(Locale.CHINA, "分割点：%.2f 秒、%.2f 秒",
-                splitPoints[0], splitPoints[1]);
     }
 
     private static final class ActionState {
@@ -10592,9 +9260,9 @@ final class Mp4Encoder implements AutoCloseable {
 
     static int autoBitrate(String mime, int width, int height, int fps) {
         double bitsPerPixelFrame;
-        if (MIME_AV1.equals(mime)) bitsPerPixelFrame = 0.055;
-        else if (MIME_H265.equals(mime)) bitsPerPixelFrame = 0.072;
-        else bitsPerPixelFrame = 0.11;
+        if (MIME_AV1.equals(mime)) bitsPerPixelFrame = 0.07;
+        else if (MIME_H265.equals(mime)) bitsPerPixelFrame = 0.09;
+        else bitsPerPixelFrame = 0.14;
         long value = Math.round(width * (double) height * fps * bitsPerPixelFrame);
         return (int) Math.max(450_000, Math.min(80_000_000L, value));
     }
@@ -11012,192 +9680,45 @@ final class PureJavaMp3Encoder implements AutoCloseable {
 import java.io.IOException;
 import java.util.Arrays;
 
-/**
- * Small boundary-aware layer in front of {@link FastGifEncoder}.
- *
- * <p>Video encoders and animated-image timelines often contain two or three visually identical
- * frames at the beginning or end. Writing all of them gives an otherwise smooth GIF a tiny pause
- * every time it loops. Forward-to-reverse transitions also repeat the turning-point frame. This
- * class keeps only one indexed frame in flight, preserves normal middle timing, and trims a very
- * small number of near-identical boundary frames without buffering the whole animation. Repeated
- * frames in the middle are represented by one longer GIF delay, preserving the hold while avoiding
- * redundant palette/LZW work and reducing the output size.
- */
+/** Coalesce identical frames only. Quantize the accumulated clock, never each delay separately. */
 final class SeamlessGifWriter {
-    private static final int MAX_EDGE_TRIM = 2;
-    private static final int MAX_COMPARISON_SAMPLES = 4096;
-    private static final double MAX_CHANGED_FRACTION = 0.08;
-    private static final double MAX_MEAN_CHANNEL_DELTA = 3.0;
-
     private final FastGifEncoder encoder;
-    private final int delayMs;
-    private final int frameSize;
-    private final byte[] pending;
-    private final byte[] firstWritten;
-
-    private int pendingCopies;
+    private final double delayMs;
+    private byte[] pending;
+    private long pendingCs,clockCs;
     private int writtenFrames;
-    private int skippedBoundaryFrames;
-    private boolean firstRun = true;
-    private boolean atSegmentBoundary;
-    private boolean pendingStartsSegment;
-    private int boundaryDuplicateSkips;
+    private double elapsedMs;
     private boolean finished;
 
-    SeamlessGifWriter(FastGifEncoder encoder, int delayMs) {
-        if (encoder == null) throw new NullPointerException("encoder == null");
-        this.encoder = encoder;
-        this.delayMs = Math.max(10, delayMs);
-        this.frameSize = encoder.pixelCount();
-        this.pending = new byte[frameSize];
-        this.firstWritten = new byte[frameSize];
+    SeamlessGifWriter(FastGifEncoder encoder,double delayMs){
+        this.encoder=encoder;
+        this.delayMs=Math.max(10,delayMs);
     }
-
-    /** Marks the next offered frame as the beginning of a video segment or repeated pass. */
-    void markSegmentBoundary() {
-        ensureNotFinished();
-        if (pendingCopies > 0) {
-            int trim = Math.min(MAX_EDGE_TRIM, Math.max(0, pendingCopies - 1));
-            pendingCopies -= trim;
-            skippedBoundaryFrames += trim;
-            atSegmentBoundary = true;
-            boundaryDuplicateSkips = 0;
+    void offer(byte[] frame)throws IOException{ offer(frame,delayMs); }
+    void offer(byte[] frame,double durationMs)throws IOException{
+        if(finished)throw new IllegalStateException("GIF 已完成");
+        if(frame.length<encoder.pixelCount())throw new IllegalArgumentException("GIF 帧尺寸不足");
+        if(pending==null||!Arrays.equals(pending,frame)){
+            flush();
+            if(pending==null || pending.length!=frame.length)pending=new byte[frame.length];
+            System.arraycopy(frame,0,pending,0,frame.length);
+        }
+        elapsedMs+=durationMs;
+        long next=Math.max(clockCs+1,Math.round(elapsedMs/10.0));
+        pendingCs+=next-clockCs;
+        clockCs=next;
+    }
+    private void flush()throws IOException{
+        while(pendingCs>0){
+            int cs=(int)Math.min(pendingCs,65535);
+            encoder.addIndexedFrame(pending,cs*10);
+            pendingCs-=cs;writtenFrames++;
         }
     }
-
-    void offer(byte[] indexedFrame) throws IOException {
-        ensureNotFinished();
-        if (indexedFrame == null || indexedFrame.length < frameSize) {
-            throw new IllegalArgumentException("GIF 索引帧尺寸不足");
-        }
-
-        if (pendingCopies == 0) {
-            System.arraycopy(indexedFrame, 0, pending, 0, frameSize);
-            pendingCopies = 1;
-            pendingStartsSegment = firstRun || atSegmentBoundary;
-            atSegmentBoundary = false;
-            boundaryDuplicateSkips = 0;
-            return;
-        }
-
-        // Similarity trimming is deliberately limited to an animation/segment edge. In the
-        // middle, even a tiny moving object is real motion and only byte-identical frames may be
-        // folded into a longer delay; this avoids turning subtle motion into visible stepping.
-        boolean allowNearDuplicate = atSegmentBoundary
-                && boundaryDuplicateSkips < MAX_EDGE_TRIM;
-        boolean duplicate = allowNearDuplicate
-                ? isNearDuplicate(pending, indexedFrame)
-                : Arrays.equals(pending, indexedFrame);
-        if (duplicate) {
-            if (atSegmentBoundary && boundaryDuplicateSkips < MAX_EDGE_TRIM) {
-                // The last frame of one segment and first frame of the next would otherwise stay
-                // on screen for several delays. Keep the earlier copy and discard only the tiny
-                // duplicated run at the boundary; a genuinely long still scene is preserved.
-                skippedBoundaryFrames++;
-                boundaryDuplicateSkips++;
-            } else {
-                pendingCopies++;
-                atSegmentBoundary = false;
-                boundaryDuplicateSkips = 0;
-            }
-            return;
-        }
-
-        boolean trimHead = firstRun || pendingStartsSegment;
-        int copies = trimHead ? Math.max(1, pendingCopies - MAX_EDGE_TRIM) : pendingCopies;
-        if (trimHead) skippedBoundaryFrames += pendingCopies - copies;
-        flushPending(copies);
-        firstRun = false;
-        System.arraycopy(indexedFrame, 0, pending, 0, frameSize);
-        pendingCopies = 1;
-        pendingStartsSegment = atSegmentBoundary;
-        atSegmentBoundary = false;
-        boundaryDuplicateSkips = 0;
+    void finishFrames(boolean repeating)throws IOException{
+        if(!finished){flush();finished=true;}
     }
-
-    /** Writes the final pending run after removing only tiny head/tail and loop duplicates. */
-    void finishFrames() throws IOException { finishFrames(true); }
-
-    void finishFrames(boolean repeating) throws IOException {
-        if (finished) return;
-        finished = true;
-        if (pendingCopies <= 0) return;
-
-        if (firstRun) {
-            int copies = Math.max(1, pendingCopies - MAX_EDGE_TRIM);
-            skippedBoundaryFrames += pendingCopies - copies;
-            flushPending(copies);
-            return;
-        }
-
-        int copies = Math.max(1, pendingCopies - MAX_EDGE_TRIM);
-        skippedBoundaryFrames += pendingCopies - copies;
-        if (repeating && writtenFrames >= 2 && isNearDuplicate(pending, firstWritten)) {
-            // The GIF player immediately displays firstWritten after pending. Removing one copy
-            // prevents the same visual endpoint from occupying two consecutive frame delays.
-            copies = Math.max(0, copies - 1);
-            skippedBoundaryFrames++;
-        }
-        flushPending(copies);
-    }
-
-    int writtenFrames() {
-        return writtenFrames;
-    }
-
-    int skippedBoundaryFrames() {
-        return skippedBoundaryFrames;
-    }
-
-    private void flushPending(int copies) throws IOException {
-        if (copies <= 0) {
-            pendingCopies = 0;
-            return;
-        }
-        if (writtenFrames == 0) {
-            System.arraycopy(pending, 0, firstWritten, 0, frameSize);
-        }
-        int normalizedDelayMs = Math.max(10,
-                Math.min(655_350, ((delayMs + 5) / 10) * 10));
-        long remainingDelayMs = (long) normalizedDelayMs * copies;
-        while (remainingDelayMs > 0) {
-            int encodedDelayMs = (int) Math.min(655_350L, remainingDelayMs);
-            encoder.addIndexedFrame(pending, encodedDelayMs);
-            writtenFrames++;
-            remainingDelayMs -= encodedDelayMs;
-        }
-        pendingCopies = 0;
-    }
-
-    private boolean isNearDuplicate(byte[] first, byte[] second) {
-        int stride = Math.max(1, frameSize / MAX_COMPARISON_SAMPLES);
-        int samples = 0;
-        int changed = 0;
-        long totalDelta = 0;
-        for (int index = 0; index < frameSize; index += stride) {
-            int a = first[index] & 0xFF;
-            int b = second[index] & 0xFF;
-            samples++;
-            if (a == b) continue;
-
-            int colorA = FastGifEncoder.paletteRgb(a);
-            int colorB = FastGifEncoder.paletteRgb(b);
-            int delta = Math.abs(((colorA >>> 16) & 0xFF) - ((colorB >>> 16) & 0xFF))
-                    + Math.abs(((colorA >>> 8) & 0xFF) - ((colorB >>> 8) & 0xFF))
-                    + Math.abs((colorA & 0xFF) - (colorB & 0xFF));
-            totalDelta += delta;
-            if (delta >= 32) changed++;
-        }
-        if (samples == 0) return Arrays.equals(first, second);
-        double changedFraction = changed / (double) samples;
-        double meanChannelDelta = totalDelta / (samples * 3.0);
-        return changedFraction <= MAX_CHANGED_FRACTION
-                && meanChannelDelta <= MAX_MEAN_CHANNEL_DELTA;
-    }
-
-    private void ensureNotFinished() {
-        if (finished) throw new IllegalStateException("GIF 接缝处理已经结束");
-    }
+    int writtenFrames(){return writtenFrames;}
 }
 ''',
     'app/src/main/java/com/qi/formatconverter/SimplePdfWriter.java': r'''package com.qi.formatconverter;
@@ -13796,7 +12317,7 @@ final class VideoExporter {
         double duration=passDuration*loops;
         if(duration>frameLimit)throw new IOException("帧数上限不足以覆盖视频；请提高上限至至少 "+(long)Math.ceil(duration)+" 帧，或缩短片段");
         double fps=Math.min(requestedFps,frameLimit/duration);
-        int total=Math.max(1,(int)Math.floor(duration*fps));
+        int total=Math.min(frameLimit,Math.max(1,(int)Math.round(duration*fps)));
         if(total<segments.size()*loops)throw new IOException("片段数超过帧预算，请提高帧数上限");
         Runtime r=Runtime.getRuntime();long available=r.maxMemory()-(r.totalMemory()-r.freeMemory());
         long safePixels=Math.max(65536,Math.min(r.maxMemory()/32,Math.max(65536,available/32)));
@@ -13810,23 +12331,24 @@ final class VideoExporter {
                 for(int pass=0;pass<loops;pass++)for(int i=0;i<segments.size();i++) {
                     check.check();AudioPipeline.Segment s=segments.get(i);
                     double segmentDuration=(s.endUs-s.startUs)/1e6/s.speed;
-                    int end=Math.min(total,Math.max(emitted[0]+1,(int)Math.round((elapsed[0]+segmentDuration)*fps)));
+                    int remaining=(loops-pass-1)*segments.size()+segments.size()-i-1;
+                    int end=remaining==0 ? total : Math.min(total-remaining,Math.max(emitted[0]+1,(int)Math.round((elapsed[0]+segmentDuration)*fps)));
                     int count=end-emitted[0];elapsed[0]+=segmentDuration;
                     if(count<=0)continue;
-                    VideoFrameDecoder.Info info=VideoFrameDecoder.probe(context,s.uri);
+                    VideoFrameDecoder.Info info=s.info!=null?s.info:TimedMedia.probe(context,s.uri,s.gif,s.still);
                     int[] bounds=FrameEditor.decodeBounds(info.orientedWidth(),info.orientedHeight(),encoder.width,encoder.height,edits);
                     final int startFrame=emitted[0];final int[] produced={0};final boolean[] seen={false};
-                    File backing=File.createTempFile("video_frames_",".cache",context.getCacheDir());
+                    File backing=s.reverse?File.createTempFile("video_frames_",".cache",context.getCacheDir()):null;
                     try(IndexedFrameStore store=s.reverse?new IndexedFrameStore(backing,encoder.width*encoder.height*4,()->Thread.currentThread().isInterrupted()):null) {
                         byte[] raw=s.reverse?new byte[encoder.width*encoder.height*4]:null;
                         if(s.reverse&&context.getCacheDir().getUsableSpace()<(long)raw.length*count+32L*1024*1024)throw new IOException("倒放缓存空间不足，请降低分辨率或缩短片段");
                         ByteBuffer pixels=s.reverse?ByteBuffer.wrap(raw):null;
-                        VideoFrameDecoder.decode(context,s.uri,s.startUs,s.endUs,Math.max(0.2,fps/s.speed),count,bounds[0],bounds[1],
+                        TimedMedia.decode(context,s.uri,s.gif,s.still,s.startUs,s.endUs,Math.max(0.2,fps/s.speed),count,bounds[0],bounds[1],
                             ()->Thread.currentThread().isInterrupted(),(bitmap,index,expected,pts)-> {
                                 check.check();
                                 try{FrameEditor.drawBitmap(canvas,bitmap,0xff000000,edits,paint);}finally{bitmap.recycle();}
                                 seen[0]=true;
-                                int desired=(int)Math.min(count,1+(long)Math.floor(Math.max(0,pts-s.startUs)/1e6/s.speed*fps));
+                                int desired=s.gif?index+1:(int)Math.min(count,1+Math.round(Math.max(0,pts-s.startUs)/1e6/s.speed*fps));
                                 if(s.reverse){pixels.clear();frame.copyPixelsToBuffer(pixels);}
                                 while(produced[0]<desired){check.check();if(s.reverse)store.add(raw);else encoder.encodeFrame(frame,Math.round((startFrame+produced[0])*1e6/fps));produced[0]++;}
                                 progress.update((int)(900L*(startFrame+produced[0])/total),"正在剪辑视频："+(startFrame+produced[0])+" / "+total+" 帧");
@@ -13834,7 +12356,7 @@ final class VideoExporter {
                         if(!seen[0])throw new IOException("视频片段无法解码，请换用本机支持的编码格式");
                         while(produced[0]<count){check.check();if(s.reverse)store.add(raw);else encoder.encodeFrame(frame,Math.round((startFrame+produced[0])*1e6/fps));produced[0]++;}
                         if(s.reverse)for(int n=0;n<count;n++){check.check();store.read(count-1-n,raw);pixels.clear();frame.copyPixelsFromBuffer(pixels);encoder.encodeFrame(frame,Math.round((startFrame+n)*1e6/fps));}
-                    }finally{backing.delete();}
+                    }finally{if(backing!=null)backing.delete();}
                     emitted[0]+=count;
                 }
                 encoder.finish();
@@ -13988,6 +12510,8 @@ final class VideoFrameDecoder {
                 codec.configure(decodeFormat, null, null, 0);
                 codec.start();
 
+                int standard=getInt(inputFormat,MediaFormat.KEY_COLOR_STANDARD,0);
+                int range=getInt(inputFormat,MediaFormat.KEY_COLOR_RANGE,0);
                 boolean inputEos = false;
                 boolean outputEos = false;
                 int emitted = 0;
@@ -14000,7 +12524,7 @@ final class VideoFrameDecoder {
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 // Reused across frames; Bitmap.createBitmap copies the pixels before the next
                 // decode, so one large ARGB allocation is enough for the whole video segment.
-                int[][] argbScratch = new int[1][];
+                int[][] argbScratch = new int[2][];
                 long lastCodecProgressNs = System.nanoTime();
 
                 while (!outputEos && emitted < expectedCount) {
@@ -14018,7 +12542,9 @@ final class VideoFrameDecoder {
                             } else {
                                 input.clear();
                                 long sampleTimeUs = extractor.getSampleTime();
-                                if (sampleTimeUs < 0 || sampleTimeUs >= safeEndUs) {
+                                // Decode-order samples may precede earlier B-frames. Stop at the
+                                // first output timestamp past the cut, not at a future reference.
+                                if (sampleTimeUs < 0 || sampleTimeUs >= safeEndUs+2_000_000L) {
                                     codec.queueInputBuffer(inputIndex, 0, 0,
                                             Math.max(0L, safeEndUs),
                                             MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -14052,6 +12578,9 @@ final class VideoFrameDecoder {
                         continue;
                     }
                     if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        MediaFormat actual=codec.getOutputFormat();
+                        standard=getInt(actual,MediaFormat.KEY_COLOR_STANDARD,standard);
+                        range=getInt(actual,MediaFormat.KEY_COLOR_RANGE,range);
                         lastCodecProgressNs = System.nanoTime();
                         continue;
                     }
@@ -14072,7 +12601,7 @@ final class VideoFrameDecoder {
                                 try {
                                     bitmap = imageToBitmap(
                                             image, decodeMaxWidth, decodeMaxHeight,
-                                            cancelCheck, argbScratch);
+                                            cancelCheck, argbScratch,standard,range);
                                 } finally {
                                     image.close();
                                 }
@@ -14126,7 +12655,7 @@ final class VideoFrameDecoder {
 
     private static Bitmap imageToBitmap(
             Image image, int maxOutputWidth, int maxOutputHeight,
-            CancelCheck cancelCheck, int[][] argbScratch)
+            CancelCheck cancelCheck, int[][] argbScratch,int standard,int range)
             throws IOException, InterruptedException {
         if (image.getFormat() != ImageFormat.YUV_420_888) {
             throw new IOException("系统解码器返回了不支持的像素格式：" + image.getFormat());
@@ -14174,11 +12703,22 @@ final class VideoFrameDecoder {
             argb = new int[pixelCount];
             argbScratch[0] = argb;
         }
+        boolean full=range==MediaFormat.COLOR_RANGE_FULL;
+        boolean hd=standard==MediaFormat.COLOR_STANDARD_BT709;
+        boolean wide=standard==MediaFormat.COLOR_STANDARD_BT2020;
+        int yOffset=full?0:16, yFactor=full?256:298;
+        int rv=full?(hd?403:wide?377:359):(hd?459:wide?430:409);
+        int gu=full?(hd?48:wide?42:88):(hd?55:wide?48:100);
+        int gv=full?(hd?120:wide?146:183):(hd?136:wide?167:208);
+        int bu=full?(hd?475:wide?482:454):(hd?541:wide?548:516);
+        if(argbScratch[1]==null || argbScratch[1].length!=width) argbScratch[1]=new int[width];
+        int[] columns=argbScratch[1];
+        for(int col=0;col<width;col++)columns[col]=crop.left+(int)((2L*col+1)*sourceWidth/(2L*width));
         int out = 0;
         for (int row = 0; row < height; row++) {
             if ((row & 7) == 0) checkCancelled(cancelCheck);
             int srcY = crop.top + Math.min(sourceHeight - 1,
-                    (int) (((long) row * sourceHeight + height / 2L) / height));
+                    (int) ((2L*row+1)*sourceHeight/(2L*height)));
             int uvY = srcY >> 1;
             int yRowOffset = yBase + srcY * yRowStride;
             int uvRowOffsetU = uBase + uvY * uRowStride;
@@ -14187,8 +12727,7 @@ final class VideoFrameDecoder {
             int u = 0;
             int v = 0;
             for (int col = 0; col < width; col++) {
-                int srcX = crop.left + Math.min(sourceWidth - 1,
-                        (int) (((long) col * sourceWidth + width / 2L) / width));
+                int srcX = columns[col];
                 int uvX = srcX >> 1;
                 if (uvX != previousUvX) {
                     u = (uBuffer.get(uvRowOffsetU + uvX * uPixelStride) & 0xFF) - 128;
@@ -14197,10 +12736,8 @@ final class VideoFrameDecoder {
                 }
                 int y = yBuffer.get(yRowOffset + srcX * yPixelStride) & 0xFF;
 
-                int c = Math.max(0, y - 16);
-                int r = (298 * c + 409 * v + 128) >> 8;
-                int g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-                int b = (298 * c + 516 * u + 128) >> 8;
+                int c=yFactor*(y-yOffset)+128;
+                int r=(c+rv*v)>>8, g=(c-gu*u-gv*v)>>8, b=(c+bu*u)>>8;
                 argb[out++] = 0xFF000000
                         | (clamp8(r) << 16)
                         | (clamp8(g) << 8)
@@ -16493,6 +15030,484 @@ public class GifExportDeviceTest {
             } finally {decoded.recycle();}
         } finally {
             instrumentation.runOnMainSync(activity::finish);input.delete();if(output!=null)output.delete();
+        }
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/ClipWindow.java': r'''package com.qi.formatconverter;
+
+/** Half-open source interval. Positions on the timeline are relative to the playback direction. */
+final class ClipWindow {
+    final long startUs, endUs;
+    ClipWindow(long startUs,long endUs) {
+        if (startUs < 0 || endUs <= startUs) throw new IllegalArgumentException("片段时长无效");
+        this.startUs=startUs;
+        this.endUs=endUs;
+    }
+    long length(){ return endUs-startUs; }
+    ClipWindow slice(long from,long to,boolean backwards){
+        if(from<0 || to>length() || from>=to)throw new IllegalArgumentException("截取范围超出片段");
+        return backwards ? new ClipWindow(endUs-to,endUs-from) : new ClipWindow(startUs+from,startUs+to);
+    }
+    long sourceAt(long offset,boolean backwards){
+        long relative=Math.max(0,Math.min(length()-1,offset));
+        return backwards ? endUs-1-relative : startUs+relative;
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/GifLoopEditor.java': r'''package com.qi.formatconverter;
+
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+
+/** GIF block copier. Never scans the compressed image bytes for extension markers. */
+final class GifLoopEditor {
+    interface Check { void check() throws Exception; }
+    private final DataInputStream in;
+    private final DataOutputStream out;
+    private final Check check;
+    private final byte[] block = new byte[768];
+    private int blocks;
+
+    private GifLoopEditor(InputStream input, OutputStream output, Check check) {
+        in = new DataInputStream(new BufferedInputStream(input,65536));
+        out = new DataOutputStream(output);
+        this.check = check;
+    }
+
+    static void write(InputStream input, File target, int repeats, boolean forever, Check check)
+            throws Exception {
+        if (input == null || repeats < 1 || repeats > 100) throw new IOException("GIF 或重复次数无效");
+        try (OutputStream stream = new BufferedOutputStream(new FileOutputStream(target),131072)) {
+            new GifLoopEditor(input,stream,check).copy(target,repeats,forever);
+        }
+    }
+
+    private static int tableSize(int flags) { return (flags & 128)==0 ? 0 : 6 << (flags & 7); }
+    private void fixed(int count) throws IOException {
+        in.readFully(block,0,count);
+        out.write(block,0,count);
+    }
+    private void subBlocks(boolean keep) throws Exception {
+        while (true) {
+            if ((blocks++ & 255)==0) check.check();
+            int length=in.readUnsignedByte();
+            in.readFully(block,0,length);
+            if(keep){out.writeByte(length);out.write(block,0,length);}
+            if(length==0)break;
+        }
+    }
+    private void copy(File target,int repeats,boolean forever) throws Exception {
+        check.check();
+        in.readFully(block,0,13);
+        String version=new String(block,0,6,StandardCharsets.US_ASCII);
+        if (!"GIF87a".equals(version) && !"GIF89a".equals(version)) throw new IOException("无效的 GIF 文件头");
+        if ((block[6]|block[7])==0 || (block[8]|block[9])==0) throw new IOException("GIF 尺寸无效");
+        if(forever)block[4]='9';
+        int colors=tableSize(block[10]);
+        out.write(block,0,13);
+        fixed(colors);
+        if(forever){
+            out.writeBytes("!\377\013NETSCAPE2.0");
+            out.writeInt(0x03010000); out.writeByte(0);
+        }
+        long header=out.size();
+        int frames=0;
+        long control=-1,lastControl=-1;
+        int flags=0,lastFlags=0;
+        boolean firstTransparent=false;
+        while(true){
+            check.check();
+            int tag=in.readUnsignedByte();
+            if(tag==0x3b)break;
+            if(tag==0)continue;
+            if(tag==0x2c){
+                out.writeByte(tag);
+                fixed(9);
+                int local=tableSize(block[8]);
+                if(local==0 && colors==0)throw new IOException("GIF 缺少色表");
+                fixed(local);
+                fixed(1);
+                subBlocks(true);
+                if(frames==0)firstTransparent=(flags&1)!=0;
+                lastControl=control;lastFlags=flags;
+                control=-1;flags=0;
+                frames++;
+            } else if(tag==0x21){
+                int type=in.readUnsignedByte();
+                if(type==0xf9){
+                    if(in.readUnsignedByte()!=4)throw new IOException("GIF 控制块无效");
+                    out.writeByte(tag);out.writeByte(type);out.writeByte(4);
+                    control=out.size();fixed(4);
+                    flags=block[0]&255;
+                    if(in.readUnsignedByte()!=0)throw new IOException("GIF 控制块未结束");
+                    out.writeByte(0);
+                }else if(type==0xff){
+                    int length=in.readUnsignedByte();
+                    in.readFully(block,0,length);
+                    String name=new String(block,0,length,StandardCharsets.US_ASCII);
+                    boolean keep=!"NETSCAPE2.0".equals(name) && !"ANIMEXTS1.0".equals(name);
+                    if(keep){out.writeByte(tag);out.writeByte(type);out.writeByte(length);out.write(block,0,length);}
+                    if(length>0)subBlocks(keep);
+                }else{
+                    out.writeByte(tag);out.writeByte(type);
+                    subBlocks(true);
+                }
+            } else throw new IOException("GIF 数据块损坏");
+        }
+        if(frames==0)throw new IOException("GIF 没有图像帧");
+        out.flush();
+        long body=target.length()-header;
+        // Read only the first pass from disk. No seek or second permission needed on the input URI.
+        if(repeats>1){
+            if(body>(target.getUsableSpace()-8388608L)/(repeats-1))throw new IOException("保存重复 GIF 的空间不足");
+            // A transparent first frame must not inherit the last update rectangle.
+            // Only the disposal bits change, after the last frame has been displayed.
+            if(firstTransparent && lastControl>=0 && (lastFlags&1)!=0 && (lastFlags&28)<8){
+                try(RandomAccessFile patch=new RandomAccessFile(target,"rw")){
+                    patch.seek(lastControl);
+                    patch.writeByte((lastFlags&~28)|8);
+                }
+            }
+            byte[] buffer=new byte[131072];
+            try(RandomAccessFile source=new RandomAccessFile(target,"r")){
+                for(int pass=1;pass<repeats;pass++){
+                    source.seek(header);
+                    for(long remaining=body;remaining>0;){
+                        check.check();
+                        int length=(int)Math.min(remaining,buffer.length);
+                        source.readFully(buffer,0,length);
+                        out.write(buffer,0,length);
+                        remaining-=length;
+                    }
+                }
+            }
+        }
+        out.writeByte(0x3b);
+        out.flush();
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/GifPalette.java': r'''package com.qi.formatconverter;
+
+import java.io.InterruptedIOException;
+import java.util.Arrays;
+
+/** One reusable histogram and partition buffer per export. Frame buffers carry their own RGB table. */
+final class GifPalette {
+    static final int EXTRA=769; // 256 RGB triplets and a transparent-index flag
+    private static final int SIZE=32768;
+    private final int[] count=new int[SIZE], red=new int[SIZE],green=new int[SIZE],blue=new int[SIZE];
+    private final int[] bins=new int[SIZE],keys=new int[1024];
+    private final byte[] mapped=new byte[SIZE],values=new byte[1024];
+    private final Box[] boxes=new Box[256];
+    private final FastGifEncoder.CancelCheck cancel;
+    GifPalette(FastGifEncoder.CancelCheck cancel){
+        this.cancel=cancel;
+        for(int i=0;i<boxes.length;i++)boxes[i]=new Box();
+    }
+    private void check(int i)throws InterruptedIOException {
+        if((i&32767)==0 && (Thread.currentThread().isInterrupted() || (cancel!=null&&cancel.isCancelled())))
+            throw new InterruptedIOException("已取消");
+    }
+    private static int bin(int c){return (c>>>9&31744)|(c>>>6&992)|(c>>>3&31);}
+    private static void rgb(byte[] out,int offset,int r,int g,int b){
+        out[offset]=(byte)r;out[offset+1]=(byte)g;out[offset+2]=(byte)b;
+    }
+    void map(int[] pixels,byte[] out,int n)throws InterruptedIOException {
+        Arrays.fill(out,n,n+EXTRA,(byte)0);
+        Arrays.fill(keys,-1);
+        boolean transparent=false;
+        int colors=0;
+        // A GIF, diagram or subtitle often fits exactly. Keep all original 8-bit channels.
+        for(int i=0;i<n;i++){
+            check(i);
+            int c=pixels[i];
+            if((c>>>24)<128){
+                transparent=true;out[i]=(byte)255;
+                if(colors>255)break;
+            }else{
+                int key=c&0xffffff;
+                int slot=(key*0x9e3779b9)>>>22;
+                while(keys[slot]!=-1&&keys[slot]!=key)slot=(slot+1)&1023;
+                if(keys[slot]==-1){
+                    if(colors>=(transparent?255:256)){colors=257;break;}
+                    keys[slot]=key;values[slot]=(byte)colors;
+                    rgb(out,n+colors*3,c>>>16,c>>>8,c);
+                    colors++;
+                }
+                out[i]=values[slot];
+            }
+        }
+        if(colors<=(transparent?255:256)){
+            out[n+768]=(byte)(transparent?1:0);return;
+        }
+        Arrays.fill(out,n,n+EXTRA,(byte)0);
+        Arrays.fill(count,0);
+        int used=0;
+        for(int i=0;i<n;i++){
+            check(i);
+            int c=pixels[i];
+            if((c>>>24)<128){transparent=true;continue;}
+            int k=bin(c);
+            if(count[k]++==0){bins[used++]=k;red[k]=green[k]=blue[k]=0;}
+            red[k]+=c>>>16&255;green[k]+=c>>>8&255;blue[k]+=c&255;
+        }
+        int size=1;
+        boxes[0].measure(0,used);
+        while(size<(transparent?255:256)){
+            Box best=boxes[0];
+            for(int j=1;j<size;j++)if(boxes[j].score>best.score)best=boxes[j];
+            if(best.score==0)break;
+            int lo=best.begin, hi=best.end, mid=lo;
+            for(int j=lo;j<hi;j++){
+                if(((bins[j]>>best.shift)&31)<=best.center){
+                    int t=bins[j];bins[j]=bins[mid];bins[mid++]=t;
+                }
+            }
+            best.measure(lo,mid);boxes[size++].measure(mid,hi);
+        }
+        for(int j=0;j<size;j++){
+            Box box=boxes[j];
+            long r=0,g=0,b=0,total=0;
+            for(int i=box.begin;i<box.end;i++){
+                int k=bins[i];mapped[k]=(byte)j;
+                r+=red[k]&0xffffffffL;g+=green[k]&0xffffffffL;b+=blue[k]&0xffffffffL;total+=count[k];
+            }
+            rgb(out,n+j*3,(int)((r+total/2)/total),(int)((g+total/2)/total),(int)((b+total/2)/total));
+        }
+        out[n+768]=(byte)(transparent?1:0);
+        for(int i=0;i<n;i++){
+            check(i);out[i]=(pixels[i]>>>24)<128?(byte)255:mapped[bin(pixels[i])];
+        }
+    }
+    private final class Box {
+        int begin,end,shift,center;
+        double score;
+        void measure(int from,int to){
+            begin=from;end=to;score=0;
+            if(to-from<2)return;
+            for(int s=0;s<=10;s+=5){
+                long sum=0,sq=0,w=0;
+                int max=0,min=31;
+                for(int i=from;i<to;i++){
+                    int k=bins[i],v=(k>>>s)&31;
+                    long weight=count[k];
+                    min=Math.min(min,v);max=Math.max(max,v);
+                    sum+=v*weight;sq+=v*v*weight;w+=weight;
+                }
+                if(min==max)continue;
+                double error=(sq-sum*(double)sum/w)*(s==5?1.35:s==10?1.1:1.0);
+                if(error>score){score=error;shift=s;center=Math.min(max-1,(int)(sum/w));}
+            }
+        }
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/TimedMedia.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
+import android.net.Uri;
+import java.io.IOException;
+import pl.droidsonroids.gif.GifAnimationMetaData;
+import pl.droidsonroids.gif.GifDrawable;
+
+/** Same source clock and dimensions for editing, GIF and MP4 output. */
+final class TimedMedia {
+    static final String STILL = "image/still";
+    static final long STILL_US=3_000_000L;
+    static Bitmap photo(Context c,Uri uri,int width,int height,int[] original)throws IOException {
+        String kind=ExtraImageFormats.kind(c,uri);
+        Runtime r=Runtime.getRuntime();
+        long available=r.maxMemory()-r.totalMemory()+r.freeMemory();
+        long cap=Math.max(65536,Math.min(16777216,available/20));
+        if(!kind.isEmpty()){
+            Bitmap result=ExtraImageFormats.decode(c,uri,kind,width,height,cap);
+            if(original!=null){original[0]=result.getWidth();original[1]=result.getHeight();}
+            return result;
+        }
+        return ImageDecoder.decodeBitmap(ImageDecoder.createSource(c.getContentResolver(),uri),(decoder,info,src)->{
+            int w=info.getSize().getWidth(),h=info.getSize().getHeight();
+            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            if(original!=null){
+                original[0]=w;original[1]=h;
+                decoder.setTargetSize(1,1);
+            }else{
+                double scale=Math.min(Math.min(1,Math.sqrt(cap/((double)w*h))),Math.min(width/(double)w,height/(double)h));
+                decoder.setTargetSize(Math.max(1,(int)Math.round(w*scale)),Math.max(1,(int)Math.round(h*scale)));
+            }
+        });
+    }
+    static VideoFrameDecoder.Info probe(Context context,Uri uri,boolean gif,boolean still) throws IOException {
+        if(still){
+            int[] dimensions=new int[2];
+            photo(context,uri,4096,4096,dimensions).recycle();
+            return new VideoFrameDecoder.Info(STILL_US,dimensions[0],dimensions[1],0,STILL,0,1);
+        }
+        if(!gif)return VideoFrameDecoder.probe(context,uri);
+        GifAnimationMetaData meta=new GifAnimationMetaData(context.getContentResolver(),uri);
+        int ms=meta.getDuration()>0?meta.getDuration():100;
+        return new VideoFrameDecoder.Info(ms*1000L,meta.getWidth(),meta.getHeight(),0,
+                "image/gif",0,Math.max(1,Math.round(meta.getNumberOfFrames()*1000f/ms)));
+    }
+    static void decode(Context context,Uri uri,boolean gif,boolean still,long start,long end,double fps,int count,
+                       int width,int height,VideoFrameDecoder.CancelCheck cancel,
+                       VideoFrameDecoder.FrameConsumer consumer) throws Exception {
+        if(still){
+            Bitmap frame=photo(context,uri,width,height,null);
+            try{consumer.onFrame(frame,0,count,start);}
+            finally{if(!frame.isRecycled())frame.recycle();}
+            return;
+        }
+        if(!gif){
+            int frames=VideoFrameDecoder.decode(context,uri,start,end,fps,count,width,height,cancel,consumer);
+            if(frames==0){
+                // A sub-frame trim can fall between two timestamps near the end of a clip.
+                android.media.MediaMetadataRetriever reader=new android.media.MediaMetadataRetriever();
+                try{
+                    reader.setDataSource(context,uri);
+                    Bitmap bitmap=reader.getScaledFrameAtTime(start,android.media.MediaMetadataRetriever.OPTION_CLOSEST,
+                            Math.max(1,width),Math.max(1,height));
+                    if(bitmap==null)throw new IOException("片段未解码到画面，请调整切点");
+                    try{consumer.onFrame(bitmap,0,count,start);}
+                    finally{if(!bitmap.isRecycled())bitmap.recycle();}
+                }finally{reader.release();}
+            }
+            return;
+        }
+        GifDrawable drawable=new GifDrawable(context.getContentResolver(),uri);
+        try {
+            drawable.stop();
+            for(int i=0;i<count;i++){
+                if(cancel.isCancelled()||Thread.currentThread().isInterrupted())throw new InterruptedException();
+                long time=Math.min(end-1,start+Math.round(i*1e6/fps));
+                Bitmap frame=drawable.seekToPositionAndGet((int)Math.min(Math.max(0,drawable.getDuration()-1),time/1000));
+                try{ consumer.onFrame(frame,i,count,time); }
+                finally{if(!frame.isRecycled())frame.recycle();}
+            }
+        } finally {drawable.recycle();}
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/EditorRegressionTest.java': r'''package com.qi.formatconverter;
+
+import static org.junit.Assert.*;
+import org.junit.Test;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+
+public class EditorRegressionTest {
+    @Test public void photoStartsAtThreeSecondsAndCanBeSplitTwice(){
+        ClipWindow photo=new ClipWindow(0,TimedMedia.STILL_US);
+        assertEquals(3000000L,photo.length());
+        ClipWindow first=photo.slice(0,800000,false);
+        ClipWindow right=photo.slice(800000,photo.length(),false);
+        ClipWindow last=right.slice(700000,right.length(),false);
+        assertEquals(2300000L,first.length()+last.length());
+        assertEquals(1500000L,last.startUs);
+        assertEquals(3000000L,photo.length());
+    }
+
+    @Test public void splitInReverseUsesSourceEnd(){
+        ClipWindow w=new ClipWindow(2000000,5000000);
+        ClipWindow a=w.slice(0,700000,true),b=w.slice(700000,w.length(),true);
+        assertEquals(a.startUs,b.endUs);
+        assertEquals(4999999,a.sourceAt(0,true));
+        assertEquals(4299999,b.sourceAt(0,true));
+        assertEquals(2000000,b.sourceAt(b.length(),true));
+        assertEquals(3000000,a.length()+b.length());
+    }
+
+    @Test(expected=IllegalArgumentException.class)public void rejectsEmptySlice(){
+        new ClipWindow(0,100).slice(10,10,false);
+    }
+
+    @Test public void speedAndColorControlsMatchModel(){
+        AnimationEdits e=new AnimationEdits(0,0,10,0,0,false,false,0,100,100);
+        assertEquals(10,e.speed,0);
+        assertFalse(e.hasVisualEdits());
+        assertFalse(AnimationEdits.NONE.hasTimelineEdits());
+    }
+
+    private static byte[] sample(int loops)throws Exception{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        try(FastGifEncoder e=new FastGifEncoder(out,2,1,loops,()->false)){
+            byte[] buf=new byte[e.frameBytes()];
+            e.addFrame(new int[]{0xff827393,0x00000000},buf,70);
+            e.addFrame(new int[]{0xffce4321,0xffcddada},buf,190);
+            e.finish();
+        }
+        return out.toByteArray();
+    }
+    private static byte[] rewrite(byte[] data,int n,boolean forever)throws Exception{
+        File target=File.createTempFile("gif-loop-",".gif");
+        try{
+            GifLoopEditor.write(new ByteArrayInputStream(data),target,n,forever,()->{});
+            return Files.readAllBytes(target.toPath());
+        }finally{target.delete();}
+    }
+    @Test public void changingLoopMetadataOnlyIsReversible()throws Exception{
+        byte[] once=sample(-1),looping=sample(0);
+        assertArrayEquals(looping,rewrite(once,1,true));
+        assertArrayEquals(once,rewrite(looping,1,false));
+        assertArrayEquals(looping,rewrite(sample(5),1,true));
+    }
+    @Test public void physicalRepeatPreservesTablesPixelsAndTiming()throws Exception{
+        byte[] once=sample(-1);
+        byte[] twice=rewrite(once,2,false);
+        int header=13+768;
+        byte[] body=Arrays.copyOfRange(once,header,once.length-1);
+        assertArrayEquals(body,Arrays.copyOfRange(twice,header,header+body.length));
+        assertArrayEquals(body,Arrays.copyOfRange(twice,header+body.length,twice.length-1));
+        assertEquals(59,twice[twice.length-1]);
+    }
+    @Test public void commentContainingLoopStringSurvives()throws Exception{
+        byte[] original=sample(0);
+        ByteArrayOutputStream b=new ByteArrayOutputStream();
+        b.write(original,0,original.length-1);
+        b.write(new byte[]{33,(byte)254,11});
+        b.write("NETSCAPE2.0".getBytes(StandardCharsets.US_ASCII));b.write(0);b.write(59);
+        assertArrayEquals(b.toByteArray(),rewrite(b.toByteArray(),1,true));
+    }
+    @Test(expected=EOFException.class)public void truncatedImageIsRejected()throws Exception{
+        byte[] original=sample(0);
+        rewrite(Arrays.copyOf(original,original.length-3),1,true);
+    }
+    @Test public void all256DistinctColorsFitExactly()throws Exception{
+        int[] pixels=new int[256];byte[] buf=new byte[256+GifPalette.EXTRA];
+        for(int i=0;i<256;i++)pixels[i]=0xff000000 | (i<<16) | ((255-i)<<8) | (i^43);
+        new GifPalette(()->false).map(pixels,buf,pixels.length);
+        for(int i=0;i<256;i++){
+            int offset=256+3*(buf[i]&255);
+            assertEquals(pixels[i],0xff000000|((buf[offset]&255)<<16)|((buf[offset+1]&255)<<8)|(buf[offset+2]&255));
+        }
+    }
+    @Test public void alphaDoesNotTurnPaleColorsGray()throws Exception{
+        int[] pixels={0x00ffffff,0xffeff3f5,0xffeff3f5};byte[] buf=new byte[3+GifPalette.EXTRA];
+        new GifPalette(null).map(pixels,buf,3);
+        assertEquals(255,buf[0]&255);assertEquals(1,buf[3+768]);assertEquals(buf[1],buf[2]);
+        assertEquals(239,buf[3]&255);assertEquals(243,buf[4]&255);assertEquals(245,buf[5]&255);
+    }
+    @Test public void equalIndexesWithDifferentLocalTablesAreNotMerged()throws Exception{
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        try(FastGifEncoder e=new FastGifEncoder(out,1,1,-1,()->false)){
+            SeamlessGifWriter writer=new SeamlessGifWriter(e,1000.0/30);
+            byte[] frame=new byte[e.frameBytes()];
+            for(int i=0;i<30;i++){
+                e.indexPixels(new int[]{0xff223300|i},frame);writer.offer(frame);
+            }
+            writer.finishFrames(false);e.finish();
+            assertEquals(30,writer.writtenFrames());
+            byte[] bytes=out.toByteArray();int duration=0;
+            for(int i=781;i<bytes.length-1;){
+                assertEquals(33,bytes[i]);duration+=(bytes[i+4]&255)+((bytes[i+5]&255)<<8);
+                i+=8+10+768+1;while(bytes[i]!=0)i+=1+(bytes[i]&255);i++;
+            }
+            assertEquals(100,duration);
         }
     }
 }
