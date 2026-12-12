@@ -34,7 +34,7 @@ public sealed class Clip {
     public int W,H,Rotation;
     public double Start,Length,Original,Rate=1,Fps=30,Volume=1;
     public double Left,Top,Right=1,Bottom=1;
-    public bool Photo,Gif,Audio,Reverse,Mirror,H264,Detached;
+    public bool Photo,Gif,Audio,Reverse,Mirror,MirrorVertical,H264,Detached;
     public int Transition;
     public double TransitionSeconds=.5;
     [XmlIgnore] public Clip EdgeFrame;
@@ -43,11 +43,11 @@ public sealed class Clip {
     [XmlIgnore] public bool Colored {get{return Brightness!=0||Contrast!=100||Saturation!=100||Temperature!=0||Sharpness!=0;}}
     public bool SameColor(Clip c){return Brightness==c.Brightness&&Contrast==c.Contrast&&Saturation==c.Saturation&&Temperature==c.Temperature&&Sharpness==c.Sharpness;}
     public void CopyColor(Clip c){Brightness=c.Brightness;Contrast=c.Contrast;Saturation=c.Saturation;Temperature=c.Temperature;Sharpness=c.Sharpness;}
-    public void CopyGeometry(Clip c){Left=c.Left;Top=c.Top;Right=c.Right;Bottom=c.Bottom;Rotation=c.Rotation;Mirror=c.Mirror;}
+    public void CopyGeometry(Clip c){Left=c.Left;Top=c.Top;Right=c.Right;Bottom=c.Bottom;Rotation=c.Rotation;Mirror=c.Mirror;MirrorVertical=c.MirrorVertical;}
     [XmlIgnore] public double InSeconds,OutSeconds,FadeOffset,FadeTotal;
     public double Duration {get{return Length/Rate;}}
     public bool Intact {get{return VideoIntact&&Volume==1;}}
-    public bool VideoIntact {get{return Start==0&&Length==Original&&Rate==1&&!Reverse&&!Mirror&&
+    public bool VideoIntact {get{return Start==0&&Length==Original&&Rate==1&&!Reverse&&!Mirror&&!MirrorVertical&&
         Rotation==0&&Left==0&&Right==1&&Top==0&&Bottom==1&&Transition==0&&!Colored;}}
     public Clip Clone(){return (Clip)MemberwiseClone();}
     // The playhead is measured after retiming. Cut boundaries use source time.
@@ -66,18 +66,22 @@ public sealed class Clip {
     public int Y {get{return (int)Math.Min(H-1,Math.Round(Top*H));}}
     public int Width {get{return Math.Max(1,(int)Math.Round(Right*W)-X);}}
     public int Height {get{return Math.Max(1,(int)Math.Round(Bottom*H)-Y);}}
-    public int OutW {get{return Rotation%180==0?Width:Height;}}
-    public int OutH {get{return Rotation%180==0?Height:Width;}}
+    static int RotatedWidth(int w,int h,int angle){
+        if(angle%180==0)return w;if(angle%90==0)return h;
+        double r=angle*Math.PI/180;return Math.Max(1,(int)Math.Ceiling(w*Math.Abs(Math.Cos(r))+h*Math.Abs(Math.Sin(r))-1e-8));
+    }
+    public int OutW {get{return RotatedWidth(Width,Height,Rotation);}}
+    public int OutH {get{return RotatedWidth(Height,Width,Rotation);}}
     public string Transform {
         get{return "crop="+Width+":"+Height+":"+X+":"+Y+":exact=1"+
-           (Rotation==90?",transpose=clock":Rotation==180?",hflip,vflip":Rotation==270?",transpose=cclock":"")+
-           (Mirror?",hflip":"");}
+           (Rotation==90?",transpose=clock":Rotation==180?",hflip,vflip":Rotation==270?",transpose=cclock":Rotation!=0?",rotate="+Rotation+"*PI/180:ow="+OutW+":oh="+OutH+":c=black":"")+
+           (Mirror?",hflip":"")+(MirrorVertical?",vflip":"");}
     }
     public void Validate(){
         if(!(W>0&&H>0&&W<=65535&&H<=65535&&Start>=0&&Length>0&&Original>0&&Length<864000&&
               (Photo||Start+Length<=Original+.01)&&Rate>=.25&&Rate<=8&&Fps>0&&Fps<=1000&&
               Left>=0&&Right<=1&&Right>Left&&Top>=0&&Bottom<=1&&Bottom>Top&&
-              Brightness>=-50&&Brightness<=50&&Contrast>=50&&Contrast<=150&&Saturation>=0&&Saturation<=200&&Temperature>=-100&&Temperature<=100&&Sharpness>=0&&Sharpness<=100&&Rotation>=0&&Rotation<360&&Rotation%90==0&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=11&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
+              Brightness>=-50&&Brightness<=50&&Contrast>=50&&Contrast<=150&&Saturation>=0&&Saturation<=200&&Temperature>=-100&&Temperature<=100&&Sharpness>=0&&Sharpness<=100&&Rotation>=0&&Rotation<360&&Volume>=0&&Volume<=2&&Transition>=0&&Transition<=11&&TransitionSeconds>=.1&&TransitionSeconds<=3))throw new InvalidDataException("项目中的片段参数无效");
     }
 }
 public sealed class Caption {
@@ -782,7 +786,7 @@ static class Engine {
             var a=outClips.LastOrDefault();
             if(a!=null&&!a.Photo&&!a.Gif&&!c.Gif&&!c.Photo&&!c.Reverse&&!a.Reverse&&a.Transition==0&&
                 a.FileName==c.FileName&&Math.Abs(a.Start+a.Length-c.Start)<.0000005&&
-                a.Rate==c.Rate&&a.Detached==c.Detached&&a.Volume==c.Volume&&a.Rotation==c.Rotation&&a.Mirror==c.Mirror&&
+                a.Rate==c.Rate&&a.Detached==c.Detached&&a.Volume==c.Volume&&a.Rotation==c.Rotation&&a.Mirror==c.Mirror&&a.MirrorVertical==c.MirrorVertical&&
                 a.Left==c.Left&&a.Top==c.Top&&a.Right==c.Right&&a.Bottom==c.Bottom&&a.SameColor(c)){
                 a.Length=c.Start+c.Length-a.Start;
                 if(a.Start==0&&Math.Abs(a.Length-a.Original)<.0000005)a.Length=a.Original;
@@ -1569,11 +1573,10 @@ sealed class Studio {
       <DockPanel><TextBlock Style='{StaticResource hint}'>变速</TextBlock><CheckBox x:Name='all' DockPanel.Dock='Right'>全片</CheckBox><ComboBox x:Name='rate'/></DockPanel>
       <DockPanel><TextBlock x:Name='volText' Style='{StaticResource hint}' Width='94'>音量 100%</TextBlock>
        <Slider x:Name='volume' Minimum='0' Maximum='200' TickFrequency='5' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
-      <UniformGrid Columns='3'><Button x:Name='reverse'>倒放</Button><Button x:Name='rotate'>旋转</Button><Button x:Name='mirror'>镜像</Button></UniformGrid>
-      <Button x:Name='crop'>自由裁剪</Button>
-      <DockPanel LastChildFill='True'><Button x:Name='confirmGeometry' DockPanel.Dock='Right' ToolTip='完成画面调整' Width='34' Padding='2,4'>✓</Button><Button x:Name='uncrop' DockPanel.Dock='Left' Padding='6,4'>还原</Button><CheckBox x:Name='allGeometry' VerticalAlignment='Center' FontSize='12'>应用到全片</CheckBox></DockPanel>
-      <DockPanel><Button DockPanel.Dock='Right' x:Name='trim' Padding='10,6'>截取</Button>
-       <UniformGrid Columns='2'><TextBox x:Name='start' ToolTip='起点（原片秒数）'/><TextBox x:Name='length' ToolTip='时长（变速后秒数）'/></UniformGrid></DockPanel>
+      <UniformGrid Columns='2'><Button x:Name='reverse'>倒放</Button><Button x:Name='uncrop'>画面还原</Button></UniformGrid>
+      <DockPanel LastChildFill='True'><Button x:Name='confirmGeometry' DockPanel.Dock='Right' ToolTip='完成画面调整' Width='34' Padding='2,4'>✓</Button><UniformGrid Columns='2'><Button x:Name='crop'>自由裁剪</Button><Button x:Name='rotate'>旋转</Button></UniformGrid></DockPanel>
+      <WrapPanel Margin='2,2,0,4'><CheckBox x:Name='mirror' Margin='2,2,5,2' FontSize='12'>水平镜像</CheckBox><CheckBox x:Name='mirrorVertical' Margin='2,2,5,2' FontSize='12'>垂直镜像</CheckBox><CheckBox x:Name='allGeometry' Margin='2,2,0,2' FontSize='12'>应用到全片</CheckBox></WrapPanel>
+      <DockPanel x:Name='photoDurationRow' Visibility='Collapsed'><Button DockPanel.Dock='Right' x:Name='photoDuration' Padding='10,6'>时长</Button><TextBox x:Name='photoLength' ToolTip='图片时长（秒）'/></DockPanel>
       <Separator Margin='5,8,5,0' Background='#363947'/>
       <TextBlock Style='{StaticResource head}'>调色（当前片段）</TextBlock>
       <DockPanel><TextBlock x:Name='brightText' Style='{StaticResource hint}' Width='94' Margin='5,5,4,3'>亮度 0</TextBlock><Slider x:Name='bright' Minimum='-50' Maximum='50' TickFrequency='1' IsSnapToTickEnabled='True' VerticalAlignment='Center'/></DockPanel>
@@ -1755,17 +1758,19 @@ sealed class Studio {
         Check("separate").Click+=(s,e)=>UpdateEstimate();
         C("times").AddHandler(TextBox.TextChangedEvent,new TextChangedEventHandler((s,e)=>UpdateEstimate()));
         Check("forever").Click+=(s,e)=>dirty=true;
-        Bind("help",()=>MessageBox.Show(win,"拖入素材或按 Ctrl + I 导入。双击素材可再次添加。选中时间轴后拖动定位，长按拖动或按住 Shift 拖动排序。\n\n空格播放，方向键逐帧，S 分割，Delete 删除，Ctrl + D 复制，Ctrl + Z / Y 撤销和重做。F11 切换大预览。\n\n时间轴可用双指或 Ctrl + 滚轮缩放。点 ＋ 添加封面、字幕或画中画。字幕和重叠按成片时间定位，可用鼠标拖动、滚轮调大小。音量为 0 时关闭该片段原声。\n\n自由裁剪时拖四边或四角，拖中央移动，滚轮缩放。截取框依次填写原片起点和变速后时长，单位秒。\n\n项目保存编辑参数和本地路径。混剪按第一段确定画布。GIF 仅改循环时保留原始尺寸和自动帧率。\n\n批量转换可单独选择要转换的文件。","使用说明"));
+        Bind("help",()=>MessageBox.Show(win,"拖入素材或按 Ctrl + I 导入。双击素材可再次添加。选中时间轴后拖动定位，长按拖动或按住 Shift 拖动排序。\n\n空格播放，方向键逐帧，S 分割，Delete 删除，Ctrl + D 复制，Ctrl + Z / Y 撤销和重做。F11 切换大预览。\n\n时间轴可用双指或 Ctrl + 滚轮缩放。点 ＋ 添加封面、字幕或画中画。字幕和重叠按成片时间定位，可用鼠标拖动、滚轮调大小。音量为 0 时关闭该片段原声。\n\n自由裁剪时拖四边或四角，拖中央移动，滚轮缩放。视频片段通过分割与删除调整范围；图片可单独设置时长。\n\n项目保存编辑参数和本地路径。混剪按第一段确定画布。GIF 仅改循环时保留原始尺寸和自动帧率。\n\n批量转换可单独选择要转换的文件。","使用说明"));
         Bind("fresh",()=>{if(Confirm()){Reset(new Project(),null);}});
         Bind("open",Open);Bind("save",()=>Save());Bind("import",Import);Bind("add",AddMenu);
         Bind("append",AppendSelected);Bind("batch",Batch);Bind("cancel",()=>job?.Cancel());
         Bind("play",Toggle);Bind("prev",()=>Step(-1));Bind("next",()=>Step(1));
         Bind("undo",()=>Restore(undo,redo));Bind("redo",()=>Restore(redo,undo));
         Bind("split",Split);Bind("detach",Detach);
-        Bind("copy",Copy);Bind("delete",Delete);Bind("trim",Trim);Bind("frame",Snapshot);Bind("export",Export);
+        Bind("copy",Copy);Bind("delete",Delete);Bind("photoDuration",PhotoDuration);Bind("frame",Snapshot);Bind("export",Export);
         Bind("reverse",()=>Edit(c=>c.Reverse=!c.Reverse));
-        Bind("rotate",()=>Edit(c=>c.Rotation=(c.Rotation+90)%360));Bind("mirror",()=>Edit(c=>c.Mirror=!c.Mirror));
-        Bind("uncrop",()=>Edit(c=>{c.Left=c.Top=0;c.Right=c.Bottom=1;c.Rotation=0;c.Mirror=false;}));
+        Bind("rotate",RotateMenu);
+        Check("mirror").Click+=(s,e)=>{if(!updating)Edit(c=>c.Mirror=Check("mirror").IsChecked==true);};
+        Check("mirrorVertical").Click+=(s,e)=>{if(!updating)Edit(c=>c.MirrorVertical=Check("mirrorVertical").IsChecked==true);};
+        Bind("uncrop",()=>Edit(c=>{c.Left=c.Top=0;c.Right=c.Bottom=1;c.Rotation=0;c.Mirror=c.MirrorVertical=false;}));
         Bind("crop",()=>{Pause();cropping=!cropping;LayoutImage();});
         Bind("confirmGeometry",()=>ConfirmVisualScope(false));
         Bind("confirmColor",()=>ConfirmVisualScope(true));
@@ -1865,6 +1870,16 @@ sealed class Studio {
     static double Number(TextBox field){
         double d;if(!double.TryParse(field.Text,NumberStyles.Float,Engine.Inv,out d)||double.IsNaN(d)||double.IsInfinity(d))throw new IOException("请填写有效秒数");
         return d;
+    }
+    void RotateMenu(){
+        if(Active==null)return;Pause();var menu=new ContextMenu{PlacementTarget=B("rotate"),Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom};
+        foreach(int a in new[]{0,90,180,270}){int angle=a;MenuAction(menu,angle==0?"不旋转":angle+"°",()=>{cropping=false;Edit(c=>c.Rotation=angle);});}
+        MenuAction(menu,"自定义",()=>{
+            if(Active==null)return;var pane=new StackPanel{Margin=new Thickness(18)};
+            pane.Children.Add(new TextBlock{Text="旋转角度（°，顺时针为正）",Margin=new Thickness(0,0,0,6)});
+            var box=new TextBox{Text=Active.Rotation.ToString(Engine.Inv)};pane.Children.Add(box);
+            Dialog("自定义旋转",pane,()=>{int a;if(!int.TryParse(box.Text,NumberStyles.Integer,Engine.Inv,out a))throw new IOException("请输入整数角度");cropping=false;Edit(c=>c.Rotation=(a%360+360)%360);},null,"应用").ShowDialog();
+        });menu.IsOpen=true;
     }
     void MenuAction(ContextMenu menu,string name,Action click){
         var item=new MenuItem{Header=name};item.Click+=(s,e)=>Guard(click);menu.Items.Add(item);
@@ -2793,13 +2808,11 @@ sealed class Studio {
         project.Clips.Insert(current+1,right);
         Refresh(current+1,0);
     }
-    void Trim(){
-        if(Active==null)return;
-        double a,b;
-        if(!double.TryParse(Get<TextBox>("start").Text,NumberStyles.Float,Engine.Inv,out a)||
-           !double.TryParse(Get<TextBox>("length").Text,NumberStyles.Float,Engine.Inv,out b)||
-           !(a>=0&&b>=.01&&b<86400&&(Active.Photo||a+b*Active.Rate<=Active.Original+.002)))throw new IOException("请检查起点和时长（秒）");
-        Remember();Active.Start=Active.Photo?0:a;Active.Length=Active.Photo?b*Active.Rate:Math.Min(Active.Original-a,b*Active.Rate);Refresh(current,0);
+    void PhotoDuration(){
+        if(Active==null||!Active.Photo)return;
+        double seconds;
+        if(!double.TryParse(Get<TextBox>("photoLength").Text,NumberStyles.Float,Engine.Inv,out seconds)||!(seconds>=.01&&seconds<86400))throw new IOException("请输入有效图片时长（秒）");
+        Remember();Active.Start=0;Active.Length=seconds*Active.Rate;Refresh(current,0);
     }
     void Refresh(int index,double offset){
         if(index!=current){Check("all").IsChecked=false;ClearVisualScope();}
@@ -2822,17 +2835,20 @@ sealed class Studio {
         S("gain").Value=project.Gain*100;T("gainText").Text="音量 "+S("gain").Value+"%";
         Get<StackPanel>("empty").Visibility=has?Visibility.Collapsed:Visibility.Visible;
         B("undo").IsEnabled=undo.Count>0;B("redo").IsEnabled=redo.Count>0;
-        foreach(string n in "copy delete split play prev next rotate mirror trim uncrop crop save".Split(' '))B(n).IsEnabled=has;
+        foreach(string n in "copy delete split play prev next rotate uncrop crop save".Split(' '))B(n).IsEnabled=has;
+        Check("mirror").IsEnabled=Check("mirrorVertical").IsEnabled=has;
+        Check("mirror").IsChecked=has&&c.Mirror;Check("mirrorVertical").IsChecked=has&&c.MirrorVertical;
+        B("rotate").Content=has&&c.Rotation!=0?"旋转 "+c.Rotation+"°":"旋转";
         B("export").IsEnabled=B("frame").IsEnabled=has&&job==null;
         B("reverse").IsEnabled=has&&!c.Photo;S("volume").IsEnabled=has&&c.Audio&&!c.Detached;
         B("detach").IsEnabled=has&&c.Audio&&!c.Detached&&job==null;
         B("captions").IsEnabled=B("pip").IsEnabled=B("poster").IsEnabled=has&&job==null;
         S("temp").Value=has?c.Temperature:0;S("temp").IsEnabled=has;T("tempText").Text="色温 "+S("temp").Value;
-        B("reverse").Content=has&&c.Reverse?"正放":"倒放";B("trim").Content=has&&c.Photo?"时长":"截取";
+        B("reverse").Content=has&&c.Reverse?"正放":"倒放";
         S("volume").Value=has?c.Volume*100:100;T("volText").Text="音量 "+S("volume").Value+"%";
         C("rate").IsEnabled=has;C("rate").SelectedIndex=has?Array.IndexOf(Rates,c.Rate):4;
-        var start=Get<TextBox>("start");start.IsEnabled=has&&!c.Photo;start.Text=has?Short(c.Start):"";
-        Get<TextBox>("length").Text=has?Short(c.Duration):"";
+        Get<DockPanel>("photoDurationRow").Visibility=has&&c.Photo?Visibility.Visible:Visibility.Collapsed;
+        Get<TextBox>("photoLength").Text=has&&c.Photo?Short(c.Duration):"";
         updating=false;UpdateEstimate();
     }
     Rectangle cursor,dropLine;
@@ -3081,7 +3097,7 @@ sealed class Studio {
         }else{
             media.Clip=new RectangleGeometry(new Rect(c.X,c.Y,c.Width,c.Height));
             m.Translate(-c.X-c.Width*.5,-c.Y-c.Height*.5);m.Rotate(c.Rotation);
-            if(c.Mirror)m.Scale(-1,1);
+            m.Scale(c.Mirror?-1:1,c.MirrorVertical?-1:1);
         }
         m.Scale(scale,scale);m.Translate(midX,midY);media.RenderTransform=new MatrixTransform(m);
         guides.Children.Clear();if(cropping)Guides();Display();

@@ -145,7 +145,7 @@ final class MusicPreviewSync {
 - 调色新增锐度（0–100）；Android 13+ 使用 GPU 预览，较旧设备仅在导出应用锐度。片段交界可选淡黑、淡白、闪白，独立时长，保持音视频总时长。
 
 - 点主页标题查看使用说明。剪辑窗口中点加号即可从已添加的素材或相册多选，并在播放头附近插入。
-- 视频、GIF 和静态图片共用一条时间轴。图片默认 3 秒，可以修改时长。各片段支持分割、截取、复制、调序、删除和撤销。原声音量可调至 0。
+- 视频、GIF 和静态图片共用一条时间轴。图片默认 3 秒，可以修改时长。各片段支持分割、复制、调序、删除和撤销。原声音量可调至 0。
 - 输出 MP4 或 GIF。变速默认作用于光标下的片段，可选全片。画面、调色作用于全片。自定义裁剪可拖动四边、四角、移动选框或双指缩放。倒放片段的原声仅在导出时倒放，预览时静音。图片和 GIF 在原声音轨上保留等长静音。
 - 只调整 GIF 播放或重复时，保持自动帧率，选择原始或智能分辨率可直接复用原始色表、压缩图像块和帧延时。重新编码时使用逐帧色表和透明索引。
 - 底部工具栏可左右滑动。拖动时间轴定位，长按片段后拖动排序。分割和撤销排在最前。横屏可并排预览与操作。支持全屏预览和逐帧定位。
@@ -194,7 +194,7 @@ JPEG、PNG、BMP、GIF、H.264/H.265/AV1 MP4、WebP 有损/无损、MP3、M4A、
 
 ### 视频与音频
 
-原有截取、变速、分割、删除、撤销/重做、旋转、裁切、镜像、亮度/对比度/饱和度、片段倒放和 GIF 循环均保留。新增：
+原有变速、分割、删除、撤销/重做、旋转、裁切、镜像、亮度/对比度/饱和度、片段倒放和 GIF 循环均保留。新增：
 
 - 视频剪辑、多视频拼接导出 MP4；GIF 转 MP4 可配乐。
 - 原声 / 音乐独立 0–200% 音量，0% 静音。
@@ -897,9 +897,7 @@ final class AnimationEdits {
     }
 
     private static int normalizeRotation(int value) {
-        int normalized = ((value % 360) + 360) % 360;
-        int quarterTurns = Math.round(normalized / 90f) & 3;
-        return quarterTurns * 90;
+        return ((value % 360) + 360) % 360;
     }
 
     private static int clamp(int value, int min, int max) {
@@ -3933,12 +3931,18 @@ final class FrameEditor {
         CropBox box=CropBox.resolve(width,height,edits);
         width=Math.max(1,(int)Math.round(width*box.width()));
         height=Math.max(1,(int)Math.round(height*box.height()));
-        if (edits.rotationDegrees == 90 || edits.rotationDegrees == 270) {
-            int swap = width;
-            width = height;
-            height = swap;
-        }
-        return new int[]{width, height};
+        return rotatedSize(width,height,edits.rotationDegrees);
+    }
+
+    static int[] rotatedSize(int width,int height,int angle){
+        return new int[]{Math.max(1,(int)Math.ceil(rotatedWidth(width,height,angle)-1e-8)),
+                Math.max(1,(int)Math.ceil(rotatedWidth(height,width,angle)-1e-8))};
+    }
+    static double rotatedWidth(double width,double height,int angle){
+        if(angle%180==0)return width;
+        if(angle%90==0)return height;
+        double rad=Math.toRadians(angle);
+        return width*Math.abs(Math.cos(rad))+height*Math.abs(Math.sin(rad));
     }
 
     /**
@@ -3963,6 +3967,10 @@ final class FrameEditor {
         double cropWidth = sourceW*box.width(),cropHeight = sourceH*box.height();
         double scale = Math.min(1.0,
                 Math.max(preWidth / cropWidth, preHeight / cropHeight));
+        if(edits.rotationDegrees%90!=0){
+            double rw=rotatedWidth(cropWidth,cropHeight,edits.rotationDegrees),rh=rotatedWidth(cropHeight,cropWidth,edits.rotationDegrees);
+            scale=Math.min(1.0,Math.max(outputWidth/rw,outputHeight/rh));
+        }
         int width = Math.max(1, Math.min(4096, (int) Math.ceil(sourceW * scale)));
         int height = Math.max(1, Math.min(4096, (int) Math.ceil(sourceH * scale)));
         return new int[]{width, height};
@@ -4021,7 +4029,11 @@ final class FrameEditor {
         }
         float drawWidth = preWidth;
         float drawHeight = preHeight;
-        if (edits.cropAspect() <= 0.0) {
+        if(edits.rotationDegrees%90!=0){
+            double cw=Math.max(1f,cropRight-cropLeft),ch=Math.max(1f,cropBottom-cropTop);
+            double scale=Math.min(targetWidth/rotatedWidth(cw,ch,edits.rotationDegrees),targetHeight/rotatedWidth(ch,cw,edits.rotationDegrees));
+            drawWidth=(float)(cw*scale);drawHeight=(float)(ch*scale);
+        }else if (edits.cropAspect() <= 0.0) {
             float scale = Math.min(
                     preWidth / Math.max(1f, cropRight - cropLeft),
                     preHeight / Math.max(1f, cropBottom - cropTop));
@@ -4692,7 +4704,7 @@ public class MainActivity extends Activity {
             "不裁切", "1:1", "4:3", "3:4", "16:9", "9:16", "自定义"
     };
     private static final String[] EDIT_ROTATION_OPTIONS = {
-            "不旋转", "顺时针 90°", "旋转 180°", "顺时针 270°"
+            "不旋转", "90°", "180°", "270°", "自定义"
     };
 
     private static final int PRIMARY = 0xFF5757D9;
@@ -5851,6 +5863,7 @@ public class MainActivity extends Activity {
         final LinearLayout tools=new LinearLayout(MainActivity.this);
         final LinearLayout inspector=new LinearLayout(MainActivity.this);
         final LinearLayout geometryActions=horizontalRow(),colorActions=horizontalRow();
+        final LinearLayout geometryMirrors=new LinearLayout(MainActivity.this),geometryScopeRow=new LinearLayout(MainActivity.this);
         final LinearLayout body=column(),stage=column(),controls=column();
         int panel=-1;
         final Spinner crop=darkSpinner(EDIT_CROP_OPTIONS),rotation=darkSpinner(EDIT_ROTATION_OPTIONS);
@@ -5868,9 +5881,18 @@ public class MainActivity extends Activity {
         boolean wholeSpeed,updating,expanded,visualGesture;
         AnimationEdits lastVisual=initial;
         CropBox manualCrop=initial.customCrop;
+        int customAngle=initial.rotationDegrees;
+        boolean rotationMode=initial.rotationDegrees%90!=0;
+        int rotationChoice(int angle){return angle%90==0?angle/90:4;}
+        boolean rotating(){return index>=0&&!loading&&!closed&&panel==1&&rotation.getSelectedItemPosition()==4&&!expanded&&!choosingCover&&!editingInset;}
+        void syncRotationLabel(){
+            boolean custom=rotation.getSelectedItemPosition()==4;
+            rotation.setContentDescription(custom?"自定义旋转 "+customAngle+"°，双指旋转预览":"旋转画面");
+            View selected=rotation.getSelectedView();if(custom&&selected instanceof TextView)((TextView)selected).setText("自定义 "+customAngle+"°");
+        }
         final Button localSpeed=actionButton("当前片段",false,()->speedScope(false));
         final Button allSpeed=actionButton("全片",false,()->speedScope(true));
-        final Button resetCrop=actionButton("复位",false,()->{manualCrop=CropBox.FULL;visual(false);});
+        final Button resetCrop=actionButton("复位",false,()->{player.cropOverlay().resetViewport();manualCrop=CropBox.FULL;visual(false);});
         final android.widget.ImageButton expandButton=transportButton("全屏预览",Kind.EXPAND,this::expand);
         Future<?> probeJob;
 
@@ -5990,7 +6012,7 @@ public class MainActivity extends Activity {
                     option("字幕",Kind.CAPTIONS,this::captionOptions),option("重叠",Kind.OVERLAY,this::insetMenu),
                     option("音视频分离",Kind.DETACH,this::detachAudio),option("声音",Kind.SOUND,()->{pause();showAudioSettings();}),flip,
                     option("上一帧",Kind.PREV,()->step(-1)),option("下一帧",Kind.NEXT,()->step(1)),
-                    option("截取",Kind.TRIM,this::trim),option("重置",Kind.RESET,this::reset)};
+                    option("重置",Kind.RESET,this::reset)};
             tools.setGravity(Gravity.CENTER_VERTICAL);
             tools.setPadding(dp(4),0,dp(4),0);
             for(Button button:ordered)tools.addView(button,new LinearLayout.LayoutParams(dp(56),dp(52)));
@@ -6010,16 +6032,15 @@ public class MainActivity extends Activity {
             scroll.addView(content);
             inspector.setBackgroundColor(0xFF24252E);
             inspector.setOrientation(LinearLayout.VERTICAL);
-            inspector.setPadding(dp(9),dp(3),dp(9),dp(3));
+            inspector.setPadding(dp(9),dp(3),dp(9),dp(8));
             inspector.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-            LinearLayout footer=horizontalRow();footer.setGravity(Gravity.CENTER_VERTICAL);
-            footer.addView(geometryActions,new LinearLayout.LayoutParams(0,dp(36),1));
-            footer.addView(colorActions,new LinearLayout.LayoutParams(0,dp(36),1));
+            LinearLayout footer=horizontalRow();footer.setPadding(0,0,0,0);footer.setGravity(Gravity.CENTER_VERTICAL);
+            footer.addView(colorActions,new LinearLayout.LayoutParams(0,dp(38),1));
             // Weighted space also keeps the speed-panel confirmation at the right edge.
             View spacer=new View(MainActivity.this);spacer.setTag("speedFooterSpace");
-            footer.addView(spacer,new LinearLayout.LayoutParams(0,dp(36),1));
-            footer.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(44),dp(36)));
-            inspector.addView(footer,new LinearLayout.LayoutParams(-1,dp(36)));
+            footer.addView(spacer,new LinearLayout.LayoutParams(0,dp(38),1));
+            footer.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(44),dp(38)));
+            inspector.addView(footer,new LinearLayout.LayoutParams(-1,dp(38)));
             inspector.setVisibility(View.GONE);controls.addView(inspector,new LinearLayout.LayoutParams(-1,dp(172)));
             controls.addView(rail,new LinearLayout.LayoutParams(-1,dp(68)));
         }
@@ -6041,7 +6062,7 @@ public class MainActivity extends Activity {
                 panels[i].setSelected(i==panel);
                 pages[i].setVisibility(i==panel?View.VISIBLE:View.GONE);
             }
-            geometryActions.setVisibility(panel==1?View.VISIBLE:View.GONE);
+            inspector.getChildAt(1).setVisibility(panel==1?View.GONE:View.VISIBLE);
             colorActions.setVisibility(panel==2?View.VISIBLE:View.GONE);
             inspector.findViewWithTag("speedFooterSpace").setVisibility(panel==0?View.VISIBLE:View.GONE);
             ((ScrollView)inspector.getChildAt(0)).scrollTo(0,0);
@@ -6077,7 +6098,15 @@ public class MainActivity extends Activity {
                 b.getLayoutParams().width="音视频分离".contentEquals(b.getText())?dp(80):buttonWidth;
             }
             int reserve=landscape?dp(58):dp(168);
-            inspector.getLayoutParams().height=Math.min(dp(panel==1?122:panel==2?216:180),
+            boolean wrapScope=space<dp(315)||metrics.scaledDensity>metrics.density*1.2f;
+            if(allGeometry.getParent()!=null&&(wrapScope!=(allGeometry.getParent()==geometryScopeRow))){
+                ((ViewGroup)allGeometry.getParent()).removeView(allGeometry);
+                if(wrapScope)geometryScopeRow.addView(allGeometry,new LinearLayout.LayoutParams(-2,dp(39)));
+                else geometryMirrors.addView(allGeometry,new LinearLayout.LayoutParams(0,dp(39),1.17f));
+            }
+            geometryScopeRow.setVisibility(wrapScope?View.VISIBLE:View.GONE);
+            int geometryHeight=90+(wrapScope?39:0)+(crop.getSelectedItemPosition()==AnimationEdits.CROP_CUSTOM?30:0);
+            inspector.getLayoutParams().height=Math.min(dp(panel==1?geometryHeight:panel==2?216:191),
                     Math.max(dp(78),height-track-bar-reserve));
             body.requestLayout();
         }
@@ -6087,7 +6116,37 @@ public class MainActivity extends Activity {
             body.addView(stage,new LinearLayout.LayoutParams(-1,0,1));
             body.addView(controls,matchWrap());
             player.setContentDescription("剪辑预览");bind(player,this::playPause);
-            FrameLayout preview=new FrameLayout(MainActivity.this);
+            FrameLayout preview=new FrameLayout(MainActivity.this){
+                boolean turning;int firstId,secondId;double previous,angle;
+                double direction(MotionEvent e,int a,int b){return Math.toDegrees(Math.atan2(e.getY(b)-e.getY(a),e.getX(b)-e.getX(a)));}
+                @Override public boolean onInterceptTouchEvent(MotionEvent e){
+                    if(e.getActionMasked()==MotionEvent.ACTION_DOWN)turning=false;
+                    if(rotating()&&rotationMode&&e.getActionMasked()==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2){
+                        firstId=e.getPointerId(0);secondId=e.getPointerId(1);previous=direction(e,0,1);angle=customAngle;
+                        pause();rotationMode=true;visualGesture=false;turning=true;previewVisual(settings());return true;
+                    }
+                    return turning||super.onInterceptTouchEvent(e);
+                }
+                @Override public boolean dispatchTouchEvent(MotionEvent e){
+                    // Crop handles request disallow-intercept for their own drag. A second finger
+                    // in custom-rotation mode must still be allowed to start rotation.
+                    if(rotating()&&rotationMode&&e.getActionMasked()==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2)requestDisallowInterceptTouchEvent(false);
+                    return super.dispatchTouchEvent(e);
+                }
+                @Override public boolean onTouchEvent(MotionEvent e){
+                    if(!turning)return super.onTouchEvent(e);
+                    int action=e.getActionMasked(),a=e.findPointerIndex(firstId),b=e.findPointerIndex(secondId);
+                    if(action==MotionEvent.ACTION_MOVE&&a>=0&&b>=0){
+                        double now=direction(e,a,b);angle+=(now-previous+540)%360-180;previous=now;
+                        int next=((int)Math.round(angle)%360+360)%360;
+                        if(next!=customAngle){customAngle=next;syncRotationLabel();visual(true);}
+                    }else if(action==MotionEvent.ACTION_POINTER_UP&&(e.getPointerId(e.getActionIndex())==firstId||e.getPointerId(e.getActionIndex())==secondId)){
+                        // Stop until all fingers lift; no accidental drag or play toggle.
+                        firstId=secondId=-1;visualGesture=false;
+                    }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){turning=false;visualGesture=false;}
+                    return true;
+                }
+            };
             preview.addView(player,new FrameLayout.LayoutParams(-1,-1));
             preview.addView(insetLayer,new FrameLayout.LayoutParams(-1,-1));
             subtitles.pause=this::pause;
@@ -6586,43 +6645,56 @@ public class MainActivity extends Activity {
                 }
                 public void onStopTrackingTouch(SeekBar b){visualGesture=false;}
             });
-            line.addView(bar,new LinearLayout.LayoutParams(0,dp(34),1));pages[2].addView(line,matchWrap());
+            line.addView(bar,new LinearLayout.LayoutParams(0,dp(33),1));pages[2].addView(line,matchWrap());
         }
         void setupVisuals(){
             updating=true;
-            crop.setSelection(initial.cropMode);rotation.setSelection(initial.rotationDegrees/90);
-            LinearLayout choices=new LinearLayout(MainActivity.this);
-            choices.addView(crop,new LinearLayout.LayoutParams(0,dp(40),1));
-            choices.addView(rotation,new LinearLayout.LayoutParams(0,dp(40),1));
+            crop.setSelection(initial.cropMode);rotation.setSelection(rotationChoice(initial.rotationDegrees));
+            LinearLayout choices=new LinearLayout(MainActivity.this);choices.setGravity(Gravity.CENTER_VERTICAL);
+            choices.addView(crop,new LinearLayout.LayoutParams(0,dp(36),1));
+            choices.addView(rotation,new LinearLayout.LayoutParams(0,dp(36),1));
+            choices.addView(transportButton("完成画面调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(44),dp(36)));
             pages[1].addView(choices,matchWrap());
             crop.setContentDescription("裁剪画面");rotation.setContentDescription("旋转画面");
             mirrorX.setText("水平镜像");mirrorY.setText("垂直镜像");
             mirrorX.setTextSize(13);mirrorY.setTextSize(13);
             mirrorX.setChecked(initial.flipHorizontal);mirrorY.setChecked(initial.flipVertical);
-            LinearLayout mirrors=new LinearLayout(MainActivity.this);
-            mirrors.addView(mirrorX,new LinearLayout.LayoutParams(0,dp(38),1));
-            mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(38),1));
-            pages[1].addView(mirrors,matchWrap());
-            allGeometry.setText("应用到全片");allGeometry.setTextSize(13);
+            LinearLayout mirrors=geometryMirrors;mirrors.setGravity(Gravity.CENTER_VERTICAL);
+            allGeometry.setText("应用到全片");allGeometry.setTextSize(12);
             allGeometry.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
-            geometryActions.setGravity(Gravity.CENTER_VERTICAL);
+            for(CheckBox b:new CheckBox[]{mirrorX,mirrorY,allGeometry}){b.setPadding(0,0,0,0);b.setMinWidth(0);b.setMinimumWidth(0);b.setTextSize(12);b.setMaxLines(2);b.setGravity(Gravity.CENTER_VERTICAL);}
+            mirrors.addView(mirrorX,new LinearLayout.LayoutParams(0,dp(39),1));
+            mirrors.addView(mirrorY,new LinearLayout.LayoutParams(0,dp(39),1));
+            mirrors.addView(allGeometry,new LinearLayout.LayoutParams(0,dp(39),1.17f));
+            pages[1].addView(mirrors,matchWrap());
+            geometryScopeRow.setGravity(Gravity.CENTER_VERTICAL);geometryScopeRow.setVisibility(View.GONE);pages[1].addView(geometryScopeRow,matchWrap());
+            geometryActions.setPadding(0,0,0,0);geometryActions.setGravity(Gravity.CENTER_VERTICAL);
             resetCrop.setText("裁剪复位");resetCrop.setBackground(touch(0xFF353642,10));
-            geometryActions.addView(resetCrop,new LinearLayout.LayoutParams(dp(76),dp(34)));
-            LinearLayout.LayoutParams geometryScope=new LinearLayout.LayoutParams(-2,dp(36));geometryScope.setMarginStart(dp(8));
-            geometryActions.addView(allGeometry,geometryScope);
+            geometryActions.addView(resetCrop,new LinearLayout.LayoutParams(dp(76),dp(30)));
+            pages[1].addView(geometryActions,matchWrap());
+            crop.setOnTouchListener((v,e)->{if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&rotationMode){rotationMode=false;previewVisual(settings());}return false;});
+            rotation.setOnTouchListener((v,e)->{if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&rotation.getSelectedItemPosition()==4){rotationMode=true;previewVisual(settings());}return false;});
             colorBar(brightness,"亮度",100,initial.brightness+50,-50);
             colorBar(contrast,"对比度",100,initial.contrast-50,50);
             colorBar(saturation,"饱和度",200,initial.saturation,0);
             colorBar(temperature,"色温",200,initial.temperature+100,-100);
             colorBar(sharpness,"锐化",100,initial.sharpness,0);
-            colorActions.setGravity(Gravity.CENTER_VERTICAL);
+            colorActions.setPadding(0,0,0,0);colorActions.setGravity(Gravity.CENTER_VERTICAL);
             colorActions.addView(tool("还原",this::neutral),new LinearLayout.LayoutParams(dp(60),dp(34)));
             allColor.setText("应用到全片");allColor.setTextSize(13);
             allColor.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
             LinearLayout.LayoutParams scopeParams=new LinearLayout.LayoutParams(-2,dp(36));scopeParams.setMarginStart(dp(8));
             colorActions.addView(allColor,scopeParams);
             AdapterView.OnItemSelectedListener listener=new AdapterView.OnItemSelectedListener(){
-                @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){visual(false);}
+                @Override public void onItemSelected(AdapterView<?> parent,View v,int p,long id){
+                    if(updating)return;
+                    if(parent==rotation){
+                        if(p==4){if(!rotationMode){customAngle=lastVisual.rotationDegrees;rotationMode=true;if(panel==1)toast("双指旋转预览画面");}}
+                        else{customAngle=p*90;rotationMode=false;}
+                        syncRotationLabel();
+                    }else if(parent==crop){rotationMode=p!=AnimationEdits.CROP_CUSTOM&&rotation.getSelectedItemPosition()==4;}
+                    visual(false);if(panel==1)sizeEditor();
+                }
                 @Override public void onNothingSelected(AdapterView<?> parent){}
             };
             crop.setOnItemSelectedListener(listener);rotation.setOnItemSelectedListener(listener);
@@ -6632,7 +6704,7 @@ public class MainActivity extends Activity {
             updating=false;visual(false);
         }
         AnimationEdits settings(){
-            return new AnimationEdits(crop.getSelectedItemPosition(),rotation.getSelectedItemPosition()*90,
+            return new AnimationEdits(crop.getSelectedItemPosition(),rotation.getSelectedItemPosition()==4?customAngle:rotation.getSelectedItemPosition()*90,
                     mirrorX.isChecked(),mirrorY.isChecked(),brightness.getProgress()-50,contrast.getProgress()+50,
                     saturation.getProgress(),manualCrop,sharpness.getProgress(),temperature.getProgress()-100);
         }
@@ -6651,15 +6723,16 @@ public class MainActivity extends Activity {
         }
         void previewVisual(AnimationEdits next){
             boolean custom=next.cropMode==AnimationEdits.CROP_CUSTOM;
-            resetCrop.setVisibility(custom?View.VISIBLE:View.GONE);
-            player.applyVisualEdits(next,custom&&panel==1&&!expanded);
+            geometryActions.setVisibility(custom?View.VISIBLE:View.GONE);
+            boolean cropEditing=custom&&panel==1&&!expanded&&!rotationMode;
+            player.applyVisualEdits(next,cropEditing);
             updateAspect();
             if(index>=0){
                 subtitles.display(titles,cursor(),outputRatio);
-                if(!editingInset)insetLayer.sync(next.cropMode==AnimationEdits.CROP_CUSTOM&&panel==1&&!expanded?null:inset,
+                if(!editingInset)insetLayer.sync(cropEditing?null:inset,
                         Math.min(cursor(),total()-1),outputRatio,player.isPlaying(),false);
             }
-            subtitles.setVisibility(custom&&panel==1&&!expanded?View.INVISIBLE:View.VISIBLE);
+            subtitles.setVisibility(cropEditing?View.INVISIBLE:View.VISIBLE);
         }
         void applyVisualAll(boolean colors){
             if(index<0||clips.isEmpty())return;
@@ -6674,8 +6747,10 @@ public class MainActivity extends Activity {
             toast(colors?"已应用调色到全片":"已应用画面设置到全片");
         }
         void restoreVisual(AnimationEdits e){
+            player.cropOverlay().resetViewport();
             updating=true;
-            manualCrop=e.customCrop;crop.setSelection(e.cropMode);rotation.setSelection(e.rotationDegrees/90);
+            manualCrop=e.customCrop;customAngle=e.rotationDegrees;rotationMode=e.rotationDegrees%90!=0;
+            crop.setSelection(e.cropMode);rotation.setSelection(rotationChoice(e.rotationDegrees));syncRotationLabel();rotation.post(this::syncRotationLabel);
             mirrorX.setChecked(e.flipHorizontal);mirrorY.setChecked(e.flipVertical);
             brightness.setProgress(e.brightness+50);contrast.setProgress(e.contrast-50);saturation.setProgress(e.saturation);sharpness.setProgress(e.sharpness);temperature.setProgress(e.temperature+100);
             lastVisual=e;updating=false;previewVisual(e);
@@ -7449,28 +7524,6 @@ public class MainActivity extends Activity {
                 duration.dismiss();checkpoint("时长调整");
                 SelectedItem next=item.duplicate();next.window=new ClipWindow(0,length);next.speed=1;
                 clips.set(index,next);rebuild(starts[index]);
-            });
-        }
-        void trim(){
-            if(musicSelected()){toast("请使用分割与删除截取音频片段");return;}
-            pause();
-            SelectedItem item=clips.get(index);
-            long length=item.durationUs();
-            LinearLayout fields=column();fields.setPadding(dp(20),dp(10),dp(20),0);
-            EditText start=numberField("开始", "0",true);
-            EditText end=numberField("结束",java.math.BigDecimal.valueOf(length,6).stripTrailingZeros().toPlainString(),true);
-            fields.addView(text("开始时间（秒）",13,SECONDARY_TEXT,false));fields.addView(start,fieldParams());
-            fields.addView(text("结束时间（秒）",13,SECONDARY_TEXT,false));fields.addView(end,fieldParams());
-            AlertDialog trim=new AlertDialog.Builder(MainActivity.this).setTitle("截取当前片段")
-                    .setView(fields).setNegativeButton("取消",null).setPositiveButton("确定",null).show();
-            trim.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
-                long from=Math.round(parseDouble(start.getText().toString(),-1)*1e6);
-                long to=Math.round(parseDouble(end.getText().toString(),-1)*1e6);
-                if(from<0 || to>length || to-from<10000){toast("请输入片段范围内的起止时间");return;}
-                long a=ClipTime.source(from,item.window.length(),item.speed);
-                long b=ClipTime.source(to,item.window.length(),item.speed);
-                if(b-a<10000){toast("所选范围过短");return;}
-                trim.dismiss();checkpoint("截取调整");clips.set(index,item.slice(a,b));rebuild(starts[index]);
             });
         }
         void editTransition(int i){
@@ -18381,7 +18434,7 @@ final class CropBox {
         return new CropBox(x?1-r:l,y?1-b:t,x?1-l:r,y?1-t:b);
     }
     CropBox display(AnimationEdits e){return rotate(e.rotationDegrees).mirror(e.flipHorizontal,e.flipVertical);}
-    CropBox source(AnimationEdits e){return mirror(e.flipHorizontal,e.flipVertical).rotate(360-e.rotationDegrees);}
+    CropBox source(AnimationEdits e){return mirror(e.flipHorizontal,e.flipVertical).rotate((360-e.rotationDegrees)%360);}
     CropBox move(double dx,double dy){
         double x=clamp(l+dx,0,1-width()),y=clamp(t+dy,0,1-height());
         return new CropBox(x,y,Math.min(1,x+width()),Math.min(1,y+height()));
@@ -18398,6 +18451,17 @@ final class CropBox {
         double w=clamp(width()*factor,minX,1),h=clamp(height()*factor,minY,1);
         double left=clamp(x+(l-x)*w/width(),0,1-w);
         double top=clamp(y+(t-y)*h/height(),0,1-h);
+        return new CropBox(left,top,Math.min(1,left+w),Math.min(1,top+h));
+    }
+    // Fixed viewport: source coordinates change inversely to the image magnification.
+    // Focus values are expressed relative to the fixed viewport (not the source image).
+    CropBox pinch(double factor,double oldX,double oldY,double newX,double newY,double minX,double minY){
+        double lo=Math.max(Math.min(width(),minX)/width(),Math.min(height(),minY)/height());
+        double hi=Math.min(1/width(),1/height());
+        double scale=clamp(1/Math.max(1e-6,factor),lo,hi);
+        double w=Math.min(1,width()*scale),h=Math.min(1,height()*scale);
+        double left=clamp(l+oldX*width()-newX*w,0,1-w);
+        double top=clamp(t+oldY*height()-newY*h,0,1-h);
         return new CropBox(left,top,Math.min(1,left+w),Math.min(1,top+h));
     }
     static CropBox resolve(int w,int h,AnimationEdits e){
@@ -18418,40 +18482,54 @@ import java.util.function.Consumer;
 
 /** The overlay works in the displayed orientation. The stored crop remains source-relative. */
 final class CropOverlay extends View {
-    private final RectF image=new RectF(),box=new RectF();
+    private final RectF base=new RectF(),image=new RectF(),box=new RectF();
+    private final RectF startImage=new RectF(),startBox=new RectF(),beforeBox=new RectF();
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float d;
     private AnimationEdits edits=AnimationEdits.NONE;
     private CropBox rect=CropBox.FULL,initial=rect,before=rect;
     private float x,y,span;
-    private int edges;
-    private boolean pinching;
+    private int edges,firstId=-1,secondId=-1;
+    private boolean pinching,locked,beforeLocked;
     private final GestureDetector taps;
     Consumer<CropBox> changed;
     Runnable begin;
     CropOverlay(Context context){
         super(context);d=getResources().getDisplayMetrics().density;
-        setContentDescription("裁剪框，拖动边角或双指缩放，双击复位");
+        setContentDescription("裁剪框，拖动边角调整范围，双指缩放画面，双击复位");
         setVisibility(GONE);
         taps=new GestureDetector(context,new GestureDetector.SimpleOnGestureListener(){
             @Override public boolean onDown(MotionEvent event){return true;}
-            @Override public boolean onDoubleTap(MotionEvent event){apply(CropBox.FULL);initial=rect;return true;}
+            @Override public boolean onDoubleTap(MotionEvent event){resetViewport();apply(CropBox.FULL);initial=rect;return true;}
         });
     }
-    void bind(RectF bounds,AnimationEdits settings){
-        edits=settings;image.set(bounds);rect=settings.customCrop.display(settings);invalidate();
+    void resetViewport(){locked=false;}
+    private boolean same(CropBox a,CropBox b){
+        return Math.abs(a.l-b.l)<1e-8&&Math.abs(a.t-b.t)<1e-8&&Math.abs(a.r-b.r)<1e-8&&Math.abs(a.b-b.b)<1e-8;
     }
-    private void bounds(){
-        box.set(image.left+(float)rect.l*image.width(),image.top+(float)rect.t*image.height(),
-                image.left+(float)rect.r*image.width(),image.top+(float)rect.b*image.height());
+    RectF bind(RectF bounds,AnimationEdits settings){
+        CropBox next=settings.customCrop.display(settings);
+        if(!base.equals(bounds)||edits.rotationDegrees!=settings.rotationDegrees||edits.flipHorizontal!=settings.flipHorizontal||edits.flipVertical!=settings.flipVertical||!same(rect,next))locked=false;
+        edits=settings;base.set(bounds);rect=next;
+        updateMapping();invalidate();return image;
+    }
+    private void mapBox(RectF target,RectF source,CropBox crop){
+        target.set(source.left+(float)crop.l*source.width(),source.top+(float)crop.t*source.height(),
+                source.left+(float)crop.r*source.width(),source.top+(float)crop.b*source.height());
+    }
+    private void updateMapping(){
+        if(!locked){image.set(base);mapBox(box,image,rect);return;}
+        float w=(float)(box.width()/rect.width()),h=(float)(box.height()/rect.height());
+        float left=box.left-(float)rect.l*w,top=box.top-(float)rect.t*h;
+        image.set(left,top,left+w,top+h);
     }
     private void apply(CropBox value){
-        rect=value;invalidate();
+        rect=value;updateMapping();invalidate();
         if(changed!=null)changed.accept(value.source(edits));
     }
     @Override protected void onDraw(Canvas c){
         if(image.isEmpty())return;
-        bounds();int save=c.save();c.clipOutRect(box);c.drawColor(0x98000000);c.restoreToCount(save);
+        int save=c.save();c.clipOutRect(box);c.drawColor(0x98000000);c.restoreToCount(save);
         p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(d);p.setColor(0xFFFFFFFF);c.drawRect(box,p);
         p.setColor(0x75FFFFFF);p.setStrokeWidth(.7f*d);
         for(int n=1;n<3;n++){
@@ -18471,35 +18549,60 @@ final class CropOverlay extends View {
             }
         }
     }
-    private float distance(MotionEvent e){return (float)Math.hypot(e.getX(0)-e.getX(1),e.getY(0)-e.getY(1));}
+    private float distance(MotionEvent e,int a,int b){return (float)Math.hypot(e.getX(a)-e.getX(b),e.getY(a)-e.getY(b));}
+    private void stopTap(MotionEvent e){MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);taps.onTouchEvent(cancel);cancel.recycle();}
     @Override public boolean onTouchEvent(MotionEvent e){
-        if(image.isEmpty())return false;
+        if(image.isEmpty()||box.isEmpty())return false;
         int action=e.getActionMasked();
-        float minX=Math.min(.4f,Math.max(.025f,30*d/image.width()));
-        float minY=Math.min(.4f,Math.max(.025f,30*d/image.height()));
         if(action==MotionEvent.ACTION_DOWN){
             if(begin!=null)begin.run();
-            before=initial=rect;pinching=false;bounds();x=e.getX();y=e.getY();
+            before=initial=rect;beforeLocked=locked;beforeBox.set(box);pinching=false;firstId=secondId=-1;
+            startImage.set(image);startBox.set(box);x=e.getX();y=e.getY();
             float hitX=Math.min(23*d,box.width()*.34f),hitY=Math.min(23*d,box.height()*.34f);
             edges=(x<=box.left+hitX?1:x>=box.right-hitX?4:0)|(y<=box.top+hitY?2:y>=box.bottom-hitY?8:0);
             getParent().requestDisallowInterceptTouchEvent(true);
         }else if(action==MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount()==2){
-            pinching=true;initial=rect;span=Math.max(1,distance(e));
+            stopTap(e);pinching=true;locked=true;initial=rect;startBox.set(box);startImage.set(image);
+            firstId=e.getPointerId(0);secondId=e.getPointerId(1);span=Math.max(1,distance(e,0,1));
             x=(e.getX(0)+e.getX(1))/2;y=(e.getY(0)+e.getY(1))/2;
         }else if(action==MotionEvent.ACTION_MOVE){
-            if(pinching && e.getPointerCount()==2){
-                CropBox resized=initial.zoom(span/Math.max(1,distance(e)),
-                        (x-image.left)/image.width(),(y-image.top)/image.height(),minX,minY);
-                apply(resized.move(((e.getX(0)+e.getX(1))/2-x)/image.width(),((e.getY(0)+e.getY(1))/2-y)/image.height()));
-            }else if(!pinching){
-                double dx=(e.getX()-x)/image.width(),dy=(e.getY()-y)/image.height();
-                apply(edges==0?initial.move(dx,dy):initial.resize(edges,dx,dy,minX,minY));
+            if(pinching){
+                int a=e.findPointerIndex(firstId),b=e.findPointerIndex(secondId);
+                if(a>=0&&b>=0&&e.getPointerCount()==2){
+                    float nx=(e.getX(a)+e.getX(b))/2,ny=(e.getY(a)+e.getY(b))/2;
+                    // Clamp the source region, never the on-screen viewport. A spreading
+                    // gesture magnifies the existing texture or bitmap around the fingers.
+                    apply(initial.pinch(distance(e,a,b)/span,
+                        (x-startBox.left)/startBox.width(),(y-startBox.top)/startBox.height(),
+                        (nx-startBox.left)/startBox.width(),(ny-startBox.top)/startBox.height(),.025,.025));
+                }
+            }else{
+                double dx=(e.getX()-x)/startImage.width(),dy=(e.getY()-y)/startImage.height();
+                locked=true;
+                if(edges==0){box.set(startBox);apply(initial.move(-dx,-dy));}
+                else{
+                    // Drag handles independently, but never let the frame leave the visible image area.
+                    double left=Math.max(0,(base.left-startImage.left)/startImage.width());
+                    double top=Math.max(0,(base.top-startImage.top)/startImage.height());
+                    double right=Math.min(1,(base.right-startImage.left)/startImage.width());
+                    double bottom=Math.min(1,(base.bottom-startImage.top)/startImage.height());
+                    if((edges&1)!=0)dx=Math.max(left-initial.l,dx);
+                    if((edges&4)!=0)dx=Math.min(right-initial.r,dx);
+                    if((edges&2)!=0)dy=Math.max(top-initial.t,dy);
+                    if((edges&8)!=0)dy=Math.min(bottom-initial.b,dy);
+                    double minX=Math.min(.4,Math.max(.025,30*d/startImage.width()));
+                    double minY=Math.min(.4,Math.max(.025,30*d/startImage.height()));
+                    CropBox resized=initial.resize(edges,dx,dy,minX,minY);
+                    mapBox(box,startImage,resized);apply(resized);
+                }
             }
+        }else if(action==MotionEvent.ACTION_POINTER_UP&&pinching){
+            if(e.getPointerId(e.getActionIndex())==firstId||e.getPointerId(e.getActionIndex())==secondId)firstId=secondId=-1;
         }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
-            if(action==MotionEvent.ACTION_CANCEL)apply(before);
+            if(action==MotionEvent.ACTION_CANCEL){locked=beforeLocked;box.set(beforeBox);apply(before);}
             getParent().requestDisallowInterceptTouchEvent(false);
         }
-        taps.onTouchEvent(e);
+        if(!pinching)taps.onTouchEvent(e);
         return true;
     }
 }
@@ -18654,7 +18757,7 @@ import android.graphics.drawable.Drawable;
 
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
-    enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, TRIM, COPY, SPEED, SOUND, CAPTIONS, OVERLAY,
+    enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, OVERLAY,
                 DURATION, REVERSE, FRAME, COLOR, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
@@ -18686,10 +18789,6 @@ final class EditorIcon extends Drawable {
                 line(3,6,21,6);line(9,2.5f,15,2.5f);
                 p.moveTo(5,6);p.lineTo(6,19);p.quadTo(6,21,8,21);p.lineTo(16,21);
                 p.quadTo(18,21,18,19);p.lineTo(19,6);line(10,10,10,17);line(14,10,14,17);
-                break;
-            case TRIM:
-                line(4,3,4,21);line(20,3,20,21);line(4,6,20,6);line(4,18,20,18);
-                line(8,10,8,14);line(16,10,16,14);
                 break;
             case COPY:
                 box(8,8,21,21,2.5f);
@@ -18854,6 +18953,7 @@ final class PreviewSurface extends FrameLayout {
             texture.setLayerPaint(paint);
             photo.setColorFilter(paint.getColorFilter());
         }
+        if(manual!=editing)overlay.resetViewport();
         edits=e;manual=editing;
         overlay.setVisibility(editing?VISIBLE:GONE);layoutImage();
     }
@@ -18867,10 +18967,10 @@ final class PreviewSurface extends FrameLayout {
     private void layoutImage(){
         int vw=getWidth(),vh=getHeight();
         if(vw<=0||vh<=0)return;
-        boolean sideways=edits.rotationDegrees==90||edits.rotationDegrees==270;
+        int angle=manual&&edits.rotationDegrees%90!=0?0:edits.rotationDegrees;
         CropBox box=manual?CropBox.FULL:CropBox.resolve(width,height,edits);
         float cw=(float)box.width()*width,ch=(float)box.height()*height;
-        float sw=sideways?ch:cw,sh=sideways?cw:ch;
+        float sw=(float)FrameEditor.rotatedWidth(cw,ch,angle),sh=(float)FrameEditor.rotatedWidth(ch,cw,angle);
         float inset=manual?getResources().getDisplayMetrics().density*8:0;
         float roomW=Math.max(1,vw-inset*2),roomH=Math.max(1,vh-inset*2);
         if(!manual&&projectRatio>0){
@@ -18878,7 +18978,10 @@ final class PreviewSurface extends FrameLayout {
         }
         float fit=Math.min(roomW/sw,roomH/sh);
         content.set((vw-sw*fit)/2,(vh-sh*fit)/2,(vw+sw*fit)/2,(vh+sh*fit)/2);
-        content.round(clip);layers.setClipBounds(clip);
+        RectF displayed=manual?overlay.bind(content,edits):content;
+        if(manual)clip.set(Math.round(inset),Math.round(inset),Math.round(vw-inset),Math.round(vh-inset));
+        else content.round(clip);
+        layers.setClipBounds(clip);
         clip.set(Math.round((vw-roomW)/2),Math.round((vh-roomH)/2),Math.round((vw+roomW)/2),Math.round((vh+roomH)/2));
         transitionOverlay.setClipBounds(clip);
         View active=showingPhoto?photo:texture;
@@ -18886,11 +18989,19 @@ final class PreviewSurface extends FrameLayout {
         if(iw<=0||ih<=0)return;
         float px=(float)((box.l+box.r)*.5*iw),py=(float)((box.t+box.b)*.5*ih);
         active.setPivotX(px);active.setPivotY(py);
-        active.setTranslationX(vw*.5f-px);active.setTranslationY(vh*.5f-py);
-        active.setRotation(edits.rotationDegrees);
-        active.setScaleX(width*fit/iw*((sideways?edits.flipVertical:edits.flipHorizontal)?-1:1));
-        active.setScaleY(height*fit/ih*((sideways?edits.flipHorizontal:edits.flipVertical)?-1:1));
-        if(manual)overlay.bind(content,edits);
+        float cx=manual?displayed.centerX():vw*.5f,cy=manual?displayed.centerY():vh*.5f;
+        if(manual){
+            if(edits.flipHorizontal)cx=vw-cx;
+            if(edits.flipVertical)cy=vh-cy;
+            fit=displayed.width()/sw;
+        }
+        active.setTranslationX(cx-px);active.setTranslationY(cy-py);
+        active.setRotation(angle);
+        active.setScaleX(width*fit/iw);active.setScaleY(height*fit/ih);
+        layers.setPivotX(vw*.5f);layers.setPivotY(vh*.5f);
+        layers.setScaleX(edits.flipHorizontal?-1:1);layers.setScaleY(edits.flipVertical?-1:1);
+        // Clip in source coordinates before rotating so excluded pixels never fill the corners.
+        active.setClipBounds(manual?null:new Rect((int)Math.floor(box.l*iw),(int)Math.floor(box.t*ih),(int)Math.ceil(box.r*iw),(int)Math.ceil(box.b*ih)));
     }
 }
 ''',
@@ -19045,6 +19156,18 @@ public class Editor24Test {
         assertTrue(a.zoom(4,.5,.5,.03,.03).full());
         assertEquals(.04,a.resize(1,2,0,.04,.04).width(),1e-9);
         assertFalse(new AnimationEdits(6,0,false,false,0,100,100,CropBox.FULL).hasVisualEdits());
+    }
+    @Test public void fixedViewportPinch(){
+        CropBox a=CropBox.FULL.pinch(2,.5,.5,.5,.5,.025,.025);
+        assertEquals(.25,a.l,1e-9);assertEquals(.25,a.t,1e-9);
+        assertEquals(.5,a.width(),1e-9);assertEquals(.5,a.height(),1e-9);
+        assertTrue(a.pinch(.5,.5,.5,.5,.5,.025,.025).full());
+        CropBox b=CropBox.FULL.pinch(2,.25,.7,.25,.7,.025,.025);
+        assertEquals(.125,b.l,1e-9);assertEquals(.35,b.t,1e-9);
+        CropBox c=a.pinch(1,.5,.5,.7,.3,.025,.025);
+        assertEquals(.15,c.l,1e-9);assertEquals(.35,c.t,1e-9);
+        CropBox d=new CropBox(.1,.2,.9,.6).pinch(3,.5,.5,.5,.5,.025,.025);
+        assertEquals(2,d.width()/d.height(),1e-9);
     }
     @Test public void mixedRateGif(){
         GifPlaybackPlan p=new GifPlaybackPlan(new long[]{3000000,3000000,1000000},
@@ -20550,6 +20673,20 @@ final class SurfaceFrames implements AutoCloseable {
     static float[] vertices(int w,int h,VideoFrameDecoder.Info info,AnimationEdits e){
         int sw=info.orientedWidth(),sh=info.orientedHeight();
         CropBox box=CropBox.resolve(sw,sh,e);
+        if(e.rotationDegrees%90!=0){
+            double cw=sw*box.width(),ch=sh*box.height(),rad=Math.toRadians(e.rotationDegrees),cos=Math.cos(rad),sin=Math.sin(rad);
+            double scale=Math.min(w/FrameEditor.rotatedWidth(cw,ch,e.rotationDegrees),h/FrameEditor.rotatedWidth(ch,cw,e.rotationDegrees));
+            float[] v=new float[16];
+            for(int i=0;i<4;i++){
+                double x=i%2,y=1-i/2,px=(x-.5)*cw,py=(y-.5)*ch;
+                v[4*i]=(float)(2*(px*cos-py*sin)*scale/w*(e.flipHorizontal?-1:1));
+                v[4*i+1]=(float)(-2*(px*sin+py*cos)*scale/h*(e.flipVertical?-1:1));
+                x=box.l+x*box.width();y=box.t+y*box.height();
+                for(int r=0;r<info.rotation;r+=90){double old=x;x=y;y=1-old;}
+                v[4*i+2]=(float)x;v[4*i+3]=(float)(1-y);
+            }
+            return v;
+        }
         double ratio=(sw*box.width())/(sh*box.height());
         if(e.rotationDegrees%180!=0)ratio=1/ratio;
         double fill=e.cropAspect()>0?1:ratio*h/w;
