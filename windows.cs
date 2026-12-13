@@ -2416,7 +2416,7 @@ sealed class Studio {
             "M8,12 A4,4 0 1 1 16,12 A4,4 0 1 1 8,12 M12,2 A10,10 0 0 1 17,3.34 M20.66,7 A10,10 0 0 1 22,12 M20.66,17 A10,10 0 0 1 17,20.66 M12,22 A10,10 0 0 1 7,20.66 M3.34,17 A10,10 0 0 1 2,12 M3.34,7 A10,10 0 0 1 7,3.34",
             "M3,3 H9 V9 H3 Z M15,3 H21 V9 H15 Z M9,9 H15 V15 H9 Z M3,15 H9 V21 H3 Z M15,15 H21 V21 H15 Z",
             "M4,12 H20 M12,4 V20",
-            "M5,4 H19 M12,4 V20 M8,20 H16"
+            "M5,4 H19 M12,4 V20"
         };
         var group=new StackPanel{Orientation=stacked?Orientation.Vertical:Orientation.Horizontal};
         var glyph=new System.Windows.Shapes.Path{Data=Geometry.Parse(paths[index]),StrokeThickness=index==6?2.1:1.7,
@@ -2766,11 +2766,11 @@ sealed class Studio {
                 Content=pages,Margin=new Thickness(8,5,62,5)};
             panel.Children.Add(body);panel.Children.Add(confirm);bottom.Children.Add(panel);
             var bar=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
-            string[] labels={"撤销","重做","画面","调整","模糊","马赛克","文字"};int[] ids={-1,-1,-2,0,6,7,8};
+            string[] labels={"撤销","重做","画面","调整","文字","马赛克","模糊"};int[] ids={-1,-1,-2,0,8,7,6};
             for(int i=0;i<7;i++){
                 int k=i;
                 var b=tools[i]=Btn(labels[i],()=>{if(k<2)Step(k==1);else{Select(tool==ids[k]?-1:ids[k]);if(tool==8&&titles.Count==0)EditTitle(null);}});
-                b.Padding=new Thickness(13,5,13,5);b.Content=ToolContent(b,i==6?7:i,labels[i],true);
+                b.Padding=new Thickness(13,5,13,5);b.Content=ToolContent(b,i==4?7:i==6?4:i,labels[i],true);
                 b.Background=Brushes.Transparent;b.MinWidth=78;bar.Children.Add(b);
             }
             var railView=new ScrollViewer{Content=bar,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
@@ -2811,7 +2811,7 @@ sealed class Studio {
             tool=id;Guide();Zoom(1);rectangle.Visibility=Visibility.Collapsed;drag=false;
             panel.Visibility=id==-1?Visibility.Collapsed:Visibility.Visible;
             pages.Children.Clear();
-            int active=id==-2?2:id==0?3:id==6?4:id==7?5:id==8?6:-1;
+            int active=id==-2?2:id==0?3:id==6?6:id==7?5:id==8?4:-1;
             for(int i=2;i<7;i++){
                 tools[i].Foreground=i==active?ColorOf("#D3CEFF"):Brushes.White;
                 tools[i].Background=i==active?ColorOf("#464F70"):Brushes.Transparent;

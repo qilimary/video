@@ -7698,7 +7698,7 @@ public class MainActivity extends Activity {
             controls.addView(transportButton("完成调整",Kind.DONE,()->select(-1)),new LinearLayout.LayoutParams(dp(44),dp(38)));
             inspector.addView(controls,new LinearLayout.LayoutParams(-1,dp(38)));
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
-            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,focus,pixelate,textTool),new LinearLayout.LayoutParams(-1,dp(68)));
+            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
             addRule(bottomPanel);
             Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->load(index));else toast("尚无更改");});
             Button reset=actionButton("重置",false,this::resetGroup);
@@ -22466,7 +22466,7 @@ final class EditorIcon extends Drawable {
             case COLLAGE_GRID:for(int i=0;i<2;i++)for(int j=0;j<2;j++)box(2+i*11,2+j*11,11+i*11,11+j*11,1);break;
             case COLLAGE_FREE:box(2,3,15,15,1);box(10,10,22,22,1);break;
             case COLLAGE_COMIC:box(2,2,22,9,1);box(2,11,9,22,1);box(11,11,22,22,1);break;
-            case LETTER:line(5,4,19,4);line(12,4,12,20);line(8,20,16,20);break;
+            case LETTER:line(5,4,19,4);line(12,4,12,20);break;
             case SPLIT:
                 p.moveTo(2,3);p.lineTo(5,3);p.quadTo(7,3,7,5);p.lineTo(7,19);p.quadTo(7,21,5,21);p.lineTo(2,21);
                 p.moveTo(22,3);p.lineTo(19,3);p.quadTo(17,3,17,5);p.lineTo(17,19);p.quadTo(17,21,19,21);p.lineTo(22,21);
