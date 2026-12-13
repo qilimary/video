@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.6.6 — readable, self-contained Android project generator.
+"""Format Converter v8.6.8 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -54,7 +54,15 @@ public class ResolutionPolicyTest {
    List<int[]> s=Arrays.asList(new int[]{720,1280},new int[]{1920,1080});
    assertEquals("保持原始（各文件最大）",ResolutionPolicy.maximumLabel(s));
    assertTrue(ResolutionPolicy.anyExceeded(s,1280,720));
-   assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(s,8));
+   assertEquals(Arrays.asList(0,2,3,1,7),ResolutionPolicy.menu(s,8));
+ }
+ @Test public void portraitPreservesOriginalTiers(){
+   List<int[]> s=Collections.singletonList(new int[]{1260,2800});
+   assertEquals(Arrays.asList(0,2,3,4,1,7),ResolutionPolicy.menu(s,8));
+   assertEquals("720×1280 以内",ResolutionPolicy.presetLabel(3,s));
+   assertArrayEquals(new int[]{1080,1920},ResolutionPolicy.presetBounds(4,1260,2800));
+   assertEquals(Arrays.asList(0,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{320,480}),8));
+   assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{720,1280}),8));
  }
 }
 ''',
@@ -62,14 +70,26 @@ public class ResolutionPolicyTest {
 import java.util.*;
 final class ResolutionPolicy {
     static final int[][] PRESETS={{640,480},{1280,720},{1920,1080},{2560,1440},{3840,2160}};
+    static int[] presetBounds(int position,int sw,int sh){
+        int[] p=PRESETS[position-2];
+        return sh>sw&&sw>0?new int[]{p[1],p[0]}:new int[]{p[0],p[1]};
+    }
+    static String presetLabel(int position,List<int[]> sizes){
+        boolean portrait=false,landscape=false;
+        for(int[] s:sizes){if(s[1]>s[0])portrait=true;else landscape=true;}
+        int[] p=presetBounds(position,1,portrait&&!landscape?2:1);
+        return p[0]+"×"+p[1]+" 以内"+(portrait&&landscape?"（随素材方向）":"");
+    }
     static boolean exceeded(int sw,int sh,int w,int h){return sw>0&&sh>0&&(w>sw||h>sh);}
     static boolean anyExceeded(List<int[]> sizes,int w,int h){for(int[] s:sizes)if(exceeded(s[0],s[1],w,h))return true;return false;}
     static List<Integer> menu(List<int[]> sizes,int count){
         List<Integer> ids=new ArrayList<>();ids.add(0);
         if(sizes.isEmpty()){for(int i=1;i<count;i++)ids.add(i);return ids;}
         for(int i=0;i<PRESETS.length;i++){
-            int w=PRESETS[i][0],h=PRESETS[i][1];boolean valid=true,smaller=false;
-            for(int[] s:sizes){if(w>s[0]||h>s[1]){valid=false;break;}if(w<s[0]||h<s[1])smaller=true;}
+            boolean valid=true,smaller=false;
+            for(int[] s:sizes){int[] p=presetBounds(i+2,s[0],s[1]);
+                if(p[0]>s[0]||p[1]>s[1]){valid=false;break;}
+                if(p[0]<s[0]||p[1]<s[1])smaller=true;}
             if(valid&&smaller)ids.add(i+2);
         }
         ids.add(1);for(int i=7;i<count;i++)ids.add(i);return ids;
@@ -132,6 +152,14 @@ public class ImagePlanningTest {
         s.measured[0]=100;s.measured[1]=310;s.measured[2]=410;s.measured[3]=300;
         s.preferDetail();assertEquals(1260,s.w[2]);assertEquals(300,s.suggest(1));assertEquals(100,s.suggest(0));
     }
+    @Test public void estimatePrefixTracksActualMeasurement(){
+        StillImagePlan p=new StillImagePlan(0,1260,2800,92,0);
+        assertEquals("约 ",p.estimatePrefix(0));
+        p.measured[0]=60000;assertEquals("",p.estimatePrefix(0));
+        p.sampled[0]=true;assertEquals("约 ",p.estimatePrefix(0));
+        StillImagePlan copy=new StillImagePlan(0,1260,2800,92,6000000);
+        copy.sampled[3]=true;assertEquals("",copy.estimatePrefix(3));
+    }
     @Test public void measuredAtFullSizeIsExactAndLongImageKeepsAspect(){
         assertEquals(437811,StillImagePlan.normalize(437811,60000,60000,1));
         StillImagePlan p=new StillImagePlan(1,1500,15000,100,395);
@@ -188,6 +216,8 @@ final class StillImagePlan {
         }
     }
     long suggest(int tier){return copy[tier]||tier==3&&original>0?original:measured[tier];}
+    boolean approximate(int tier){return !(copy[tier]||tier==3&&original>0)&&(sampled[tier]||measured[tier]<=0);}
+    String estimatePrefix(int tier){return approximate(tier)?"约 ":"";}
     long predict(int x,int y,int quality){
         double px=(double)x*y;
         int nearest=0;double best=Double.MAX_VALUE;
@@ -1150,12 +1180,19 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.6.6
+    'README.md': r'''# 格式转换器 Android v8.6.8
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.6.8 构建 66
+- 功能设置中保留天数单行显示，输入限制 1～999 天，复选框与文字垂直居中。
+
+## v8.6.7 构建 65
+- 自适应图片体积在实际尺寸试编码或原样复制时省略“约”，采样推算及估算回退保留“约”。
+- 分辨率预设按素材横竖方向适配，保留原有档位、过滤超尺寸和重复项，预览与实际导出统一。
 
 ## v8.6.6 构建 64
 - 体积显示统一为小于 1 MB 使用 KB，其他使用 M；不修改估算与自适应算法。
@@ -1441,8 +1478,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 64
-        versionName '8.6.6'
+        versionCode 66
+        versionName '8.6.8'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -5752,7 +5789,7 @@ public class MainActivity extends Activity {
         batchBox.setVisibility(many&&f!=ORIGINAL&&((f>=3&&f<=6)||f==11)?View.VISIBLE:View.GONE);
         planButton.setVisibility(!selectedItems.isEmpty()&&canPlan(f)&&
                 !(isStaticOutputFormat(f)&&selectedItems.get(0).sourceFormat==SourceFormat.PDF)?View.VISIBLE:View.GONE);
-        planButton.setText(byteLimit>0?"按文件大小自适应："+SizePlan.LABELS[planTier]+(manualPlanOverride&&planTier<4?"（已调整）":(split&&planTier<4?"（逐个）":" · "+(sourcePlan!=null&&sourcePlan.still!=null&&planTier<4?"约 ":"")+SizePlan.mb(byteLimit)+(split?" / 个":""))):"按文件大小自适应");
+        planButton.setText(byteLimit>0?"按文件大小自适应："+SizePlan.LABELS[planTier]+(manualPlanOverride&&planTier<4?"（已调整）":(split&&planTier<4?"（逐个）":" · "+(sourcePlan!=null&&sourcePlan.still!=null&&planTier<4?sourcePlan.still.estimatePrefix(planTier):"")+SizePlan.mb(byteLimit)+(split?" / 个":""))):"按文件大小自适应");
         planButton.setEnabled(!busy&&sourcePlan!=null&&!sourcePlans.contains(null));
         if(sizeEstimate!=null&&planTier!=4){
             String label=sizeEstimate.getText().toString();
@@ -5820,7 +5857,7 @@ public class MainActivity extends Activity {
                 names[i]=SizePlan.LABELS[i]+"："+ratioRange(targets,sourcePlanItems);continue;
             }
             if(base.still!=null){
-                names[i]=SizePlan.LABELS[i]+"：约 "+SizePlan.mb(n)+"\n（"+p.w+"×"+p.h+"）";
+                names[i]=SizePlan.LABELS[i]+"："+base.still.estimatePrefix(i)+SizePlan.mb(n)+"\n（"+p.w+"×"+p.h+"）";
                 continue;
             }
             names[i]=SizePlan.LABELS[i]+"："+SizePlan.mb(Math.round(n*(base.vectorOnly?1:.90)))+"～"+SizePlan.mb(n)+"\n（"+p.w+"×"+p.h+"）";
@@ -5902,7 +5939,7 @@ public class MainActivity extends Activity {
                 }finally{if(scaled!=source)scaled.recycle();}
             }
         } catch(IOException|OutOfMemoryError unavailable){
-            for(int i=0;i<4;i++)if(plan.measured[i]==0)plan.measured[i]=Math.max(1,estimateImage(f,plan.w[i],plan.h[i],plan.q[i],1));
+            for(int i=0;i<4;i++)if(plan.measured[i]==0){plan.sampled[i]=true;plan.measured[i]=Math.max(1,estimateImage(f,plan.w[i],plan.h[i],plan.q[i],1));}
         } finally {if(source!=null)source.recycle();}
         checkCancelled();plan.preferDetail();item.stillProfile=plan;return plan;
     }
@@ -6807,7 +6844,10 @@ public class MainActivity extends Activity {
                     if(resolution==0&&!userQuality&&(format==0||format==7))q=qualityForProfile(first,analyzeImage(sample),format,(long)imageSize[0]*imageSize[1]);
                 }
                 if(format>=3&&format<=6){int[] edited=FrameEditor.editedSize(width,height,first.visualOr(edits));width=edited[0];height=edited[1];}
-                if(first.sourceFormat!=SourceFormat.PDF&&width>0&&height>0)dimensions.add(new int[]{width,height});
+                if(first.sourceFormat!=SourceFormat.PDF&&width>0&&height>0){
+                    dimensions.add(new int[]{width,height});
+                    if(resolution>=2&&resolution<=6)target=ResolutionPolicy.presetBounds(resolution,width,height);
+                }
                 if(resolution==7&&!adaptiveRes&&first.sourceFormat!=SourceFormat.PDF&&ResolutionPolicy.exceeded(width,height,requestedW,requestedH))target=new int[]{width,height};
                 if(format==3)target=gifMemorySafeBounds(target[0],target[1]);
                 int[] size=fitSize(width,height,target[0],target[1],true);
@@ -7739,19 +7779,28 @@ public class MainActivity extends Activity {
         }
         void chooseDays(){
             LinearLayout panel=column();panel.setPadding(dp(20),dp(12),dp(20),dp(8));
-            panel.addView(text("剪辑记录最长保存天数：",16,PRIMARY_TEXT,false));
-            LinearLayout box=horizontalRow();box.setGravity(Gravity.CENTER_VERTICAL);
-            EditText number=new EditText(MainActivity.this);number.setInputType(InputType.TYPE_CLASS_NUMBER);
-            number.setText(String.valueOf(days()));number.selectAll();
-            box.addView(number,new LinearLayout.LayoutParams(0,-2,1));box.addView(text(" 天",16,PRIMARY_TEXT,false));panel.addView(box,matchWrap());
+            LinearLayout box=horizontalRow();box.setPadding(0,0,0,0);box.setGravity(Gravity.CENTER_VERTICAL);box.setBaselineAligned(false);
+            TextView label=text("剪辑记录最长保存天数：",16,PRIMARY_TEXT,false);label.setSingleLine(true);label.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+            label.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            box.addView(label,new LinearLayout.LayoutParams(0,dp(44),1));
+            EditText number=new EditText(MainActivity.this);number.setInputType(InputType.TYPE_CLASS_NUMBER);number.setSingleLine(true);
+            number.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(3)});
+            number.setTextSize(16);number.setGravity(Gravity.CENTER);number.setMinimumWidth(0);number.setMinWidth(0);
+            number.setPadding(dp(2),0,dp(2),0);number.setContentDescription("剪辑记录最长保存天数");
+            number.setText(String.valueOf(Math.max(1,Math.min(999,days()))));number.selectAll();
+            box.addView(number,new LinearLayout.LayoutParams(dp(54),dp(44)));
+            TextView unit=text("天",16,PRIMARY_TEXT,false);unit.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams unitLp=new LinearLayout.LayoutParams(-2,dp(44));unitLp.setMarginStart(dp(5));box.addView(unit,unitLp);panel.addView(box,matchWrap());
             TextView expiry=text("从保存时算起，超期记录会自动清理。",12,SECONDARY_TEXT,false);panel.addView(expiry,matchWrap());
             CheckBox auto=new CheckBox(MainActivity.this);auto.setText("视频自动跳转编辑");auto.setChecked(autoVideoEdit());
-            auto.setTextColor(PRIMARY_TEXT);auto.setTextSize(15);auto.setPadding(0,dp(12),0,dp(4));panel.addView(auto,matchWrap());
+            auto.setTextColor(PRIMARY_TEXT);auto.setTextSize(15);auto.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+            auto.setPadding(0,0,0,0);auto.setIncludeFontPadding(false);auto.setMinHeight(dp(48));
+            LinearLayout.LayoutParams autoLp=matchWrap();autoLp.topMargin=dp(6);panel.addView(auto,autoLp);
             AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("功能").setView(panel)
                 .setNegativeButton("取消",null).setPositiveButton("确定",null).show();
             d.getButton(-1).setOnClickListener(v->{
                 int value=parseInt(number.getText().toString(),0);
-                if(value<1||value>36500){number.setError("请输入 1 至 36500 天");return;}
+                if(value<1||value>999){number.setError("请输入 1 至 999 天");return;}
                 getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).putBoolean("autoVideoEdit",auto.isChecked()).apply();
                 d.dismiss();reload(null);
             });
@@ -12247,8 +12296,11 @@ public class MainActivity extends Activity {
         if(sample!=null)sample.recycle();return size;
     }
     private int[] rasterExportBounds(Uri uri,boolean gifSafe)throws IOException{
-        if(runningSettings!=null&&runningSettings.resolutionPosition==7&&(activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
-            int[] original=readRasterDimensions(uri);return selectedBounds(original[0],original[1],gifSafe);
+        if(runningSettings!=null){
+            int pos=runningSettings.resolutionPosition;
+            if(pos>=2&&pos<=6||pos==7&&(activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
+                int[] original=readRasterDimensions(uri);return selectedBounds(original[0],original[1],gifSafe);
+            }
         }
         return selectedBounds(0,0,gifSafe);
     }
@@ -12286,6 +12338,7 @@ public class MainActivity extends Activity {
                 width=clamp(customW,16,8192);height=clamp(customH,16,8192);
                 break;
         }
+        if(position>=2&&position<=6){int[] preset=ResolutionPolicy.presetBounds(position,sourceWidth,sourceHeight);width=preset[0];height=preset[1];}
         if(position==7&&ResolutionPolicy.exceeded(sourceWidth,sourceHeight,customW,customH)
                 &&(runningSettings==null||activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
             width=sourceWidth;height=sourceHeight;
@@ -13655,7 +13708,9 @@ public class MainActivity extends Activity {
         java.util.function.BooleanSupplier resolutionPending=()->false;
         CharSequence resolutionLabel(int position){
             List<int[]> sizes=resolutionSources.get();
-            if(position!=1||sizes.isEmpty())return (CharSequence)getAdapter().getItem(position);
+            if(sizes.isEmpty())return (CharSequence)getAdapter().getItem(position);
+            if(position>=2&&position<=6)return ResolutionPolicy.presetLabel(position,sizes);
+            if(position!=1)return (CharSequence)getAdapter().getItem(position);
             String label=ResolutionPolicy.maximumLabel(sizes);
             android.text.SpannableString colored=new android.text.SpannableString(label);
             colored.setSpan(new android.text.style.ForegroundColorSpan(0xff777780),label.indexOf('（'),label.length(),0);
