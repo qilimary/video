@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.5.8 — readable, self-contained Android project generator.
+"""Format Converter v8.6.1 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1080,12 +1080,22 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.5.8
+    'README.md': r'''# 格式转换器 Android v8.6.1
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.6.1 构建 59
+
+- 右上角打开剪辑记录。保存剪辑会在应用内存储所用素材，默认保留 45 天，最多 15 条。过期检查在应用启动、打开记录及保存时进行。
+- 仅使用本机成功保存的转换记录学习常用格式，每个同类批次只计算一次。已达到推荐门槛的偏好允许一次不同格式的成功保存；在偏好重新达到确认门槛前累计两次不同格式的成功保存，停止旧推荐。
+
+## v8.6.1 构建 59
+
+- 右上角打开剪辑记录。保存剪辑会在应用内存储所用素材，默认保留 45 天，最多 15 条。过期检查在应用启动、打开记录及保存时进行。
+- 仅使用本机成功保存的转换记录学习常用格式，每个同类批次只计算一次。已达到推荐门槛的偏好允许一次不同格式的成功保存；在偏好重新达到确认门槛前累计两次不同格式的成功保存，停止旧推荐。
 
 ## v8.5.8 构建 57
 
@@ -1343,8 +1353,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 57
-        versionName '8.5.8'
+        versionCode 59
+        versionName '8.6.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -1394,6 +1404,7 @@ dependencies {
 # PDFBox optional JPEG2000 image plugin is not used by text extraction or page merging.
 -dontwarn com.gemalto.jp2.JP2Decoder
 -dontwarn com.gemalto.jp2.JP2Encoder
+-keep enum com.qi.formatconverter.MainActivity$SourceFormat { *; }
 ''',
     'app/src/androidTest/java/com/qi/formatconverter/DeviceIntegrationTest.java': r'''package com.qi.formatconverter;
 
@@ -1553,7 +1564,7 @@ public class DeviceIntegrationTest {
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="格式转换器"
@@ -1747,13 +1758,13 @@ final class AnimationEdits {
         this(0,0,1,mode,angle,mirrorX,mirrorY,exposure,contrast,saturation,Collections.emptyList(),Collections.emptyList(),crop,sharpness,temperature);
     }
 
-    private AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
+    AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
             int cropMode,int rotationDegrees,boolean flipHorizontal,boolean flipVertical,
             int brightness,int contrast,int saturation,List<TimeRange> deletedRanges,List<TimeRange> reversedRanges,CropBox crop,int sharpness,int temperature){
         this(trimStartSeconds,trimDurationSeconds,speed,cropMode,rotationDegrees,flipHorizontal,flipVertical,
                 brightness,contrast,saturation,deletedRanges,reversedRanges,crop,sharpness,temperature,Spot.BLUR);
     }
-    private AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
+    AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
             int cropMode,int rotationDegrees,boolean flipHorizontal,boolean flipVertical,
             int brightness,int contrast,int saturation,List<TimeRange> deletedRanges,List<TimeRange> reversedRanges,CropBox crop,int sharpness,int temperature,Spot blur){
         this.blur=blur;
@@ -5514,6 +5525,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
@@ -5983,6 +5996,8 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         LibraryLoader.initialize(this);
+        editStore=new EditStore(new File(getNoBackupFilesDir(),"edits-v1"));
+        executor.execute(()->{try{editStore.prune(days(),Collections.emptySet());}catch(IOException ignored){}});
         cleanupStaleConversionFiles();
         animationEdits = freshAnimationEdits();
         buildUi();
@@ -6007,16 +6022,26 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(17), dp(21), dp(17), dp(30));
+        root.setPadding(dp(17), dp(10), dp(17), dp(30));
         scroll.addView(root, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView title = text("格式转换器", 28, PRIMARY_TEXT, true);
-        title.setPadding(0, 0, 0, dp(15));
+        TextView title = text("格式转换器", 26, PRIMARY_TEXT, true);
+        title.setPadding(0, 0, 0, 0);
         title.setContentDescription("格式转换器，点按查看使用说明");
         title.setOnClickListener(v->showGuide());
-        root.addView(title);
+        LinearLayout heading=horizontalRow();heading.setGravity(Gravity.CENTER_VERTICAL);heading.setPadding(0,0,0,dp(7));
+        heading.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        View menu=new View(this){
+            final Paint lines=new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onDraw(Canvas c){
+                lines.setStrokeCap(Paint.Cap.ROUND);lines.setColor(PRIMARY_TEXT);lines.setStrokeWidth(dp(2));
+                for(int i=-1;i<=1;i++){float y=getHeight()*.5f+dp(6)*i;c.drawLine(getWidth()-dp(30),y,getWidth()-dp(8),y,lines);}
+            }
+        };menu.setBackground(ripple(roundRect(Color.TRANSPARENT,13),0x225757d9,13));
+        menu.setContentDescription("剪辑记录");menu.setOnClickListener(v->{if(!busy)new EditDrawer().show();});
+        heading.addView(menu,dp(44),dp(44));root.addView(heading,matchWrap());
         // Keep the landing page compact: the title is enough.
 
         LinearLayout panel = new LinearLayout(this);
@@ -6030,7 +6055,7 @@ public class MainActivity extends Activity {
         addButton = createButton("添加文件", true);
         clearButton = createButton("清空", false);
         addTwoButtons(fileButtons, addButton, clearButton);
-        for(View button:new View[]{addButton,clearButton}){button.getLayoutParams().height=dp(48);((Button)button).setMinHeight(dp(48));}
+        for(View button:new View[]{addButton,clearButton}){button.getLayoutParams().height=dp(46);((Button)button).setMinHeight(dp(46));button.setMinimumHeight(dp(46));((Button)button).setTextSize(15);}
         panel.addView(fileButtons, matchWrap());
         addButton.setOnClickListener(v -> openFilePicker());
         clearButton.setOnClickListener(v -> confirmClearSelection());
@@ -6221,7 +6246,7 @@ public class MainActivity extends Activity {
             try {
                 showAnimationEditor(() -> {
                     updateActionState();
-                    toast("剪辑设置已保存");
+
                 });
             } catch (Throwable error) {
                 Log.e("FormatConverter", "Unable to open editor", error);
@@ -6798,6 +6823,7 @@ public class MainActivity extends Activity {
             // Gallery -> app should land on a useful video conversion mode immediately.
             setSelectedOutputFormat(preferredVideoFormat());
         }
+        if(previousCount==0)suggestOutput();
         toast(added == 1 ? "已从相册接收文件" : "已从相册接收 " + added + " 个文件");
     }
 
@@ -6900,12 +6926,13 @@ public class MainActivity extends Activity {
         if (added > 0) {
             if(selectedItems.stream().allMatch(i->i.sourceFormat==SourceFormat.PDF))setSelectedOutputFormat(11);
             else if(allTimed(selectedItems)&&!(firstNewIndex>0&&previousFormat>=4&&previousFormat<=6&&isOutputFormatCompatible(previousFormat)))setSelectedOutputFormat(selectedItems.stream().anyMatch(SelectedItem::isVideo)?preferredVideoFormat():3);
+            if(firstNewIndex==0)suggestOutput();
             toast("已新增 " + added + " 个文件" + (duplicates > 0 ? "，跳过重复 " + duplicates + " 个" : ""));
             boolean importedVideo = false;
             for (int i = firstNewIndex; i < selectedItems.size(); i++) {
                 if (selectedItems.get(i).isVideo()) { importedVideo = true; break; }
             }
-            if (importedVideo) {
+            if (importedVideo && selectedOutputFormat()>=3 && selectedOutputFormat()<=6) {
                 // Wait for the picker to return and the Activity window to be attached.
                 selectedRecycler.post(() -> {
                     if (isFinishing() || isDestroyed() || busy || activeEditorDialog != null) return;
@@ -7218,6 +7245,7 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(config);
         getWindow().getDecorView().post(()->{
             if(movieEditor!=null)movieEditor.sizeEditor();
+            if(currentDrawer!=null)currentDrawer.resize();
         });
     }
 
@@ -7228,6 +7256,346 @@ public class MainActivity extends Activity {
         if(inputs.isEmpty()){toast("请先添加视频、GIF 或图片");return;}
         movieEditor=new MovieEditor(afterSave);
         movieEditor.open(expanded(inputs));
+    }
+
+    // The record format is explicit so obfuscated release builds and later versions can read it.
+    private EditStore editStore;
+    private long resumeCursor;
+    private void releaseUnusedEdits(){
+        if(editStore==null||executor.isShutdown())return;
+        Set<String> active=pins();int ttl=days();
+        executor.execute(()->{try{editStore.prune(ttl,active);}catch(IOException ignored){}});
+    }
+    private int days(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getInt("days",45);}
+    private static int count(DataInputStream in)throws IOException{
+        int n=in.readInt();if(n<0||n>100000)throw new IOException("剪辑记录无效");return n;
+    }
+    private static void spotOut(DataOutputStream o,Spot s)throws IOException{
+        o.writeDouble(s.x);o.writeDouble(s.y);o.writeDouble(s.radius);o.writeInt(s.power);
+    }
+    private static Spot spotIn(DataInputStream in)throws IOException{
+        return new Spot(in.readDouble(),in.readDouble(),in.readDouble(),in.readInt());
+    }
+    private static void infoOut(DataOutputStream o,VideoFrameDecoder.Info s)throws IOException{
+        o.writeLong(s.durationUs);o.writeInt(s.width);o.writeInt(s.height);o.writeInt(s.rotation);
+        o.writeUTF(s.mime==null?"":s.mime);o.writeInt(s.bitrate);o.writeInt(s.frameRate);
+    }
+    private static VideoFrameDecoder.Info infoIn(DataInputStream in)throws IOException{
+        return new VideoFrameDecoder.Info(in.readLong(),in.readInt(),in.readInt(),in.readInt(),in.readUTF(),in.readInt(),in.readInt());
+    }
+    private static void rangesOut(DataOutputStream o,List<AnimationEdits.TimeRange> ranges)throws IOException{
+        o.writeInt(ranges.size());
+        for(AnimationEdits.TimeRange t:ranges){o.writeDouble(t.startSeconds);o.writeDouble(t.endSeconds);}
+    }
+    private static List<AnimationEdits.TimeRange> rangesIn(DataInputStream in)throws IOException{
+        List<AnimationEdits.TimeRange> r=new ArrayList<>();
+        for(int i=count(in);i>0;i--)r.add(new AnimationEdits.TimeRange(in.readDouble(),in.readDouble()));
+        return r;
+    }
+    private static void visualOut(DataOutputStream o,AnimationEdits v)throws IOException{
+        o.writeDouble(v.trimStartSeconds);o.writeDouble(v.trimDurationSeconds);o.writeDouble(v.speed);
+        o.writeInt(v.cropMode);o.writeInt(v.rotationDegrees);o.writeBoolean(v.flipHorizontal);o.writeBoolean(v.flipVertical);
+        o.writeInt(v.brightness);o.writeInt(v.contrast);o.writeInt(v.saturation);
+        rangesOut(o,v.deletedRanges);rangesOut(o,v.reversedRanges);
+        CropBox r=v.customCrop;o.writeDouble(r.l);o.writeDouble(r.t);o.writeDouble(r.r);o.writeDouble(r.b);
+        o.writeInt(v.sharpness);o.writeInt(v.temperature);spotOut(o,v.blur);
+    }
+    private static AnimationEdits visualIn(DataInputStream in)throws IOException{
+        return new AnimationEdits(in.readDouble(),in.readDouble(),in.readDouble(),in.readInt(),in.readInt(),
+            in.readBoolean(),in.readBoolean(),in.readInt(),in.readInt(),in.readInt(),rangesIn(in),rangesIn(in),
+            new CropBox(in.readDouble(),in.readDouble(),in.readDouble(),in.readDouble()),in.readInt(),in.readInt(),spotIn(in));
+    }
+    private String localKey(Uri uri){return uri!=null&&"file".equals(uri.getScheme())?editStore.local(new File(uri.getPath())):null;}
+    private Set<String> pins(){
+        Set<String> result=new HashSet<>();
+        for(SelectedItem c:expanded(selectedItems))result.add(localKey(c.uri));
+        for(AudioPipeline.MusicClip c:musicClips)result.add(localKey(c.source));
+        result.add(localKey(backgroundMusic));if(projectInset!=null)result.add(localKey(projectInset.uri));
+        result.remove(null);return result;
+    }
+    private final class Draft {
+        final java.util.Map<Uri,Integer> refs=new java.util.LinkedHashMap<>();
+        final java.util.IdentityHashMap<Object,Integer> ids=new java.util.IdentityHashMap<>();
+        final List<SelectedItem> clips=new ArrayList<>();
+        final List<AudioPipeline.MusicClip> tracks=new ArrayList<>();
+        long cursor,duration;
+        int format;
+        Uri music;String title;
+        float originalGain,musicGain;boolean loop;
+        double start,fadeIn,fadeOut;
+        Inset inset;CaptionTrack captions;byte[] cover;
+        int ref(Uri uri){if(uri==null)return -1;return refs.computeIfAbsent(uri,u->refs.size());}
+        int id(Object key){if(key==null)return -1;return ids.computeIfAbsent(key,u->ids.size());}
+        Draft capture(List<SelectedItem> clips,long cursor){
+            this.cursor=cursor;this.format=selectedOutputFormat();
+            for(SelectedItem clip:clips){this.clips.add(clip.duplicate());ref(clip.uri);}
+            music=backgroundMusic;ref(music);title=musicTitle;duration=musicDurationUs;
+            tracks.addAll(musicClips);for(AudioPipeline.MusicClip t:tracks)ref(t.source);
+            originalGain=originalVolume;musicGain=musicVolume;loop=musicLoop;
+            start=musicStartSeconds;fadeIn=audioFadeInSeconds;fadeOut=audioFadeOutSeconds;
+            inset=projectInset;if(inset!=null)ref(inset.uri);
+            captions=projectTitles;cover=projectCover;return this;
+        }
+        void encode(DataOutputStream o)throws Exception{
+            o.writeLong(cursor);o.writeInt(format);o.writeInt(clips.size());
+            for(SelectedItem c:clips){
+                o.writeInt(ref(c.uri));o.writeUTF(c.name);o.writeUTF(c.mime==null?"":c.mime);
+                o.writeUTF(c.sourceFormat.name());o.writeBoolean(c.reversed);o.writeBoolean(c.copied);
+                o.writeInt(id(c.origin));o.writeInt(id(c.clipKey));infoOut(o,c.info);
+                o.writeLong(c.window.startUs);o.writeLong(c.window.endUs);
+                o.writeBoolean(c.detached);o.writeInt(c.transition);o.writeDouble(c.transitionSeconds);
+                o.writeDouble(c.speed);o.writeDouble(c.pitch);o.writeFloat(c.gain);visualOut(o,c.visualOr(AnimationEdits.NONE));
+            }
+            o.writeInt(ref(music));o.writeUTF(title==null?"":title);o.writeLong(duration);
+            o.writeFloat(originalGain);o.writeFloat(musicGain);o.writeBoolean(loop);
+            o.writeDouble(start);o.writeDouble(fadeIn);o.writeDouble(fadeOut);o.writeInt(tracks.size());
+            for(AudioPipeline.MusicClip t:tracks){
+                o.writeLong(t.at);o.writeLong(t.from);o.writeLong(t.to);o.writeDouble(t.speed);o.writeDouble(t.pitch);
+                o.writeFloat(t.gain);o.writeInt(ref(t.source));o.writeLong(t.sourceUs);
+            }
+            o.writeBoolean(inset!=null);
+            if(inset!=null){
+                o.writeInt(ref(inset.uri));infoOut(o,inset.info);
+                o.writeLong(inset.start);o.writeLong(inset.end);o.writeLong(inset.offset);
+                o.writeFloat(inset.x);o.writeFloat(inset.y);o.writeFloat(inset.size);
+            }
+            o.writeInt(captions.cues.size());
+            for(CaptionTrack.Cue c:captions.cues){
+                o.writeLong(c.start);o.writeLong(c.end);
+                byte[] utf=c.text.getBytes(StandardCharsets.UTF_8);o.writeInt(utf.length);o.write(utf);
+                o.writeInt(c.font);o.writeInt(c.color);o.writeBoolean(c.bold);o.writeBoolean(c.box);
+                o.writeFloat(c.x);o.writeFloat(c.y);o.writeFloat(c.size);o.writeBoolean(c.outline);o.writeBoolean(c.vertical);
+            }
+            o.writeInt(captions.masks.size());
+            for(CaptionTrack.Cue c:captions.masks){
+                o.writeLong(c.start);o.writeLong(c.end);spotOut(o,c.region);
+                o.writeInt(c.shape);o.writeInt(id(c.owner));o.writeLong(c.lower);o.writeLong(c.upper);
+            }
+            o.writeBoolean(cover!=null);
+        }
+        EditStore.Entry save(int days,Set<String> pins)throws Exception{
+            List<EditStore.Input> inputs=new ArrayList<>();List<String> existing=new ArrayList<>();
+            for(Uri u:refs.keySet()){
+                inputs.add(new EditStore.Input(){
+                    public InputStream open()throws IOException{return getContentResolver().openInputStream(u);}
+                    public String extension(){
+                        String name=queryDisplayName(u);
+                        if(name==null)return "";
+                        int i=name.lastIndexOf('.');
+                        if(i<0)return "";
+                        String ext=name.substring(i).toLowerCase(Locale.ROOT);
+                        // Some secondary decoders need the original suffix even for file URIs.
+                        return ext.matches("[.](tga|tiff?|svgz?|pnm|ppm|pgm|pbm|pam)")?ext:"";
+                    }
+                });
+                existing.add(localKey(u));
+            }
+            if(cover!=null){inputs.add(()->new java.io.ByteArrayInputStream(cover));existing.add(null);}
+            return editStore.save(clips.get(0).name+"  ·  "+clips.size()+" 段",inputs,existing,this::encode,days,pins);
+        }
+        final java.util.Map<Integer,Object> objects=new java.util.HashMap<>();
+        final List<Uri> stored=new ArrayList<>();
+        Object key(int n){return n<0?null:objects.computeIfAbsent(n,i->new Object());}
+        Uri source(int n){return n<0?null:stored.get(n);}
+        Draft read(EditStore.Entry entry)throws Exception{
+            synchronized(EditStore.LOCK){
+                try(DataInputStream in=editStore.open(entry.file)){
+                    EditStore.Entry header=new EditStore.Entry(entry.file,in);
+                    for(String name:header.refs){
+                        File f=editStore.asset(name);if(!f.isFile())throw new IOException("缺少剪辑素材");
+                        stored.add(Uri.fromFile(f));
+                    }
+                    cursor=in.readLong();format=in.readInt();
+                    for(int n=count(in);n>0;n--){
+                        Uri uri=source(in.readInt());String name=in.readUTF(),mime=in.readUTF();
+                        SelectedItem c=new SelectedItem(uri,name,mime,new File(uri.getPath()).length(),SourceFormat.valueOf(in.readUTF()),in.readBoolean(),in.readBoolean());
+                        c.origin=key(in.readInt());c.clipKey=key(in.readInt());c.info=infoIn(in);
+                        c.window=new ClipWindow(in.readLong(),in.readLong());c.detached=in.readBoolean();
+                        c.transition=in.readInt();c.transitionSeconds=in.readDouble();c.speed=in.readDouble();c.pitch=in.readDouble();
+                        c.gain=in.readFloat();c.visual=visualIn(in);clips.add(c);
+                    }
+                    if(clips.isEmpty())throw new IOException("空剪辑记录");
+                    music=source(in.readInt());title=in.readUTF();duration=in.readLong();
+                    originalGain=in.readFloat();musicGain=in.readFloat();loop=in.readBoolean();
+                    start=in.readDouble();fadeIn=in.readDouble();fadeOut=in.readDouble();
+                    for(int n=count(in);n>0;n--)tracks.add(new AudioPipeline.MusicClip(in.readLong(),in.readLong(),in.readLong(),in.readDouble(),in.readDouble(),in.readFloat(),source(in.readInt()),in.readLong()));
+                    if(in.readBoolean())inset=new Inset(source(in.readInt()),infoIn(in),in.readLong(),in.readLong(),in.readLong(),in.readFloat(),in.readFloat(),in.readFloat());
+                    List<CaptionTrack.Cue> cues=new ArrayList<>(),masks=new ArrayList<>();
+                    for(int n=count(in);n>0;n--){
+                        long a=in.readLong(),b=in.readLong();int len=in.readInt();
+                        if(len<0||len>16777216)throw new IOException("字幕过长");
+                        byte[] utf=new byte[len];in.readFully(utf);
+                        cues.add(new CaptionTrack.Cue(a,b,new String(utf,StandardCharsets.UTF_8),in.readInt(),in.readInt(),in.readBoolean(),in.readBoolean(),in.readFloat(),in.readFloat(),in.readFloat(),in.readBoolean(),in.readBoolean()));
+                    }
+                    for(int n=count(in);n>0;n--)masks.add(new CaptionTrack.Cue(in.readLong(),in.readLong(),spotIn(in),in.readInt(),key(in.readInt()),in.readLong(),in.readLong()));
+                    captions=new CaptionTrack(cues,masks);
+                    if(in.readBoolean())cover=java.nio.file.Files.readAllBytes(editStore.asset(header.refs.get(header.refs.size()-1)).toPath());
+                    return this;
+                }
+            }
+        }
+        void apply(boolean reopen){
+            List<SelectedItem> output=grouped(clips);
+            if(reopen){selectedItems.clear();clearSizePlan();}
+            int n=0;
+            for(int i=0;i<selectedItems.size();){
+                if(!selectedItems.get(i).editable()){i++;continue;}
+                if(n<output.size())selectedItems.set(i++,output.get(n++));else selectedItems.remove(i);
+            }
+            while(n<output.size())selectedItems.add(output.get(n++));
+            backgroundMusic=music;musicTitle=title;musicDurationUs=duration;musicClips=Collections.unmodifiableList(tracks);
+            originalVolume=originalGain;musicVolume=musicGain;musicLoop=loop;musicStartSeconds=start;
+            audioFadeInSeconds=fadeIn;audioFadeOutSeconds=fadeOut;projectInset=inset;projectTitles=captions;projectCover=cover;
+            animationEdits=AnimationEdits.NONE;resumeCursor=cursor;
+            selectedAdapter.notifyDataSetChanged();updateSelectionUi();setSelectedOutputFormat(format);updateControlStates();
+            if(reopen)showAnimationEditor(MainActivity.this::updateActionState);
+        }
+    }
+    private void transferDraft(Draft snapshot,EditStore.Entry entry,Runnable after){
+        if(busy)return;
+        Set<String> active=pins();int ttl=days();boolean saving=snapshot!=null;
+        setBusy(true);cancelRequested=false;updateProgress(0,saving?"正在保存剪辑和原始素材…":"正在打开剪辑…");
+        currentTask=executor.submit(()->{
+            taskRunning=true;
+            try{
+                EditStore.Entry target=saving?snapshot.save(ttl,active):entry;
+                Draft restored=new Draft().read(target);
+                runOnUiThread(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    if(!saving){selectedItems.clear();clearSizePlan();}
+                    setBusy(false);restored.apply(!saving);
+                    if(saving){toast("已保存到剪辑记录");if(after!=null)after.run();}
+                });
+            }catch(Exception e){
+                runOnUiThread(()->{
+                    if(isDestroyed())return;
+                    boolean cancelled=cancelRequested;setBusy(false);
+                    String reason=cancelled?"已取消":(saving?"剪辑记录未保存，请检查可用空间和素材权限。":"无法打开剪辑。")+e.getMessage();
+                    showStatus(reason);toast(reason);
+                });
+            }finally{taskRunning=false;currentTask=null;}
+        });
+    }
+    private EditDrawer currentDrawer;
+    private final class EditDrawer {
+        LinearLayout column(){LinearLayout l=new LinearLayout(MainActivity.this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+        final android.app.Dialog dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Light_NoActionBar);
+        final LinearLayout rows=column();
+        final TextView used=text("",12,SECONDARY_TEXT,false);
+        final TextView custom=text("",14,0xff514bc5,true),clear=text("清空",14,0xffcf3647,true);
+        final Set<EditStore.Entry> selection=new HashSet<>();
+        List<EditStore.Entry> records=Collections.emptyList();
+        void show(){
+            LinearLayout body=column();body.setPadding(dp(14),dp(16),dp(14),0);body.setBackgroundColor(0xfff6f7fb);
+            LinearLayout title=horizontalRow();
+            title.addView(text("剪辑记录（近15条）",19,PRIMARY_TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+            TextView close=text("×",24,SECONDARY_TEXT,false);close.setGravity(Gravity.CENTER);close.setContentDescription("关闭");
+            close.setOnClickListener(v->dialog.dismiss());title.addView(close,dp(40),dp(44));body.addView(title);
+            LinearLayout options=horizontalRow();
+            for(TextView b:new TextView[]{custom,clear}){
+                b.setGravity(Gravity.CENTER);b.setPadding(dp(10),0,dp(10),0);
+                b.setBackground(roundRect(b==clear?0xffffe6e9:0xffeae9ff,10));
+            }
+            options.addView(custom,-2,dp(38));options.addView(new View(MainActivity.this),new LinearLayout.LayoutParams(0,1,1));options.addView(clear,-2,dp(38));
+            options.setPadding(0,dp(8),0,dp(14));body.addView(options);
+            ScrollView scroll=new ScrollView(MainActivity.this);scroll.addView(rows);body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+            custom.setOnClickListener(v->chooseDays());clear.setOnClickListener(v->confirm(records,true));
+            used.setPadding(dp(4),dp(10),0,dp(14));body.addView(used);
+            FrameLayout safe=new FrameLayout(MainActivity.this);safe.setFitsSystemWindows(true);
+            safe.addView(body,new FrameLayout.LayoutParams(-1,-1));
+            dialog.setContentView(safe);dialog.setCanceledOnTouchOutside(true);
+            android.view.Window window=dialog.getWindow();window.setGravity(Gravity.END|Gravity.TOP);
+            window.setBackgroundDrawable(new ColorDrawable(0xfff6f7fb));window.setDimAmount(.34f);
+            currentDrawer=this;dialog.setOnDismissListener(d->{if(currentDrawer==this)currentDrawer=null;});
+            dialog.show();resize();
+
+            reload(null);
+        }
+        void resize(){dialog.getWindow().setLayout(Math.round(getWindow().getDecorView().getWidth()*.8f),-1);}
+        void chooseDays(){
+            LinearLayout box=horizontalRow();box.setPadding(dp(20),dp(14),dp(20),dp(8));
+            box.addView(text("最长保存天数：",16,PRIMARY_TEXT,false));EditText number=new EditText(MainActivity.this);
+            number.setInputType(InputType.TYPE_CLASS_NUMBER);number.setText(String.valueOf(days()));number.selectAll();
+            box.addView(number,new LinearLayout.LayoutParams(0,-2,1));box.addView(text(" 天",16,PRIMARY_TEXT,false));
+            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("自定义").setView(box)
+                .setMessage("从保存时算起，超期记录会自动清理。").setNegativeButton("取消",null).setPositiveButton("确定",null).show();
+            d.getButton(-1).setOnClickListener(v->{
+                int value=parseInt(number.getText().toString(),0);
+                if(value<1||value>36500){number.setError("请输入 1 至 36500 天");return;}
+                getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).apply();
+                d.dismiss();reload(null);
+            });
+        }
+        void confirm(java.util.Collection<EditStore.Entry> entries,boolean all){
+            List<EditStore.Entry> remove=new ArrayList<>(entries);int n=remove.size();if(n==0)return;
+            String message=all?"确认清空所有素材吗？":n==1?"确认删除这条素材吗？":"确认删除这些（"+n+"条）素材吗？";
+            new AlertDialog.Builder(MainActivity.this).setMessage(message).setNegativeButton("否",null)
+                .setPositiveButton("是",(d,i)->reload(remove)).show();
+        }
+        void reload(List<EditStore.Entry> remove){
+            clear.setEnabled(false);custom.setEnabled(false);rows.removeAllViews();selection.clear();
+            int ttl=days();custom.setText("自定义 · "+ttl+" 天");Set<String> active=pins();
+            executor.execute(()->{
+                try{
+                    List<EditStore.Entry> result=remove==null?editStore.prune(ttl,active):editStore.remove(remove,ttl,active);
+                    Set<String> referenced=new HashSet<>();
+                    for(EditStore.Entry item:result)referenced.addAll(item.refs);
+                    long bytes=0;for(String id:referenced)bytes+=editStore.asset(id).length();
+                    String summary="记录素材占用 "+android.text.format.Formatter.formatFileSize(MainActivity.this,bytes);
+                    runOnUiThread(()->{
+                        if(!dialog.isShowing()||isDestroyed())return;
+                        used.setText(result.isEmpty()?"":summary);
+                        clear.setEnabled(!result.isEmpty());custom.setEnabled(true);records=result;
+                        if(result.isEmpty())rows.addView(text("暂无记录，点“保存剪辑”后可在这里继续编辑。",14,SECONDARY_TEXT,false));
+                        for(EditStore.Entry entry:result)add(entry);
+                    });
+                }catch(Exception e){runOnUiThread(()->{dialog.dismiss();toast("剪辑记录操作失败："+e.getMessage());});}
+            });
+        }
+        void add(EditStore.Entry entry){
+            LinearLayout row=horizontalRow();row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(4),dp(9),dp(8),dp(9));
+            row.setBackground(roundRect(0xffffffff,13));CheckBox mark=new CheckBox(MainActivity.this);
+            mark.setContentDescription("选择 "+entry.title);row.addView(mark,dp(36),dp(44));
+            TextView x=text("×",18,0xffcc354c,true);x.setContentDescription("删除");x.setGravity(Gravity.CENTER);x.setBackground(roundRect(0xffffe7ea,14));
+            row.addView(x,dp(26),dp(26));
+            LinearLayout desc=column();desc.setPadding(dp(10),0,0,0);
+            TextView label=text(entry.title,14,PRIMARY_TEXT,true);label.setMaxLines(2);label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            desc.addView(label);desc.addView(text(android.text.format.DateFormat.format("yyyy-MM-dd  HH:mm:ss",entry.saved).toString(),12,SECONDARY_TEXT,false));
+            row.addView(desc,new LinearLayout.LayoutParams(0,-2,1));
+            mark.setOnCheckedChangeListener((b,on)->{
+                if(on)selection.add(entry);else selection.remove(entry);
+                row.setBackground(roundRect(on?0xffe6e6ff:0xffffffff,13));
+            });
+            row.setOnLongClickListener(v->{mark.toggle();return true;});
+            row.setOnClickListener(v->{if(!selection.isEmpty())mark.toggle();else{dialog.dismiss();transferDraft(null,entry,null);}});
+            x.setOnClickListener(v->confirm(selection.size()>1||selection.contains(entry)?selection:Collections.singleton(entry),false));
+            LinearLayout.LayoutParams lp=matchWrap();lp.bottomMargin=dp(9);rows.addView(row,lp);
+        }
+    }
+    private String habitKey(List<SelectedItem> items){
+        String key=null;
+        for(SelectedItem item:items){
+            String name=item.name;int dot=name.lastIndexOf('.');
+            String ext=dot<0?"":name.substring(dot+1).toLowerCase(Locale.ROOT);
+            if("jpeg".equals(ext))ext="jpg";
+            String next=item.sourceFormat.name()+"."+(ext.matches("[a-z0-9]{1,10}")?ext:"");
+            if(key!=null&&!key.equals(next))return null;
+            key=next;
+        }
+        return key;
+    }
+    private String pendingHabit;
+    private int pendingFormat;
+    private void rememberOutput(){
+        if(pendingHabit==null)return;
+        android.content.SharedPreferences prefs=getSharedPreferences("formatVotes",MODE_PRIVATE);
+        prefs.edit().putString(pendingHabit,FormatHabit.add(prefs.getString(pendingHabit,""),pendingFormat)).apply();
+        pendingHabit=null;
+    }
+    private void suggestOutput(){
+        String key=habitKey(selectedItems);if(key==null)return;
+        int guess=FormatHabit.predict(getSharedPreferences("formatVotes",MODE_PRIVATE).getString(key,""));
+        if(guess>=0&&visibleOutputFormats.contains(guess))setSelectedOutputFormat(guess);
     }
 
     private void showGuide(){
@@ -9133,7 +9501,8 @@ public class MainActivity extends Activity {
                 inserted.add(next);
             }
             clips.addAll(slot,inserted);
-            rebuild(start);
+            rebuild(first?Math.min(resumeCursor,Math.max(0,clips.stream().mapToLong(SelectedItem::durationUs).sum()-1)):start);
+            if(first)resumeCursor=0;
         }
         long total(){return starts[starts.length-1];}
         long cursor(){
@@ -9711,7 +10080,7 @@ public class MainActivity extends Activity {
         }
         void commit(int format){
             if(index<0||loading||closed||busy)return;
-            pause();animationEdits=AnimationEdits.NONE;projectCover=cover;projectTitles=titles;projectInset=inset;
+            pause();long savedPosition=cursor();animationEdits=AnimationEdits.NONE;projectCover=cover;projectTitles=titles;projectInset=inset;
             List<SelectedItem> output=grouped(clips);
             int n=0;
             for(int i=0;i<selectedItems.size();){
@@ -9726,7 +10095,7 @@ public class MainActivity extends Activity {
             if(format<0){
                 if(selectedOutputFormat()<3 || selectedOutputFormat()>6)setSelectedOutputFormat(
                         clips.stream().anyMatch(c->c.isVideo() || c.still())?preferredVideoFormat():3);
-                if(afterSave!=null)afterSave.run();return;
+                transferDraft(new Draft().capture(clips,savedPosition),null,afterSave);return;
             }
             selectedRecycler.post(()->{
                 if(isDestroyed()||isFinishing()||busy)return;
@@ -9765,6 +10134,7 @@ public class MainActivity extends Activity {
 
         final boolean qualityWasTouched = qualityTouched;
         final List<SelectedItem> items = new ArrayList<>(inputs);
+        pendingHabit=habitKey(items);pendingFormat=selectedFormat;
         final boolean split=items.size()>1&&(separate()||isStaticOutputFormat(selectedFormat)||isTextOutputFormat(selectedFormat)
                 ||selectedFormat==9||selectedFormat==10||selectedFormat==27||selectedFormat==12||selectedFormat==ORIGINAL);
         keepOriginalTier=!manualPlanOverride&&planTier==3&&selectedFormat==planFormat&&activePlan!=null&&resolutionPosition==7&&
@@ -11913,7 +12283,7 @@ public class MainActivity extends Activity {
                     cleanupPending();
                     setBusy(false);
                     statusText.setText("");statusText.setVisibility(View.GONE);
-                    toast("批量保存完成");
+                    rememberOutput();toast("批量保存完成");
                 });
             } catch (Throwable error) {
                 boolean cancelled = cancelRequested || Thread.currentThread().isInterrupted()
@@ -11968,14 +12338,15 @@ public class MainActivity extends Activity {
                 }
                 checkCancelled();
                 out.flush();
+                }
+                checkCancelled();
                 source.delete();
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    showStatus("保存成功：" + savedName);
+                    rememberOutput();showStatus("保存成功：" + savedName);
                     toast("已保存");
                 });
-                }
             } catch (Throwable error) {
                 boolean cancelled = cancelRequested || Thread.currentThread().isInterrupted()
                         || error instanceof CancelledException;
@@ -12061,7 +12432,7 @@ public class MainActivity extends Activity {
                     animationEdits = AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;
                     backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;originalVolume=1f;musicVolume=.5f;
                     musicLoop=true;musicStartSeconds=0;audioFadeInSeconds=0;audioFadeOutSeconds=0;
-                    selectedAdapter.notifyDataSetChanged();
+                    releaseUnusedEdits();selectedAdapter.notifyDataSetChanged();
                     updateSelectionUi();
                 })
                 .show();
@@ -12076,7 +12447,7 @@ public class MainActivity extends Activity {
         });
         // A plan captures the current selection. Never export a new file using the previous first item's settings.
         if(byteLimit>0&&isStaticOutputFormat(planFormat)&&!sourcePlanItems.equals(selectedItems))clearSizePlan();
-        if(selectedItems.isEmpty()){clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
+        if(selectedItems.isEmpty()){resumeCursor=0;clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
         int images = 0;
         int videos = 0;
         int pdfs = 0;
@@ -13088,6 +13459,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if(currentDrawer!=null)currentDrawer.dialog.dismiss();
         if(collageEditor!=null)collageEditor.dialog.dismiss();
         for(File file:collageFiles)file.delete();
         if (activeAudioDialog != null) activeAudioDialog.dismiss();
@@ -23126,6 +23498,211 @@ public class Build37Test {
             FaxScan.resize(noise,64,80,32,40);
         }
         assertNull(FaxScan.resize(new byte[12],20000,20000,128,128));
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/FormatHabit.java': r'''package com.qi.formatconverter;
+
+/** Last 24 successful saves plus the confirmed preference and one tolerated departure. */
+final class FormatHabit {
+    private static String history(String record){
+        int split=record.indexOf('|');return split<0?record:record.substring(split+1);
+    }
+    private static int qualified(String recent,int end){
+        int start=Math.max(0,end-24), n=end-start;
+        if(n<10)return -1;
+        char last=recent.charAt(end-1);
+        int agree=0;
+        for(int i=start;i<end;i++)if(recent.charAt(i)==last)agree++;
+        return agree*5>=4*n&&(recent.charAt(end-2)==last||recent.charAt(end-3)==last)?last-'A':-1;
+    }
+    // A plain vote string is the old on-disk format; read it without discarding history.
+    static int predict(String record){
+        if(record.length()>=3&&record.charAt(2)=='|')return record.charAt(0)=='-'?-1:record.charAt(0)-'A';
+        return qualified(record,record.length());
+    }
+    static String add(String record,int format){
+        int previous=predict(record);
+        int misses=record.length()>=3&&record.charAt(2)=='|'&&record.charAt(1)=='1'?1:0;
+        String value=history(record)+(char)('A'+format);
+        value=value.substring(Math.max(0,value.length()-24));
+        int current=qualified(value,value.length());
+        if(current>=0){previous=current;misses=0;}
+        else if(previous>=0&&format!=previous&&++misses>=2){previous=-1;misses=0;}
+        // Returning to the old format preserves it even if the rolling ratio has not recovered.
+        return ""+(previous<0?'-':(char)('A'+previous))+(misses==1?'1':'0')+'|'+value;
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/EditStore.java': r'''package com.qi.formatconverter;
+
+import java.io.*;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.util.*;
+
+/** A record is published only after every referenced object has been synced.
+ * Only the small headers are read for listing, pruning, and garbage collection. */
+final class EditStore {
+    static final int MAGIC=0x46434501, KEEP=15;
+    static final Object LOCK=new Object();
+    final File root,objects;
+    EditStore(File root){this.root=root;objects=new File(root,"objects");}
+    interface Input {InputStream open()throws Exception;default String extension(){return "";}}
+    interface Body {void write(DataOutputStream out)throws Exception;}
+    static final class Entry {
+        final File file;
+        final long saved;
+        final String title;
+        final List<String> refs=new ArrayList<>();
+        Entry(File file,DataInputStream in)throws IOException{
+            this.file=file;
+            if(in.readInt()!=MAGIC)throw new IOException("无法读取此版本的剪辑记录");
+            saved=in.readLong();title=in.readUTF();
+            int count=in.readInt();
+            if(count<1||count>100000)throw new IOException("记录信息不完整");
+            for(int i=0;i<count;i++){
+                String name=in.readUTF();
+                if(!name.matches("[a-f0-9]{64}(?:[.][a-z0-9]{1,10})?"))throw new IOException("素材标识无效");
+                refs.add(name);
+            }
+        }
+    }
+    File asset(String name){return new File(objects,name);}
+    String local(File source){
+        return source!=null && objects.equals(source.getParentFile()) && source.getName().matches("[a-f0-9]{64}(?:[.][a-z0-9]{1,10})?") ? source.getName():null;
+    }
+    static void check() throws InterruptedIOException {
+        if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("已取消");
+    }
+    String ingest(Input input,byte[] chunk)throws Exception{
+        File tmp=File.createTempFile("copy-",".part",root);
+        try{
+            MessageDigest digest=MessageDigest.getInstance("SHA-256");
+            try(InputStream in=input.open();FileOutputStream out=new FileOutputStream(tmp)){
+                if(in==null)throw new IOException("无法打开素材");
+                int n;
+                while((n=in.read(chunk))!=-1){
+                    check();out.write(chunk,0,n);digest.update(chunk,0,n);
+                }
+                out.getFD().sync();
+            }
+            if(tmp.length()==0)throw new IOException("素材为空");
+            String key=String.format(Locale.ROOT,"%064x",new java.math.BigInteger(1,digest.digest()));
+            String suffix=input.extension();
+            if(suffix.matches("[.][a-z0-9]{1,10}"))key+=suffix;
+            File dest=asset(key);
+            if(dest.length()!=tmp.length())Files.move(tmp.toPath(),dest.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+            return key;
+        }finally{tmp.delete();}
+    }
+    Entry save(String title,List<Input> sources,List<String> reuse,Body body,int days,Set<String> pins)throws Exception{
+        synchronized(LOCK){
+            Files.createDirectories(objects.toPath());
+            File tmp=File.createTempFile("edit-",".part",root);
+            File file=new File(root,UUID.randomUUID()+".edit");
+            try{
+                List<String> refs=new ArrayList<>();
+                byte[] chunk=new byte[262144];
+                for(int i=0;i<sources.size();i++){
+                    check();
+                    String key=reuse.get(i);
+                    if(key==null)key=ingest(sources.get(i),chunk);
+                    if(!asset(key).isFile())throw new IOException("缺少素材");
+                    refs.add(key);
+                }
+                try(FileOutputStream f=new FileOutputStream(tmp);DataOutputStream out=new DataOutputStream(new BufferedOutputStream(f))){
+                    out.writeInt(MAGIC);out.writeLong(System.currentTimeMillis());out.writeUTF(title);
+                    out.writeInt(refs.size());for(String key:refs)out.writeUTF(key);
+                    body.write(out);out.flush();f.getFD().sync();
+                }
+                check();
+                Files.move(tmp.toPath(),file.toPath(),StandardCopyOption.ATOMIC_MOVE);
+                try(DataInputStream in=open(file)){return new Entry(file,in);}
+            }finally{tmp.delete();prune(days,pins);}
+        }
+    }
+    DataInputStream open(File file)throws IOException{return new DataInputStream(new BufferedInputStream(new FileInputStream(file)));}
+    List<Entry> prune(int days,Set<String> pins)throws IOException{
+        synchronized(LOCK){
+            List<Entry> entries=new ArrayList<>();
+            if(!root.isDirectory())return entries;
+            File[] all=root.listFiles();if(all==null)throw new IOException("无法读取剪辑目录");
+            boolean safe=true;
+            for(File file:all){
+                if(file.getName().endsWith(".part"))file.delete();
+                if(!file.getName().endsWith(".edit"))continue;
+                try(DataInputStream in=open(file)){entries.add(new Entry(file,in));}
+                catch(IOException ex){safe=false;}
+            }
+            entries.sort((a,b)->Long.compare(b.saved,a.saved));
+            long cutoff=System.currentTimeMillis()-86400000L*Math.max(1,days);
+            Set<String> keep=new HashSet<>(pins);
+            for(int i=0;i<entries.size();){
+                Entry e=entries.get(i);
+                if((i>=KEEP||e.saved<cutoff)&&e.file.delete()){entries.remove(i);continue;}
+                keep.addAll(e.refs);i++;
+            }
+            File[] stored=objects.listFiles();
+            if(safe&&stored!=null)for(File f:stored)if(!keep.contains(f.getName()))f.delete();
+            return entries;
+        }
+    }
+    List<Entry> remove(Collection<Entry> selected,int days,Set<String> pins)throws IOException{
+        synchronized(LOCK){
+            for(Entry e:selected)Files.deleteIfExists(e.file.toPath());
+            return prune(days,pins);
+        }
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/EditStoreTest.java': r'''package com.qi.formatconverter;
+import java.io.*;
+import java.util.*;
+import java.nio.file.*;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class EditStoreTest {
+    @Test public void copiesAreIndependentAndPruned()throws Exception{
+        File root=Files.createTempDirectory("records").toFile();
+        EditStore s=new EditStore(root);
+        File original=new File(root,"test.mp4");byte[] src=new byte[524321];new Random(9).nextBytes(src);Files.write(original.toPath(),src);
+        EditStore.Input input=()->new FileInputStream(original);
+        for(int i=0;i<17;i++)s.save("a",Arrays.asList(input),Arrays.asList((String)null),out->out.writeLong(3),45,Collections.emptySet());
+        List<EditStore.Entry> entries=s.prune(45,Collections.emptySet());
+        assertEquals(15,entries.size());assertEquals(1,s.objects.list().length);
+        original.delete();
+        String key=entries.get(0).refs.get(0);
+        assertArrayEquals(src,Files.readAllBytes(s.asset(key).toPath()));
+        s.remove(entries.subList(1,15),45,Collections.emptySet());
+        assertTrue(s.asset(key).exists());
+        try{s.save("failed",Arrays.asList(input),Arrays.asList((String)null),out->{},45,Collections.emptySet());fail();}catch(IOException expected){}
+        assertEquals(1,s.prune(45,Collections.emptySet()).size());
+        try(RandomAccessFile f=new RandomAccessFile(entries.get(0).file,"rw")){f.seek(4);f.writeLong(System.currentTimeMillis()-46*86400000L);}
+        assertTrue(s.prune(45,Collections.singleton(key)).isEmpty());assertTrue(s.asset(key).exists());
+        s.prune(45,Collections.emptySet());assertFalse(s.asset(key).exists());
+        s.objects.delete();root.delete();
+    }
+    @Test public void learnsAndForgets(){
+        String r="";
+        for(int i=0;i<9;i++)r=FormatHabit.add(r,4);
+        assertEquals(-1,FormatHabit.predict(r));r=FormatHabit.add(r,4);assertEquals(4,FormatHabit.predict(r));
+        String stable=r;
+        r=FormatHabit.add(r,7);assertEquals(4,FormatHabit.predict(r));
+        assertEquals(4,FormatHabit.predict(FormatHabit.add(r,4)));
+        assertEquals(-1,FormatHabit.predict(FormatHabit.add(r,8)));
+        r=FormatHabit.add(r,7);assertEquals(-1,FormatHabit.predict(r));
+        for(int i=0;i<21;i++)r=FormatHabit.add(r,7);
+        assertEquals(7,FormatHabit.predict(r));assertEquals(24,r.substring(r.indexOf('|')+1).length());
+        // At the 80% boundary a single departure still gets the grace period.
+        String boundary="EEHHEEEEEE";
+        assertEquals(4,FormatHabit.predict(boundary));
+        assertEquals(4,FormatHabit.predict(FormatHabit.add(boundary,7)));
+        assertEquals(-1,FormatHabit.predict(FormatHabit.add(FormatHabit.add(boundary,7),8)));
+        String returned=FormatHabit.add(FormatHabit.add(boundary,7),4);
+        assertEquals(4,FormatHabit.predict(returned));
+        assertEquals(-1,FormatHabit.predict(FormatHabit.add(returned,8)));
+        assertEquals(4,FormatHabit.predict(FormatHabit.add(stable,7)));
     }
 }
 ''',
