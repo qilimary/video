@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.4.8 — readable, self-contained Android project generator.
+"""Format Converter v8.4.9 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -874,16 +874,16 @@ final class MusicPreviewSync {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.4.8
+    'README.md': r'''# 格式转换器 Android v8.4.9
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
 
-## v8.4.8 构建 47
+## v8.4.9 构建 48
 
-- 图片拼接：长图、横向、宫格、自由、漫画；可调整间距、外框、背景、顺序，保存至转换列表。
+- 图片拼接：长图、横向、宫格、自由、漫画；可调整间距、外框、背景、旋转，预览拖动或长按缩略图换序，保存至转换列表。
 
 ## v8.4.7 构建 46
 
@@ -1103,8 +1103,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 47
-        versionName '8.4.8'
+        versionCode 48
+        versionName '8.4.9'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -5210,6 +5210,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.graphics.Paint;
+import android.graphics.Point;
 import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -5229,6 +5230,7 @@ import android.text.TextWatcher;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
+import android.view.DragEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -6593,46 +6595,38 @@ public class MainActivity extends Activity {
         final List<CollagePhoto> photos=new ArrayList<>();
         final android.app.Dialog dialog=new android.app.Dialog(MainActivity.this);
         final ExecutorService worker=Executors.newSingleThreadExecutor();
-        LinearLayout root,buttons,thumbRow; TextView info; final List<CollagePhoto> shownThumbs=new ArrayList<>(); Spinner modeChoice,colsChoice,comicChoice,bgChoice; SeekBar gapBar,edgeBar;
-        Button add,remove,up,down,rotate,crop,fill,match,save,smaller,larger; CollageView preview;
-        int mode,cols=2,comic=1,bg=Color.WHITE,selected=-1; double gap,edge; boolean loading,matched; volatile boolean closed;
+        LinearLayout root,buttons,thumbRow; TextView info; final List<CollagePhoto> shownThumbs=new ArrayList<>(); final Button[] modeButtons=new Button[5]; Spinner colsChoice,comicChoice,bgChoice; SeekBar gapBar,edgeBar;
+        Button add,remove,rotate,save; CollageView preview;
+        int mode,cols=2,comic=1,bg=Color.WHITE,selected=-1; double gap,edge; boolean loading; volatile boolean closed;
         CollageLayout layout;
         void show(){
             root=new LinearLayout(MainActivity.this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(10),dp(8),dp(10),dp(8));
-            LinearLayout head=horizontalRow();Button close=createButton("取消",false);head.addView(close,new LinearLayout.LayoutParams(0,dp(42),1));
-            save=createButton("保存拼接",true);head.addView(save,new LinearLayout.LayoutParams(0,dp(42),2));root.addView(head,matchWrap());close.setOnClickListener(v->dialog.dismiss());save.setOnClickListener(v->save());
+            LinearLayout head=horizontalRow();head.setPadding(0,0,0,dp(4));Button close=createButton("取消",false);head.addView(close,new LinearLayout.LayoutParams(0,dp(42),1));applyEditButtonStyle(close,true);
+            save=createButton("保存拼接",true);LinearLayout.LayoutParams saveParams=new LinearLayout.LayoutParams(0,dp(42),2);saveParams.setMarginStart(dp(6));head.addView(save,saveParams);root.addView(head,matchWrap());close.setOnClickListener(v->dialog.dismiss());save.setOnClickListener(v->save());
             preview=new CollageView();root.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
             android.widget.HorizontalScrollView thumbScroll=new android.widget.HorizontalScrollView(MainActivity.this);thumbScroll.setHorizontalScrollBarEnabled(false);thumbRow=new LinearLayout(MainActivity.this);thumbRow.setOrientation(LinearLayout.HORIZONTAL);thumbScroll.addView(thumbRow);root.addView(thumbScroll,new LinearLayout.LayoutParams(-1,dp(58)));
             info=text("请选择图片",12,SECONDARY_TEXT,false);root.addView(info,matchWrap());
-            modeChoice=createSpinner(new String[]{"纵向长图","横向拼接","宫格拼接","自由拼接","漫画拼接"});root.addView(modeChoice,new LinearLayout.LayoutParams(-1,dp(42)));
-            LinearLayout options=horizontalRow();colsChoice=createSpinner(new String[]{"1列","2列","3列","4列","5列","6列"});colsChoice.setSelection(1);options.addView(colsChoice,new LinearLayout.LayoutParams(0,dp(42),1));
+            LinearLayout modes=horizontalRow();modes.setPadding(0,dp(3),0,0);String[] labels={"纵向","横向","宫格","自由","漫画"};
+            for(int k=0;k<labels.length;k++){final int m=k;Button v=new Button(MainActivity.this);v.setText(labels[k]);v.setTextSize(12);v.setMinHeight(0);v.setMinimumHeight(0);v.setMinWidth(0);v.setMinimumWidth(0);v.setPadding(dp(2),dp(5),dp(2),dp(3));v.setGravity(Gravity.CENTER);v.setAllCaps(false);v.setCompoundDrawablePadding(dp(2));modeButtons[k]=v;LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(51),1);if(k>0)lp.setMarginStart(dp(3));modes.addView(v,lp);v.setOnClickListener(t->{if(!loading&&mode!=m){mode=m;if(mode==CollageLayout.COMIC&&gapBar.getProgress()==0)gapBar.setProgress(10);refresh();}});}root.addView(modes,matchWrap());
+            LinearLayout options=horizontalRow();options.setPadding(0,dp(2),0,0);colsChoice=createSpinner(new String[]{"1列","2列","3列","4列","5列","6列"});colsChoice.setSelection(1);options.addView(colsChoice,new LinearLayout.LayoutParams(0,dp(42),1));
             comicChoice=createSpinner(new String[]{"双格优先","大格优先","均分漫画"});comicChoice.setSelection(1);options.addView(comicChoice,new LinearLayout.LayoutParams(0,dp(42),1));
             bgChoice=createSpinner(new String[]{"白色背景","黑色背景","透明背景","灰色背景"});options.addView(bgChoice,new LinearLayout.LayoutParams(0,dp(42),1));root.addView(options,matchWrap());
             gapBar=sliderRow("间距",root);edgeBar=sliderRow("外边框",root);
-            buttons=horizontalRow();add=action(buttons,"＋图片",()->pick());remove=action(buttons,"删除",()->{if(valid()){photos.remove(selected).thumb.recycle();selected=Math.min(selected,photos.size()-1);invalidateMatch();refresh();}});
-            up=action(buttons,"前移",()->move(-1));down=action(buttons,"后移",()->move(1));root.addView(buttons,matchWrap());
-            LinearLayout tools=horizontalRow();rotate=action(tools,"旋转",()->{if(valid()){CollageLayout.Item p=photos.get(selected).item;p.rotation=(p.rotation+90)%360;invalidateMatch();refresh();}});
-            crop=action(tools,"裁剪",()->cropPhoto());
-            fill=action(tools,"填满/完整",()->{if(valid()){CollagePhoto p=photos.get(selected);p.item.fill=!(p.item.fill!=null?p.item.fill:mode==CollageLayout.COMIC);refresh();}});
-            smaller=action(tools,"缩小",()->zoom(.9));larger=action(tools,"放大",()->zoom(1.1));root.addView(tools,matchWrap());
-            match=createButton("自动去除截图重叠",false);root.addView(match,new LinearLayout.LayoutParams(-1,dp(42)));match.setOnClickListener(v->match());
+            buttons=horizontalRow();buttons.setPadding(0,dp(4),0,0);add=action(buttons,"＋图片",()->pick());remove=action(buttons,"删除",()->{if(valid()){photos.remove(selected).thumb.recycle();selected=Math.min(selected,photos.size()-1);refresh();}});
+            rotate=action(buttons,"旋转",()->{if(valid()){CollageLayout.Item p=photos.get(selected).item;p.rotation=(p.rotation+90)%360;refresh();}});root.addView(buttons,matchWrap());
             AdapterView.OnItemSelectedListener change=new AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> p){} public void onItemSelected(AdapterView<?> p,View v,int index,long id){
-                if(loading)return;int next=modeChoice.getSelectedItemPosition();if(mode!=next){mode=next;invalidateMatch();if(mode==CollageLayout.COMIC&&gapBar.getProgress()==0)gapBar.setProgress(10);}cols=colsChoice.getSelectedItemPosition()+1;comic=comicChoice.getSelectedItemPosition();bg=new int[]{Color.WHITE,Color.BLACK,Color.TRANSPARENT,0xffdddddd}[Math.max(0,bgChoice.getSelectedItemPosition())];refresh();}};
-            for(Spinner s:new Spinner[]{modeChoice,colsChoice,comicChoice,bgChoice})s.setOnItemSelectedListener(change);
+                if(loading)return;cols=colsChoice.getSelectedItemPosition()+1;comic=comicChoice.getSelectedItemPosition();bg=new int[]{Color.WHITE,Color.BLACK,Color.TRANSPARENT,0xffdddddd}[Math.max(0,bgChoice.getSelectedItemPosition())];refresh();}};
+            for(Spinner s:new Spinner[]{colsChoice,comicChoice,bgChoice})s.setOnItemSelectedListener(change);
             dialog.setContentView(root);dialog.setOnDismissListener(d->{closed=true;collageEditor=null;worker.shutdown();if(!loading)dispose();});dialog.show();
             if(dialog.getWindow()!=null)dialog.getWindow().setLayout(-1,-1);
             List<Uri> initial=new ArrayList<>();for(SelectedItem i:selectedItems)if(i.still()||i.sourceFormat==SourceFormat.GIF)initial.add(i.uri);
             refresh();if(initial.isEmpty())pick();else load(initial);
         }
-        Button action(LinearLayout row,String label,Runnable r){Button b=createButton(label,false);b.setTextSize(12);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(2),0,dp(2),0);row.addView(b,new LinearLayout.LayoutParams(0,dp(40),1));b.setOnClickListener(v->{if(!loading)r.run();});return b;}
+        Button action(LinearLayout row,String label,Runnable r){Button b=createButton(label,false);b.setTextSize(12);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(2),0,dp(2),0);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(40),1);if(row.getChildCount()>0)lp.setMarginStart(dp(5));row.addView(b,lp);applyEditButtonStyle(b,true);b.setOnClickListener(v->{if(!loading)r.run();});return b;}
         SeekBar sliderRow(String name,LinearLayout parent){LinearLayout row=horizontalRow();row.setPadding(0,0,0,0);TextView label=text(name,12,PRIMARY_TEXT,false);row.addView(label,new LinearLayout.LayoutParams(dp(64),dp(32)));SeekBar s=new SeekBar(MainActivity.this);s.setMax(80);row.addView(s,new LinearLayout.LayoutParams(0,dp(32),1));parent.addView(row,matchWrap());s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}public void onProgressChanged(SeekBar b,int p,boolean user){if(b==gapBar)gap=p;else edge=p;refresh();}});return s;}
         boolean valid(){return selected>=0&&selected<photos.size();}
-        void move(int d){if(valid()&&selected+d>=0&&selected+d<photos.size()){Collections.swap(photos,selected,selected+d);selected+=d;invalidateMatch();refresh();}}
+        void reorder(int from,int to){if(closed||loading||from<0||to<0||from>=photos.size()||to>=photos.size())return;CollagePhoto photo=photos.remove(from);photos.add(to,photo);selected=to;refresh();}
         void zoom(double by){if(valid()&&mode==CollageLayout.FREE){CollageLayout.Item i=photos.get(selected).item;i.scale=CollageLayout.clamp(i.scale*by,.05,3);refresh();}}
-        void cropPhoto(){if(!valid())return;CollageLayout.Item i=photos.get(selected).item;LinearLayout pane=new LinearLayout(MainActivity.this);pane.setOrientation(LinearLayout.VERTICAL);pane.setPadding(dp(18),dp(4),dp(18),dp(4));
-            final double[] values={i.left,i.top,i.right,i.bottom};String[] names={"左侧","顶部","右侧","底部"};for(int k=0;k<4;k++){final int n=k;TextView label=text(names[k]+" "+Math.round(values[k]*100)+"%",13,PRIMARY_TEXT,false);pane.addView(label);SeekBar bar=new SeekBar(MainActivity.this);bar.setMax(45);bar.setProgress((int)Math.round(values[k]*100));pane.addView(bar);bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar v){}public void onStopTrackingTouch(SeekBar v){}public void onProgressChanged(SeekBar v,int progress,boolean user){values[n]=progress/100.0;label.setText(names[n]+" "+progress+"%");}});}
-            new AlertDialog.Builder(MainActivity.this).setTitle("裁剪原图四边").setView(pane).setNegativeButton("取消",null).setNeutralButton("还原",(d,w)->{i.left=i.top=i.right=i.bottom=0;invalidateMatch();refresh();}).setPositiveButton("确定",(d,w)->{i.left=values[0];i.top=values[1];i.right=values[2];i.bottom=values[3];invalidateMatch();refresh();}).show();}
-        void invalidateMatch(){matched=false;for(CollagePhoto p:photos)p.item.trim=0;}
         void pick(){if(loading)return;Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.addCategory(Intent.CATEGORY_OPENABLE);i.setType("image/*");i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true);i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);startActivityForResult(i,REQUEST_COLLAGE);}
         void load(List<Uri> uris){
             if(loading||closed)return;int remaining=60-photos.size();List<Uri> input=new ArrayList<>();
@@ -6641,31 +6635,28 @@ public class MainActivity extends Activity {
             worker.execute(()->{List<CollagePhoto> got=new ArrayList<>();int errors=0;
                 for(Uri u:input){if(closed)break;try{got.add(readCollagePhoto(u));}catch(Exception|OutOfMemoryError ex){errors++;}}
                 final int failed=errors;runOnUiThread(()->{loading=false;if(closed){for(CollagePhoto p:got)p.thumb.recycle();dispose();return;}
-                    for(CollagePhoto p:got){int k=photos.size();p.item.x=.2+(k%3)*.3;p.item.y=.2+(k/3%3)*.3;photos.add(p);}if(!photos.isEmpty()&&selected<0)selected=0;invalidateMatch();refresh();if(failed>0)toast(failed+"张图片读取失败");});});
+                    for(CollagePhoto p:got){int k=photos.size();p.item.x=.2+(k%3)*.3;p.item.y=.2+(k/3%3)*.3;photos.add(p);}if(!photos.isEmpty()&&selected<0)selected=0;refresh();if(failed>0)toast(failed+"张图片读取失败");});});
         }
         void dispose(){for(CollagePhoto p:photos)if(!p.thumb.isRecycled())p.thumb.recycle();photos.clear();}
-        void refresh(){if(closed||preview==null||modeChoice==null||match==null)return;
+        void refresh(){if(closed||preview==null||modeButtons[4]==null||add==null||edgeBar==null)return;
             List<CollageLayout.Item> a=new ArrayList<>();for(CollagePhoto p:photos)a.add(p.item);
             layout=CollageLayout.build(a,mode,cols,gap,edge,comic);
-            int[] dims=dimensions();info.setText(loading?"正在处理图片…":photos.size()+" 张 · "+dims[0]+" × "+dims[1]+(valid()?" · 选中第"+(selected+1)+"张":"")+(matched?" · 已匹配重叠":""));
+            int[] dims=dimensions();info.setText(loading?"正在处理图片…":photos.size()+" 张 · "+dims[0]+" × "+dims[1]);
             colsChoice.setVisibility(mode==CollageLayout.GRID?View.VISIBLE:View.GONE);comicChoice.setVisibility(mode==CollageLayout.COMIC?View.VISIBLE:View.GONE);
-            match.setVisibility(mode==CollageLayout.VERTICAL?View.VISIBLE:View.GONE);match.setEnabled(!loading&&photos.size()>1);match.setText(matched?"恢复原始拼接":"自动去除截图重叠");
-            save.setEnabled(!loading&&!photos.isEmpty());add.setEnabled(!loading);for(Button b:new Button[]{remove,up,down,rotate,crop,fill,smaller,larger})b.setEnabled(!loading&&valid());
-            smaller.setVisibility(mode==CollageLayout.FREE?View.VISIBLE:View.GONE);larger.setVisibility(mode==CollageLayout.FREE?View.VISIBLE:View.GONE);
-            modeChoice.setEnabled(!loading);colsChoice.setEnabled(!loading);comicChoice.setEnabled(!loading);bgChoice.setEnabled(!loading);gapBar.setEnabled(!loading);edgeBar.setEnabled(!loading);
-            if(!shownThumbs.equals(photos)){thumbRow.removeAllViews();shownThumbs.clear();shownThumbs.addAll(photos);for(int k=0;k<photos.size();k++){final int at=k;ImageView v=new ImageView(MainActivity.this);v.setScaleType(ImageView.ScaleType.FIT_CENTER);v.setImageBitmap(photos.get(k).thumb);v.setPadding(dp(3),dp(3),dp(3),dp(3));thumbRow.addView(v,new LinearLayout.LayoutParams(dp(60),dp(54)));v.setContentDescription("第"+(k+1)+"张图片");v.setOnClickListener(t->{if(!loading){selected=at;refresh();}});}}
+            save.setEnabled(!loading&&!photos.isEmpty());applyButtonStyle(save,save.isEnabled(),true);
+            for(Button b:new Button[]{add,remove,rotate}){boolean enabled=!loading&&(b==add||valid());b.setEnabled(enabled);applyEditButtonStyle(b,enabled);}
+            EditorIcon.Kind[] icons={EditorIcon.Kind.COLLAGE_VERTICAL,EditorIcon.Kind.COLLAGE_HORIZONTAL,EditorIcon.Kind.COLLAGE_GRID,EditorIcon.Kind.COLLAGE_FREE,EditorIcon.Kind.COLLAGE_COMIC};
+            for(int k=0;k<5;k++){Button v=modeButtons[k];v.setEnabled(!loading);int color=k==mode?PRIMARY:SECONDARY_TEXT;v.setTextColor(color);v.setBackground(roundRect(k==mode?0xffeeecff:0xfff6f6f9,9));v.setCompoundDrawables(null,new EditorIcon(icons[k],color,dp(24)),null,null);}
+            colsChoice.setEnabled(!loading);comicChoice.setEnabled(!loading);bgChoice.setEnabled(!loading);gapBar.setEnabled(!loading);edgeBar.setEnabled(!loading);
+            if(!shownThumbs.equals(photos)){thumbRow.removeAllViews();shownThumbs.clear();shownThumbs.addAll(photos);for(int k=0;k<photos.size();k++){final int at=k;ImageView v=new ImageView(MainActivity.this);v.setScaleType(ImageView.ScaleType.FIT_CENTER);v.setImageBitmap(photos.get(k).thumb);v.setPadding(dp(3),dp(3),dp(3),dp(3));thumbRow.addView(v,new LinearLayout.LayoutParams(dp(60),dp(54)));v.setContentDescription("第"+(k+1)+"张图片");v.setOnClickListener(t->{if(!loading){selected=at;refresh();}});
+                final CollagePhoto photo=photos.get(k);
+                v.setOnLongClickListener(t->{if(loading)return false;selected=photos.indexOf(photo);refresh();View.DragShadowBuilder shadow=new View.DragShadowBuilder(v){@Override public void onProvideShadowMetrics(Point size,Point touch){size.set(Math.round(v.getWidth()*1.12f),Math.round(v.getHeight()*1.12f));touch.set(size.x/2,size.y/2+dp(7));}@Override public void onDrawShadow(Canvas c){c.scale(1.12f,1.12f);v.draw(c);}};boolean ok=v.startDragAndDrop(ClipData.newPlainText("collage","photo"),shadow,photo,0);if(ok){v.animate().alpha(.42f).scaleX(.94f).scaleY(.94f).setDuration(120).start();}return ok;});
+                v.setOnDragListener((t,e)->{if(!(e.getLocalState() instanceof CollagePhoto))return false;switch(e.getAction()){case DragEvent.ACTION_DRAG_STARTED:return !loading;case DragEvent.ACTION_DRAG_ENTERED:v.setTranslationY(-dp(3));return true;case DragEvent.ACTION_DRAG_EXITED:v.setTranslationY(0);return true;case DragEvent.ACTION_DROP:final int from=photos.indexOf(e.getLocalState()),to=photos.indexOf(photo);v.post(()->reorder(from,to));return true;case DragEvent.ACTION_DRAG_ENDED:v.setTranslationY(0);v.animate().alpha(1).scaleX(1).scaleY(1).setDuration(100).start();return true;default:return true;}});}}
             for(int k=0;k<thumbRow.getChildCount();k++){View v=thumbRow.getChildAt(k);v.setBackgroundColor(k==selected?0xff8d80ed:Color.TRANSPARENT);v.setEnabled(!loading);}preview.invalidate();
         }
         int[] dimensions(){double preferred=.001;for(CollagePhoto p:photos){double w=p.item.rotation%180==0?p.item.sourceW():p.item.sourceH(),h=p.item.rotation%180==0?p.item.sourceH():p.item.sourceW();preferred=Math.max(preferred,(mode==CollageLayout.HORIZONTAL?h:w)/1000.0);}
             if(mode==CollageLayout.GRID)preferred*=Math.min(cols,Math.max(1,photos.size()));else if(mode==CollageLayout.COMIC&&photos.size()>1)preferred*=1.8;else if(mode==CollageLayout.FREE)preferred*=1.6;
             return layout==null?new int[]{1,1}:layout.pixels(Math.min(4.096,preferred),Math.min(28_000_000L,memorySafePixelCap()),16384);}
-        void match(){if(loading||photos.size()<2)return;if(matched){invalidateMatch();refresh();return;}
-            loading=true;refresh();worker.execute(()->{int found=0;String error=null;double[] trims=new double[photos.size()];try{
-                for(int k=1;k<photos.size()&&!closed;k++){CollagePhoto a=photos.get(k-1),b=photos.get(k);if(a.item.rotation!=0||b.item.rotation!=0||a.item.cropped()||b.item.cropped()||Math.abs(a.item.ratio()/b.item.ratio()-1)>.06)continue;
-                    int w=96,ah=Math.min(512,Math.max(1,(int)Math.round(w/a.item.ratio()))),bh=Math.min(512,Math.max(1,(int)Math.round(w/b.item.ratio())));
-                    if(ah==512||bh==512)continue;int n=CollageLayout.overlap(sample(a.thumb,w,ah),ah,sample(b.thumb,w,bh),bh,w);if(n>0){trims[k]=n/(double)bh;found++;}}
-                }catch(Exception|OutOfMemoryError ex){error="截图匹配失败";}final int count=found;final String why=error;runOnUiThread(()->{loading=false;if(closed){dispose();return;}for(int k=0;k<photos.size();k++)photos.get(k).item.trim=trims[k];matched=count>0;refresh();toast(why!=null?why:count>0?"已匹配 "+count+" 处重叠，请检查预览":"没有可靠的重叠区域");});});}
-        int[] sample(Bitmap source,int w,int h){Bitmap b=Bitmap.createScaledBitmap(source,w,h,true);int[] a=new int[w*h];b.getPixels(a,0,w,0,0,w,h);if(b!=source)b.recycle();return a;}
         void save(){if(loading||photos.isEmpty())return;
             if(!selectedItems.isEmpty()&&selectedItems.stream().anyMatch(i->!i.still()&&i.sourceFormat!=SourceFormat.GIF)){new AlertDialog.Builder(MainActivity.this).setTitle("保存拼接").setMessage("拼接图将替换当前转换列表，原文件不会改变。是否继续？").setNegativeButton("取消",null).setPositiveButton("继续",(d,w)->saveConfirmed()).show();return;}saveConfirmed();}
         void saveConfirmed(){if(loading||photos.isEmpty())return;final int format=selectedOutputFormat();final int[] dims=dimensions();final CollageLayout l=layout;loading=true;refresh();
@@ -6680,21 +6671,24 @@ public class MainActivity extends Activity {
                     clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();if(isOutputFormatCompatible(format))setSelectedOutputFormat(format);else setSelectedOutputFormat(1);resolutionSpinner.setSelection(1);dialog.dismiss();toast("拼接已保存到转换列表，可继续设置格式和导出");});});
         }
         final class CollageView extends View {
-            float scale=1,ox,oy,downX,downY,lastX,lastY,distance;int started=-1;boolean moved,multi;
+            float scale=1,ox,oy,downX,downY,lastX,lastY,distance;int started=-1;boolean moved,multi;long liftAt;
             CollageView(){super(MainActivity.this);setBackgroundColor(0xffe1e1e5);}
             @Override protected void onDraw(Canvas c){super.onDraw(c);if(layout==null||photos.isEmpty())return;
                 scale=(float)Math.min((getWidth()-dp(12))/layout.width,(getHeight()-dp(12))/layout.height);if(scale<=0)return;ox=(getWidth()-(float)layout.width*scale)/2;oy=(getHeight()-(float)layout.height*scale)/2;
                 c.save();c.translate(ox,oy);c.scale(scale,scale);c.clipRect(0,0,(float)layout.width,(float)layout.height);Paint p=new Paint(3);p.setColor(bg==Color.TRANSPARENT?0xffcccccc:bg);c.drawRect(0,0,(float)layout.width,(float)layout.height,p);
-                for(int i=0;i<photos.size();i++)paintCollage(c,photos.get(i).thumb,photos.get(i).item,layout.boxes.get(i),mode);
-                if(valid()){CollageLayout.Box b=layout.boxes.get(selected);p.setColor(0xff7868ef);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(dp(2)/scale);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)(b.y+b.h),p);}c.restore();}
+                boolean floating=moved&&!multi&&started>=0&&started<photos.size()&&mode!=CollageLayout.FREE;
+                for(int i=0;i<photos.size();i++){if(floating&&i==started){p.setColor(0xffbdbdc8);CollageLayout.Box b=layout.boxes.get(i);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)b.y+(float)b.h,p);}else paintCollage(c,photos.get(i).thumb,photos.get(i).item,layout.boxes.get(i),mode);}
+                if(valid()){CollageLayout.Box b=layout.boxes.get(selected);p.setColor(0xff7868ef);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(dp(2)/scale);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)(b.y+b.h),p);}c.restore();
+                if(floating){CollageLayout.Box b=layout.boxes.get(started);float t=Math.min(1,(android.os.SystemClock.uptimeMillis()-liftAt)/120f);float z=1+.07f*t;float cx=ox+(float)(b.x+b.w/2)*scale+lastX-downX,cy=oy+(float)(b.y+b.h/2)*scale+lastY-downY-dp(7)*t;float w=(float)b.w*scale*z,h=(float)b.h*scale*z;Paint shadow=new Paint(3);shadow.setColor(0x33000000);c.drawRoundRect(cx-w/2+dp(2),cy-h/2+dp(3),cx+w/2+dp(2),cy+h/2+dp(3),dp(3),dp(3),shadow);c.save();c.translate(cx-w/2,cy-h/2);c.scale(scale*z,scale*z);paintCollage(c,photos.get(started).thumb,photos.get(started).item,new CollageLayout.Box(0,0,b.w,b.h),mode);c.restore();if(t<1)postInvalidateOnAnimation();}}
             int hit(float x,float y){return layout==null||scale<=0?-1:layout.hit((x-ox)/scale,(y-oy)/scale);}
             @Override public boolean onTouchEvent(MotionEvent e){if(loading||layout==null||photos.isEmpty()||scale<=0)return true;float x=e.getX(),y=e.getY();switch(e.getActionMasked()){
                 case MotionEvent.ACTION_DOWN:started=hit(x,y);downX=lastX=x;downY=lastY=y;moved=multi=false;if(started>=0){selected=started;refresh();}return true;
-                case MotionEvent.ACTION_POINTER_DOWN:multi=true;if(e.getPointerCount()==2)distance=(float)Math.hypot(e.getX(1)-x,e.getY(1)-y);return true;
+                case MotionEvent.ACTION_POINTER_DOWN:multi=true;moved=false;invalidate();if(e.getPointerCount()==2)distance=(float)Math.hypot(e.getX(1)-x,e.getY(1)-y);return true;
                 case MotionEvent.ACTION_MOVE:if(multi){if(mode==CollageLayout.FREE&&valid()&&e.getPointerCount()==2){float d=(float)Math.hypot(e.getX(1)-x,e.getY(1)-y);if(distance>4&&d>4)zoom(d/distance);distance=d;}return true;}
-                    if(Math.hypot(x-downX,y-downY)>ViewConfiguration.get(MainActivity.this).getScaledTouchSlop())moved=true;
-                    if(moved&&mode==CollageLayout.FREE&&valid()){CollageLayout.Item i=photos.get(selected).item;i.x=CollageLayout.clamp(i.x+(x-lastX)/scale/1000,0,1);i.y=CollageLayout.clamp(i.y+(y-lastY)/scale/1000,0,1);refresh();}lastX=x;lastY=y;return true;
-                case MotionEvent.ACTION_UP:if(!multi&&moved&&mode!=CollageLayout.FREE&&started>=0){int target=hit(x,y);if(target>=0&&target!=started){CollagePhoto item=photos.remove(started);photos.add(target,item);selected=target;invalidateMatch();refresh();}}return true;
+                    if(!moved&&Math.hypot(x-downX,y-downY)>ViewConfiguration.get(MainActivity.this).getScaledTouchSlop()){moved=true;liftAt=android.os.SystemClock.uptimeMillis();}
+                    if(moved&&started>=0&&mode==CollageLayout.FREE&&valid()){CollageLayout.Item i=photos.get(selected).item;i.x=CollageLayout.clamp(i.x+(x-lastX)/scale/1000,0,1);i.y=CollageLayout.clamp(i.y+(y-lastY)/scale/1000,0,1);refresh();}lastX=x;lastY=y;invalidate();return true;
+                case MotionEvent.ACTION_UP:if(!multi&&moved&&mode!=CollageLayout.FREE&&started>=0){int target=hit(x,y);if(target>=0&&target!=started)reorder(started,target);}moved=multi=false;started=-1;invalidate();return true;
+                case MotionEvent.ACTION_CANCEL:moved=multi=false;started=-1;invalidate();return true;
                 default:return true;}}
         }
     }
@@ -20164,7 +20158,7 @@ import android.graphics.drawable.Drawable;
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
     enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, OVERLAY,
-                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT }
+                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
     private final int extent;
@@ -20179,6 +20173,11 @@ final class EditorIcon extends Drawable {
         ink.setStrokeJoin(Paint.Join.ROUND);
         ink.setStyle(Paint.Style.STROKE);
         switch(kind){
+            case COLLAGE_VERTICAL:box(6,2,18,11,1);box(6,13,18,22,1);break;
+            case COLLAGE_HORIZONTAL:box(2,6,11,18,1);box(13,6,22,18,1);break;
+            case COLLAGE_GRID:for(int i=0;i<2;i++)for(int j=0;j<2;j++)box(2+i*11,2+j*11,11+i*11,11+j*11,1);break;
+            case COLLAGE_FREE:box(2,3,15,15,1);box(10,10,22,22,1);break;
+            case COLLAGE_COMIC:box(2,2,22,9,1);box(2,11,9,22,1);box(11,11,22,22,1);break;
             case SPLIT:
                 p.moveTo(2,3);p.lineTo(5,3);p.quadTo(7,3,7,5);p.lineTo(7,19);p.quadTo(7,21,5,21);p.lineTo(2,21);
                 p.moveTo(22,3);p.lineTo(19,3);p.quadTo(17,3,17,5);p.lineTo(17,19);p.quadTo(17,21,19,21);p.lineTo(22,21);
