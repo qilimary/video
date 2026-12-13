@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.4.6 — readable, self-contained Android project generator.
+"""Format Converter v8.4.7 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -28,6 +28,26 @@ final class PreviewGesture {
             move(pointer,count,px,py,slop);
             boolean tap=eligible&&at>=time&&at-time<timeout;cancel();return tap;
         }
+    }
+    /** A single finger acquires the selected effect only after crossing touch slop. */
+    static final class Drag<T> {
+        private T current;
+        private int id;
+        private float x,y;
+        private boolean owned;
+        void begin(T selected,int pointer,float px,float py){current=selected;id=pointer;x=px;y=py;owned=false;}
+        boolean armed(){return current!=null;}
+        boolean owns(){return owned;}
+        boolean matches(T selected){return current!=null&&current==selected;}
+        boolean claim(int pointer,int count,float px,float py,float slop){
+            if(!armed()||pointer!=id||count!=1)return false;
+            if(!owned&&Math.hypot(px-x,py-y)>=slop)owned=true;
+            return owned;
+        }
+        float dx(float px){return px-x;}
+        float dy(float py){return py-y;}
+        void updated(T selected){if(owned&&current!=null)current=selected;}
+        void reset(){current=null;owned=false;}
     }
     static final class Pinch {
         private boolean owned;
@@ -81,6 +101,35 @@ public class PreviewGesture46Test {
         assertEquals(2,p.scale(20,20,60,20),1e-9);
         p.reset();p.begin(3,1,2,0,0,20,0);assertTrue(p.owns());assertFalse(p.canMove(2,0,1));
         p.reset();p.begin(2,1,2,10,10,10,10);assertEquals(1,p.scale(10,10,10,10),1e-9);
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/PreviewDrag47Test.java': r'''package com.qi.formatconverter;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class PreviewDrag47Test {
+    @Test public void touchSlopAndDragOwnership(){
+        PreviewGesture.Drag<Object> d=new PreviewGesture.Drag<>();
+        Object selected=new Object(),other=new Object(),updated=new Object();
+        assertFalse(d.armed());d.begin(selected,7,100,200);
+        assertTrue(d.armed());assertTrue(d.matches(selected));assertFalse(d.matches(other));
+        assertFalse(d.claim(7,1,103,204,8));assertFalse(d.owns());
+        assertFalse(d.claim(8,1,130,250,8));assertFalse(d.claim(7,2,130,250,8));
+        assertTrue(d.claim(7,1,108,200,8));assertTrue(d.owns());
+        assertEquals(30f,d.dx(130),0);assertEquals(-50f,d.dy(150),0);
+        assertTrue(d.claim(7,1,100,200,8));assertFalse(d.matches(other));
+        d.updated(updated);assertTrue(d.matches(updated));assertFalse(d.matches(selected));
+        d.reset();assertFalse(d.armed());assertFalse(d.owns());assertFalse(d.claim(7,1,300,400,8));
+    }
+    @Test public void unselectedAndMultiFingerNeverClaimSingleDrag(){
+        PreviewGesture.Drag<Object> d=new PreviewGesture.Drag<>();
+        d.begin(null,1,0,0);assertFalse(d.claim(1,1,100,100,8));
+        Object a=new Object();d.begin(a,1,0,0);d.updated(new Object());assertTrue(d.matches(a));
+        assertFalse(d.claim(1,2,100,100,8));assertFalse(d.owns());
+        d.reset();assertFalse(d.claim(1,1,100,100,8));
+        d.begin(a,9,0,0);assertTrue(d.claim(9,1,-6,-6,8));
+        d.begin(a,10,100,100);assertFalse(d.owns());assertFalse(d.claim(9,1,120,100,8));
+        assertFalse(d.claim(10,1,100,100,8));assertTrue(d.claim(10,1,100,120,8));
     }
 }
 ''',
@@ -718,12 +767,16 @@ final class MusicPreviewSync {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.4.6
+    'README.md': r'''# 格式转换器 Android v8.4.7
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.4.7 构建 46
+
+- 预览区单指拖动超过系统触摸阈值后，只移动手势开始时已选中的字幕、马赛克或模糊；无需命中效果框，拖过其他效果也不切换对象。单击选中、删除、播放及原有双指缩放保留，裁剪和画中画不变。
 
 ## v8.4.6 构建 45
 
@@ -939,8 +992,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 45
-        versionName '8.4.6'
+        versionCode 46
+        versionName '8.4.7'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -6843,16 +6896,57 @@ public class MainActivity extends Activity {
             FrameLayout preview=new FrameLayout(MainActivity.this){
                 boolean turning,nativeSequence,insetSequence;int firstId,secondId;double previous,angle;
                 final PreviewGesture.Pinch effectPinch=new PreviewGesture.Pinch();
-                CaptionTrack.Cue pinchBase,pinchCurrent;
-                float pinchWidth,pinchHeight;
+                CaptionTrack.Cue pinchBase,pinchCurrent,dragBase;
+                final PreviewGesture.Drag<CaptionTrack.Cue> effectDrag=new PreviewGesture.Drag<>();
+                float pinchWidth,pinchHeight,dragWidth,dragHeight;
+                boolean effectEditingAllowed(){return !closed&&!loading&&index>=0&&!choosingCover&&!expanded&&musicTailCursor<0;}
+                boolean activeCue(CaptionTrack.Cue cue){
+                    if(cue==null||!effectEditingAllowed())return false;
+                    long at=Math.min(cursor(),total()-1);
+                    return at>=cue.start&&at<cue.end&&(cue.mask()?titles.masks:titles.cues).contains(cue);
+                }
+                void cancelPreviewChild(MotionEvent e){
+                    previewTap.cancel();
+                    MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+                }
+                void beginEffectDrag(MotionEvent e){
+                    cancelPreviewChild(e);dragBase=null;
+                    CaptionTrack.Cue cue=MovieEditor.this.selected;
+                    if(!effectDrag.matches(cue)||!activeCue(cue))return;
+                    pause();visualGesture=false;
+                    if(!effectDrag.matches(MovieEditor.this.selected)||!activeCue(cue))return;
+                    dragBase=cue;dragWidth=Math.max(1,Math.min(getWidth(),getHeight()*outputRatio));
+                    dragHeight=Math.max(1,dragWidth/outputRatio);
+                }
+                void moveEffectDrag(MotionEvent e){
+                    CaptionTrack.Cue current=MovieEditor.this.selected;
+                    if(dragBase==null||!effectDrag.matches(current)||!activeCue(current)||e.getPointerCount()!=1)return;
+                    float dx=effectDrag.dx(e.getX())/dragWidth,dy=effectDrag.dy(e.getY())/dragHeight;
+                    CaptionTrack.Cue next;
+                    if(dragBase.mask()){
+                        Spot base=dragBase.region;
+                        Spot spot=new Spot(base.x+dx,base.y+dy,base.radius,base.power);
+                        if(spot.same(current.region))return;
+                        next=current.effect(spot,current.shape);
+                    }else{
+                        float nx=dragBase.x+dx,ny=dragBase.y+dy;
+                        next=dragBase.place(Math.abs(nx-.5f)<.013f?.5f:nx,Math.abs(ny-.5f)<.013f?.5f:ny,dragBase.size);
+                        if(next.x==current.x&&next.y==current.y)return;
+                    }
+                    // A preview drag always edits exactly one cue, not all subtitle styles.
+                    changeCue(current,next,true);effectDrag.updated(MovieEditor.this.selected);
+                }
+                void finishEffectDrag(){effectDrag.reset();dragBase=null;subtitles.dragTarget=null;visualGesture=false;}
                 void beginEffectPinch(MotionEvent e){
                     effectPinch.begin(e.getPointerCount(),e.getPointerId(0),e.getPointerId(1),e.getX(0),e.getY(0),e.getX(1),e.getY(1));
                     pinchBase=pinchCurrent=null;
-                    if(closed||loading||index<0||choosingCover||expanded||musicTailCursor>=0)return;
                     CaptionTrack.Cue cue=MovieEditor.this.selected;
-                    long at=Math.min(cursor(),total()-1);
-                    if(cue==null||at<cue.start||at>=cue.end||!(cue.mask()?titles.masks:titles.cues).contains(cue))return;
-                    pause();visualGesture=false;pinchBase=pinchCurrent=cue;
+                    boolean continuing=effectDrag.owns();
+                    boolean unchanged=!effectDrag.armed()||effectDrag.matches(cue);
+                    effectDrag.reset();dragBase=null;subtitles.dragTarget=null;
+                    if(!unchanged||!activeCue(cue))return;
+                    pause();if(!continuing)visualGesture=false;pinchBase=pinchCurrent=cue;
                     pinchWidth=Math.max(1,Math.min(getWidth(),getHeight()*outputRatio));
                     pinchHeight=Math.max(1,pinchWidth/outputRatio);
                 }
@@ -6891,6 +6985,9 @@ public class MainActivity extends Activity {
                         effectPinch.reset();pinchBase=pinchCurrent=null;
                         insetSequence=editingInset;
                         nativeSequence=rotating()&&rotationMode||player.cropOverlay().getVisibility()==View.VISIBLE;
+                        CaptionTrack.Cue target=!nativeSequence&&!insetSequence&&effectEditingAllowed()?MovieEditor.this.selected:null;
+                        effectDrag.begin(target,e.getPointerId(0),e.getX(),e.getY());dragBase=null;
+                        subtitles.dragTarget=target;
                     }
                     // During picture-in-picture editing no subtitle, mask or playback layer can steal a finger.
                     if(insetSequence){insetLayer.onTouchEvent(e);return true;}
@@ -6903,16 +7000,34 @@ public class MainActivity extends Activity {
                     if(action==MotionEvent.ACTION_POINTER_DOWN&&!nativeSequence){
                         // Cancel the original child before claiming the whole remaining sequence. This
                         // includes a pending player click, delete mark, subtitle hold or mask drag.
-                        previewTap.cancel();
-                        MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);
-                        try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+                        if(!effectDrag.owns())cancelPreviewChild(e);
                         beginEffectPinch(e);return true;
+                    }
+                    if(!nativeSequence&&effectDrag.armed()){
+                        if(action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_UP){
+                            boolean owned=effectDrag.owns();
+                            if(effectDrag.claim(e.getPointerId(0),e.getPointerCount(),e.getX(),e.getY(),previewSlop)){
+                                if(!owned)beginEffectDrag(e);
+                                moveEffectDrag(e);
+                                if(action==MotionEvent.ACTION_UP)finishEffectDrag();
+                                return true;
+                            }
+                        }
+                        if(effectDrag.owns()){
+                            if(action==MotionEvent.ACTION_CANCEL||action==MotionEvent.ACTION_UP)finishEffectDrag();
+                            return true;
+                        }
+                        // Do not give an overlapping effect a MOVE before gesture ownership is decided.
+                        if(action==MotionEvent.ACTION_MOVE)return true;
                     }
                     if(e.getPointerCount()>1)previewTap.cancel();
                     // Crop handles request disallow-intercept for their own drag. A second finger
                     // in custom-rotation mode must still be allowed to start rotation.
                     if(rotating()&&rotationMode&&action==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2)requestDisallowInterceptTouchEvent(false);
-                    return super.dispatchTouchEvent(e);
+                    boolean handled=super.dispatchTouchEvent(e);
+                    if(action==MotionEvent.ACTION_DOWN&&effectDrag.armed())return true;
+                    if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)finishEffectDrag();
+                    return handled;
                 }
                 @Override public boolean onTouchEvent(MotionEvent e){
                     if(!turning)return super.onTouchEvent(e);
@@ -20470,6 +20585,8 @@ final class CaptionPainter {
         private CaptionTrack track=CaptionTrack.EMPTY;
         private long time,next;
         private CaptionTrack.Cue editing,base,hit,previousHit;
+        // Parent owns drags of the selected cue; a hold on another subtitle must not steal it.
+        CaptionTrack.Cue dragTarget;
         private long lastTap;
         private final int slop;
         private boolean moved;
@@ -20480,7 +20597,7 @@ final class CaptionPainter {
         java.util.function.BiConsumer<CaptionTrack.Cue,CaptionTrack.Cue> commit;
         Runnable pause;
         private final Runnable hold=()->{
-            if(hit!=null&&!moved&&open!=null){
+            if(hit!=null&&!moved&&open!=null&&(dragTarget==null||dragTarget==hit)){
                 CaptionTrack.Cue current=hit;hit=null;previousHit=null;
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);open.accept(current);
             }
