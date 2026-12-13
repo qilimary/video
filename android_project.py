@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.6.8 — readable, self-contained Android project generator.
+"""Format Converter v8.6.9 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -10,6 +10,46 @@ from pathlib import Path
 import argparse
 
 SOURCES = {
+    'app/src/main/java/com/qi/formatconverter/ExposureRecord.java': r'''package com.qi.formatconverter;
+import java.io.*;
+/** Optional trailing metadata; the original draft body stays byte-compatible. */
+final class ExposureRecord {
+    private static final int TAG=0x45585031;
+    static void write(DataOutputStream out,int[] values)throws IOException{
+        out.writeInt(TAG);out.writeInt(values.length);
+        for(int n:values)out.writeByte(Math.max(-50,Math.min(50,n)));
+    }
+    static int[] read(DataInputStream in,int count)throws IOException{
+        int[] values=new int[count];int first=in.read();if(first<0)return values;
+        int tag=(first<<24)|(in.readUnsignedByte()<<16)|(in.readUnsignedByte()<<8)|in.readUnsignedByte();
+        if(tag!=TAG||in.readInt()!=count)throw new IOException("曝光记录无效");
+        for(int i=0;i<count;i++)values[i]=Math.max(-50,Math.min(50,in.readByte()));
+        return values;
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/ExposureRecordTest.java': r'''package com.qi.formatconverter;
+import java.io.*;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class ExposureRecordTest {
+    @Test public void oldAndNewDrafts()throws Exception{
+        assertArrayEquals(new int[]{0,0},ExposureRecord.read(new DataInputStream(new ByteArrayInputStream(new byte[0])),2));
+        ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        ExposureRecord.write(new DataOutputStream(bytes),new int[]{-50,0,32,100});
+        assertArrayEquals(new int[]{-50,0,32,50},ExposureRecord.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())),4));
+    }
+    @Test public void exposureIsIndependentAndRetained(){
+        AnimationEdits e=AnimationEdits.NONE.withExposure(50);
+        assertEquals(2f,e.exposureGain(),0f);assertEquals(0,e.brightness);
+        assertTrue(e.hasVisualEdits());assertFalse(e.sameVisual(AnimationEdits.NONE));assertEquals(50,e.withBlur(Spot.BLUR).exposure);
+        assertEquals(50,e.withGeometry(AnimationEdits.NONE).exposure);
+        assertEquals(50,AnimationEdits.NONE.withColor(e).exposure);
+        assertEquals(.5f,e.withExposure(-50).exposureGain(),0f);
+        assertTrue(e.withExposure(0).sameVisual(AnimationEdits.NONE));
+    }
+}
+''',
     'app/src/main/java/com/qi/formatconverter/SourceParameterText.java': r'''package com.qi.formatconverter;
 import java.util.Locale;
 final class SourceParameterText {
@@ -59,7 +99,12 @@ public class ResolutionPolicyTest {
  @Test public void portraitPreservesOriginalTiers(){
    List<int[]> s=Collections.singletonList(new int[]{1260,2800});
    assertEquals(Arrays.asList(0,2,3,4,1,7),ResolutionPolicy.menu(s,8));
-   assertEquals("720×1280 以内",ResolutionPolicy.presetLabel(3,s));
+   assertEquals("576×1280",ResolutionPolicy.presetLabel(3,s));
+   assertEquals("288×640",ResolutionPolicy.presetLabel(2,s));
+   assertEquals("864×1920",ResolutionPolicy.presetLabel(4,s));
+   assertEquals("1280×576",ResolutionPolicy.presetLabel(3,Collections.singletonList(new int[]{2800,1260})));
+   assertEquals("1280×720 以内（随素材方向）",ResolutionPolicy.presetLabel(3,Arrays.asList(new int[]{1260,2800},new int[]{2800,1260})));
+   assertEquals("576×1280",ResolutionPolicy.presetLabel(3,Arrays.asList(new int[]{1260,2800},new int[]{2520,5600})));
    assertArrayEquals(new int[]{1080,1920},ResolutionPolicy.presetBounds(4,1260,2800));
    assertEquals(Arrays.asList(0,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{320,480}),8));
    assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{720,1280}),8));
@@ -74,7 +119,22 @@ final class ResolutionPolicy {
         int[] p=PRESETS[position-2];
         return sh>sw&&sw>0?new int[]{p[1],p[0]}:new int[]{p[0],p[1]};
     }
+    static int[] fit(int w,int h,int maxW,int maxH,boolean noUpscale){
+        if(w<=0||h<=0)return new int[]{maxW,maxH};
+        double scale=Math.min(maxW/(double)w,maxH/(double)h);
+        if(noUpscale)scale=Math.min(1.0,scale);
+        return new int[]{Math.max(1,(int)Math.round(w*scale)),Math.max(1,(int)Math.round(h*scale))};
+    }
+    static int[] presetSize(int position,int w,int h){
+        int[] b=presetBounds(position,w,h);return fit(w,h,b[0],b[1],true);
+    }
     static String presetLabel(int position,List<int[]> sizes){
+        return presetLabel(position,sizes,(w,h)->presetSize(position,w,h));
+    }
+    static String presetLabel(int position,List<int[]> sizes,java.util.function.BiFunction<Integer,Integer,int[]> target){
+        int[] common=null;boolean same=!sizes.isEmpty();
+        for(int[] s:sizes){int[] next=target.apply(s[0],s[1]);if(common==null)common=next;else if(!Arrays.equals(common,next))same=false;}
+        if(same&&common!=null)return common[0]+"×"+common[1];
         boolean portrait=false,landscape=false;
         for(int[] s:sizes){if(s[1]>s[0])portrait=true;else landscape=true;}
         int[] p=presetBounds(position,1,portrait&&!landscape?2:1);
@@ -1180,12 +1240,16 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.6.8
+    'README.md': r'''# 格式转换器 Android v8.6.9
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.6.9 构建 67
+- 标准分辨率档位显示等比例计算后的目标宽高；不同输出尺寸的批量素材仍按各自比例适配。
+- 剪辑“调整”新增曝光（-50～50），与亮度独立，支持预览、导出、全片应用、撤销及记录恢复，兼容旧记录。
 
 ## v8.6.8 构建 66
 - 功能设置中保留天数单行显示，输入限制 1～999 天，复选框与文字垂直居中。
@@ -1478,8 +1542,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 66
-        versionName '8.6.8'
+        versionCode 67
+        versionName '8.6.9'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -1798,7 +1862,7 @@ final class AnimationEdits {
     boolean needsBitmap(){return sharpness!=0||hasSpots();}
     AnimationEdits withBlur(Spot blur){
         return new AnimationEdits(trimStartSeconds,trimDurationSeconds,speed,cropMode,rotationDegrees,
-                flipHorizontal,flipVertical,brightness,contrast,saturation,deletedRanges,reversedRanges,customCrop,sharpness,temperature,blur);
+                flipHorizontal,flipVertical,brightness,contrast,saturation,deletedRanges,reversedRanges,customCrop,sharpness,temperature,blur,exposure);
     }
 
     static final AnimationEdits NONE = new AnimationEdits(
@@ -1816,7 +1880,14 @@ final class AnimationEdits {
     final int brightness;
     final int contrast;
     final int saturation;
-    final int sharpness,temperature;
+    final int sharpness,temperature,exposure;
+    // ±50 corresponds to a half/double RGB gain; neutral preserves the old pipeline.
+    float exposureGain(){return (float)Math.pow(2.0,exposure/50.0);}
+    AnimationEdits withExposure(int value){
+        value=clamp(value,-50,50);if(value==exposure)return this;
+        return new AnimationEdits(trimStartSeconds,trimDurationSeconds,speed,cropMode,rotationDegrees,
+                flipHorizontal,flipVertical,brightness,contrast,saturation,deletedRanges,reversedRanges,customCrop,sharpness,temperature,blur,value);
+    }
     final List<TimeRange> deletedRanges;
     final List<TimeRange> reversedRanges;
 
@@ -1870,17 +1941,17 @@ final class AnimationEdits {
                 brightness,contrast,saturation,deletedRanges,reversedRanges,CropBox.FULL,0,0);
     }
 
-    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int exposure,int contrast,int saturation,CropBox crop){
-        this(0,0,1,mode,angle,mirrorX,mirrorY,exposure,contrast,saturation,
+    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int brightness,int contrast,int saturation,CropBox crop){
+        this(0,0,1,mode,angle,mirrorX,mirrorY,brightness,contrast,saturation,
                 Collections.emptyList(),Collections.emptyList(),crop,0,0);
     }
 
-    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int exposure,int contrast,int saturation,CropBox crop,int sharpness){
-        this(mode,angle,mirrorX,mirrorY,exposure,contrast,saturation,crop,sharpness,0);
+    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int brightness,int contrast,int saturation,CropBox crop,int sharpness){
+        this(mode,angle,mirrorX,mirrorY,brightness,contrast,saturation,crop,sharpness,0);
     }
-    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int exposure,int contrast,int saturation,
+    AnimationEdits(int mode,int angle,boolean mirrorX,boolean mirrorY,int brightness,int contrast,int saturation,
                    CropBox crop,int sharpness,int temperature){
-        this(0,0,1,mode,angle,mirrorX,mirrorY,exposure,contrast,saturation,Collections.emptyList(),Collections.emptyList(),crop,sharpness,temperature);
+        this(0,0,1,mode,angle,mirrorX,mirrorY,brightness,contrast,saturation,Collections.emptyList(),Collections.emptyList(),crop,sharpness,temperature);
     }
 
     AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
@@ -1892,7 +1963,13 @@ final class AnimationEdits {
     AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
             int cropMode,int rotationDegrees,boolean flipHorizontal,boolean flipVertical,
             int brightness,int contrast,int saturation,List<TimeRange> deletedRanges,List<TimeRange> reversedRanges,CropBox crop,int sharpness,int temperature,Spot blur){
-        this.blur=blur;
+        this(trimStartSeconds,trimDurationSeconds,speed,cropMode,rotationDegrees,flipHorizontal,flipVertical,
+                brightness,contrast,saturation,deletedRanges,reversedRanges,crop,sharpness,temperature,blur,0);
+    }
+    AnimationEdits(double trimStartSeconds,double trimDurationSeconds,double speed,
+            int cropMode,int rotationDegrees,boolean flipHorizontal,boolean flipVertical,
+            int brightness,int contrast,int saturation,List<TimeRange> deletedRanges,List<TimeRange> reversedRanges,CropBox crop,int sharpness,int temperature,Spot blur,int exposure){
+        this.blur=blur;this.exposure=clamp(exposure,-50,50);
         this.customCrop=crop==null?CropBox.FULL:crop;
         this.trimStartSeconds = clampFinite(trimStartSeconds, 0.0, 86_400.0, 0.0);
         this.trimDurationSeconds = clampFinite(trimDurationSeconds, 0.0, 86_400.0, 0.0);
@@ -1913,16 +1990,16 @@ final class AnimationEdits {
 
     AnimationEdits withGeometry(AnimationEdits source){
         return new AnimationEdits(source.cropMode,source.rotationDegrees,source.flipHorizontal,source.flipVertical,
-                brightness,contrast,saturation,source.customCrop,sharpness,temperature).withBlur(blur);
+                brightness,contrast,saturation,source.customCrop,sharpness,temperature).withBlur(blur).withExposure(exposure);
     }
     AnimationEdits withColor(AnimationEdits source){
         return new AnimationEdits(cropMode,rotationDegrees,flipHorizontal,flipVertical,
-                source.brightness,source.contrast,source.saturation,customCrop,source.sharpness,source.temperature).withBlur(blur);
+                source.brightness,source.contrast,source.saturation,customCrop,source.sharpness,source.temperature).withBlur(blur).withExposure(source.exposure);
     }
     boolean sameVisual(AnimationEdits other){
         return blur.same(other.blur)&&cropMode==other.cropMode&&rotationDegrees==other.rotationDegrees
                 &&flipHorizontal==other.flipHorizontal&&flipVertical==other.flipVertical
-                &&brightness==other.brightness&&contrast==other.contrast&&saturation==other.saturation&&sharpness==other.sharpness&&temperature==other.temperature
+                &&brightness==other.brightness&&contrast==other.contrast&&saturation==other.saturation&&sharpness==other.sharpness&&temperature==other.temperature&&exposure==other.exposure
                 &&(cropMode!=CROP_CUSTOM||customCrop.l==other.customCrop.l&&customCrop.t==other.customCrop.t
                    &&customCrop.r==other.customCrop.r&&customCrop.b==other.customCrop.b);
     }
@@ -1933,7 +2010,7 @@ final class AnimationEdits {
                 || flipVertical
                 || brightness != 0
                 || contrast != 100
-                || saturation != 100 || sharpness != 0 || temperature != 0;
+                || saturation != 100 || sharpness != 0 || temperature != 0 || exposure != 0;
     }
 
     boolean hasTimelineEdits() {
@@ -5222,7 +5299,7 @@ final class FrameEditor {
                 | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         if (edits.brightness == 0
                 && edits.contrast == 100
-                && edits.saturation == 100 && edits.temperature == 0) {
+                && edits.saturation == 100 && edits.temperature == 0 && edits.exposure == 0) {
             return paint;
         }
 
@@ -5231,10 +5308,11 @@ final class FrameEditor {
         float contrast = edits.contrast / 100f;
         float brightnessOffset = edits.brightness * 2.55f;
         float centerOffset = 128f * (1f - contrast) + brightnessOffset;
+        float gain=contrast*edits.exposureGain();
         ColorMatrix adjustment = new ColorMatrix(new float[]{
-                contrast, 0, 0, 0, centerOffset,
-                0, contrast, 0, 0, centerOffset,
-                0, 0, contrast, 0, centerOffset,
+                gain, 0, 0, 0, centerOffset,
+                0, gain, 0, 0, centerOffset,
+                0, 0, gain, 0, centerOffset,
                 0, 0, 0, 1, 0
         });
         adjustment.postConcat(saturation);
@@ -7564,6 +7642,9 @@ public class MainActivity extends Activity {
                 o.writeInt(c.shape);o.writeInt(id(c.owner));o.writeLong(c.lower);o.writeLong(c.upper);
             }
             o.writeBoolean(cover!=null);
+            int[] exposureValues=new int[clips.size()];
+            for(int i=0;i<clips.size();i++)exposureValues[i]=clips.get(i).visualOr(AnimationEdits.NONE).exposure;
+            ExposureRecord.write(o,exposureValues);
         }
         EditStore.Entry save(int days,Set<String> pins)throws Exception{
             List<EditStore.Input> inputs=new ArrayList<>();List<String> existing=new ArrayList<>();
@@ -7622,6 +7703,10 @@ public class MainActivity extends Activity {
                     for(int n=count(in);n>0;n--)masks.add(new CaptionTrack.Cue(in.readLong(),in.readLong(),spotIn(in),in.readInt(),key(in.readInt()),in.readLong(),in.readLong()));
                     captions=new CaptionTrack(cues,masks);
                     if(in.readBoolean())cover=java.nio.file.Files.readAllBytes(editStore.asset(header.refs.get(header.refs.size()-1)).toPath());
+                    int[] exposureValues=ExposureRecord.read(in,clips.size());
+                    for(int i=0;i<clips.size();i++){
+                        SelectedItem c=clips.get(i);c.visual=c.visualOr(AnimationEdits.NONE).withExposure(exposureValues[i]);
+                    }
                     return this;
                 }
             }
@@ -7885,7 +7970,7 @@ public class MainActivity extends Activity {
     private void showGuide(){
         new AlertDialog.Builder(this).setTitle("使用说明")
                 .setMessage("【操作】\n软件支持多个格式的互转。\n建议先添加文件（一个或多个），再选输出格式，随后设置参数，设置完毕后导出。如需要剪辑，可在设置参数前先进行剪辑。\n\n"
-                    +"【剪辑】\n软件提供基础剪辑功能，支持分割、变速、重叠、音视频分离、声音导入与调整、调色等多种功能，可以胜任大部分剪辑任务。\n\n"
+                    +"【剪辑】\n软件提供基础剪辑功能，支持分割、变速、重叠、音视频分离、声音导入与调整、画面调整等多种功能，可以胜任大部分剪辑任务。\n\n"
                     +"【功能、格式与参数】\n输出格式：视频——MP4（AV1）支持大多数手机，压缩效率和质量均较高，如手机支持，推荐优先选择。\n图片——JPG、JPEG为常见的压缩效率较高的图片格式；WebP 兼顾体积和画质，很多场景都很好用；PDF 更适合分享和打印；TXT、DOCX 之类主要用于文本内容转换。文档转换会尽量保留正文，但不同来源文件的版式不一定完全一致。\n想保留透明背景，优先 PNG、WebP 或 GIF；想做动图就选 GIF。\n\n"
                     +"分辨率：主要影响图像的质量和清晰度。分辨率越高，图像越清晰。\n\n"
                     +"视频——帧率：影响视频和GIF等动图的流畅性，帧率越高越流畅。通常60 FPS即可肉眼感到流畅，适合绝大多数视频。\n码率：码率越高，一般越清晰。\n\n"
@@ -7993,7 +8078,7 @@ public class MainActivity extends Activity {
         final Spinner crop=darkSpinner(EDIT_CROP_OPTIONS),rotation=darkSpinner(EDIT_ROTATION_OPTIONS);
         final CheckBox mirrorX=new CheckBox(dark),mirrorY=new CheckBox(dark);
         final CheckBox allGeometry=new CheckBox(dark),allColor=new CheckBox(dark);
-        final SeekBar brightness=new SeekBar(dark),contrast=new SeekBar(dark),
+        final SeekBar brightness=new SeekBar(dark),exposure=new SeekBar(dark),contrast=new SeekBar(dark),
                 saturation=new SeekBar(dark),temperature=new SeekBar(dark),sharpness=new SeekBar(dark),rate=new SeekBar(dark);
         final TextView speedLabel=text("",14,ink,true);
         final TextView pitchLabel=text("变调 0 半音",12,ink,false);
@@ -8130,7 +8215,7 @@ public class MainActivity extends Activity {
         void setupTools(){
             panels[0]=option("变速",Kind.SPEED,()->showPanel(0));
             panels[1]=option("画面",Kind.FRAME,()->showPanel(1));
-            panels[2]=option("调色",Kind.COLOR,()->showPanel(2));
+            panels[2]=option("调整",Kind.COLOR,()->showPanel(2));
             panels[3]=option("模糊",Kind.FOCUS,()->openSpots(false));
             maskButton=option("马赛克",Kind.PIXELS,()->openSpots(true));
             Button[] ordered={option("分割",Kind.SPLIT,this::split),back,forward,remove,
@@ -8148,7 +8233,7 @@ public class MainActivity extends Activity {
             rail.addView(tools,new FrameLayout.LayoutParams(-2,-1));
 
             setupSpeed();setupSpots();setupVisuals();
-            for(SeekBar bar:new SeekBar[]{power,rate,brightness,contrast,saturation,temperature,sharpness}){
+            for(SeekBar bar:new SeekBar[]{power,rate,brightness,exposure,contrast,saturation,temperature,sharpness}){
                 bar.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
                 bar.setThumbTintList(android.content.res.ColorStateList.valueOf(accent));
             }
@@ -9167,6 +9252,7 @@ public class MainActivity extends Activity {
             crop.setOnTouchListener((v,e)->{if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&rotationMode){rotationMode=false;previewVisual(settings());}return false;});
             rotation.setOnTouchListener((v,e)->{if(e.getActionMasked()==MotionEvent.ACTION_DOWN&&rotation.getSelectedItemPosition()==4){rotationMode=true;previewVisual(settings());}return false;});
             colorBar(brightness,"亮度",100,initial.brightness+50,-50);
+            colorBar(exposure,"曝光",100,initial.exposure+50,-50);
             colorBar(contrast,"对比度",100,initial.contrast-50,50);
             colorBar(saturation,"饱和度",200,initial.saturation,0);
             colorBar(temperature,"色温",200,initial.temperature+100,-100);
@@ -9198,13 +9284,13 @@ public class MainActivity extends Activity {
         AnimationEdits settings(){
             return new AnimationEdits(crop.getSelectedItemPosition(),rotation.getSelectedItemPosition()==4?customAngle:rotation.getSelectedItemPosition()*90,
                     mirrorX.isChecked(),mirrorY.isChecked(),brightness.getProgress()-50,contrast.getProgress()+50,
-                    saturation.getProgress(),manualCrop,sharpness.getProgress(),temperature.getProgress()-100).withBlur(blur);
+                    saturation.getProgress(),manualCrop,sharpness.getProgress(),temperature.getProgress()-100).withBlur(blur).withExposure(exposure.getProgress()-50);
         }
         void visual(boolean continuous){
             if(updating)return;
             AnimationEdits next=settings();
             if(index>=0&&!lastVisual.sameVisual(next)&&(!continuous||!visualGesture)){
-                checkpoint(panel==3?"特效调整":panel==2?"调色调整":"画面调整");visualGesture=continuous;
+                checkpoint(panel==3?"特效调整":panel==2?"调整":"画面调整");visualGesture=continuous;
             }
             if(!continuous)visualGesture=false;
             if(index>=0&&!lastVisual.sameVisual(next)){
@@ -9231,14 +9317,14 @@ public class MainActivity extends Activity {
         void applyVisualAll(boolean colors){
             if(index<0||clips.isEmpty())return;
             AnimationEdits chosen=lastVisual;
-            checkpoint(colors?"全片调色":"全片画面调整");
+            checkpoint(colors?"全片调整":"全片画面调整");
             for(int i=0;i<clips.size();i++){
                 SelectedItem c=clips.get(i).duplicate();AnimationEdits old=c.visualOr(initial);
                 c.visual=colors?old.withColor(chosen):old.withGeometry(chosen);
                 clips.set(i,c);
             }
             restoreVisual(clips.get(index).visual);updateAspect();
-            toast(colors?"已应用调色到全片":"已应用画面设置到全片");
+            toast(colors?"已应用调整到全片":"已应用画面设置到全片");
         }
         void restoreVisual(AnimationEdits e){
             player.cropOverlay().resetViewport();
@@ -9247,11 +9333,11 @@ public class MainActivity extends Activity {
             manualCrop=e.customCrop;customAngle=e.rotationDegrees;rotationMode=e.rotationDegrees%90!=0;
             crop.setSelection(e.cropMode);rotation.setSelection(rotationChoice(e.rotationDegrees));syncRotationLabel();rotation.post(this::syncRotationLabel);
             mirrorX.setChecked(e.flipHorizontal);mirrorY.setChecked(e.flipVertical);
-            brightness.setProgress(e.brightness+50);contrast.setProgress(e.contrast-50);saturation.setProgress(e.saturation);sharpness.setProgress(e.sharpness);temperature.setProgress(e.temperature+100);
+            brightness.setProgress(e.brightness+50);exposure.setProgress(e.exposure+50);contrast.setProgress(e.contrast-50);saturation.setProgress(e.saturation);sharpness.setProgress(e.sharpness);temperature.setProgress(e.temperature+100);
             lastVisual=e;updating=false;previewVisual(e);
         }
         void neutral(){
-            updating=true;brightness.setProgress(50);contrast.setProgress(50);saturation.setProgress(100);sharpness.setProgress(0);temperature.setProgress(100);updating=false;visual(false);
+            updating=true;brightness.setProgress(50);exposure.setProgress(50);contrast.setProgress(50);saturation.setProgress(100);sharpness.setProgress(0);temperature.setProgress(100);updating=false;visual(false);
         }
         void reset(){
             pause();
@@ -10212,6 +10298,7 @@ public class MainActivity extends Activity {
                 }return result;
             };
             ((PlanChoiceSpinner)size).resolutionSources=editorSizes;
+            ((PlanChoiceSpinner)size).resolutionFormat=()->ids.get(format.getSelectedItemPosition());
             ((PlanChoiceSpinner)size).resolutionPending=()->editorSizes.get().isEmpty();
             LinearLayout dimensions=horizontalRow();
             EditText width=numberField("宽",customWidthEdit.getText().toString(),false);
@@ -12422,13 +12509,7 @@ public class MainActivity extends Activity {
     }
 
     private int[] fitSize(int width, int height, int maxWidth, int maxHeight, boolean noUpscale) {
-        if (width <= 0 || height <= 0) return new int[]{maxWidth, maxHeight};
-        double scale = Math.min(maxWidth / (double) width, maxHeight / (double) height);
-        if (noUpscale) scale = Math.min(1.0, scale);
-        return new int[]{
-                Math.max(1, (int) Math.round(width * scale)),
-                Math.max(1, (int) Math.round(height * scale))
-        };
+        return ResolutionPolicy.fit(width,height,maxWidth,maxHeight,noUpscale);
     }
 
     private Bitmap fitToRequested(Bitmap source, int width, int height, boolean noUpscale) {
@@ -13705,11 +13786,16 @@ public class MainActivity extends Activity {
         private java.util.function.IntConsumer propose;
         private android.widget.ListPopupWindow choices;
         java.util.function.Supplier<List<int[]>> resolutionSources;
+        java.util.function.IntSupplier resolutionFormat=()->selectedOutputFormat();
         java.util.function.BooleanSupplier resolutionPending=()->false;
         CharSequence resolutionLabel(int position){
             List<int[]> sizes=resolutionSources.get();
             if(sizes.isEmpty())return (CharSequence)getAdapter().getItem(position);
-            if(position>=2&&position<=6)return ResolutionPolicy.presetLabel(position,sizes);
+            if(position>=2&&position<=6)return ResolutionPolicy.presetLabel(position,sizes,(w,h)->{
+                int[] b=ResolutionPolicy.presetBounds(position,w,h);
+                if(resolutionFormat.getAsInt()==3)b=gifMemorySafeBounds(b[0],b[1]);
+                return ResolutionPolicy.fit(w,h,b[0],b[1],true);
+            });
             if(position!=1)return (CharSequence)getAdapter().getItem(position);
             String label=ResolutionPolicy.maximumLabel(sizes);
             android.text.SpannableString colored=new android.text.SpannableString(label);
@@ -21820,7 +21906,7 @@ final class PreviewSurface extends FrameLayout {
         if(android.os.Build.VERSION.SDK_INT>=33&&edits.sharpness!=e.sharpness){
             try{sharpPreview(e.sharpness);}catch(RuntimeException ignored){layers.setRenderEffect(null);}
         }
-        if(edits.brightness!=e.brightness || edits.contrast!=e.contrast || edits.saturation!=e.saturation || edits.temperature!=e.temperature){
+        if(edits.brightness!=e.brightness || edits.contrast!=e.contrast || edits.saturation!=e.saturation || edits.temperature!=e.temperature || edits.exposure!=e.exposure){
             Paint paint=FrameEditor.createPaint(e);
             texture.setLayerPaint(paint);
             photo.setColorFilter(paint.getColorFilter());
@@ -23622,7 +23708,7 @@ final class SurfaceFrames implements AutoCloseable {
             point=glGetAttribLocation(program,"point");uv=glGetAttribLocation(program,"uv");
             transform=glGetUniformLocation(program,"matrix");
             glUniform1i(glGetUniformLocation(program,"uImage"),0);
-            glUniform4f(glGetUniformLocation(program,"tune"),e.contrast/100f,
+            glUniform4f(glGetUniformLocation(program,"tune"),e.contrast/100f*e.exposureGain(),
                     (128f*(1-e.contrast/100f)+2.55f*e.brightness)/255f,e.saturation/100f,e.temperature*.002f);
             glActiveTexture(GL_TEXTURE0);glGenTextures(1,ids,0);glBindTexture(OES,ids[0]);
             glTexParameteri(OES,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri(OES,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
