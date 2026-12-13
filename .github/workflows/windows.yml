@@ -83,5 +83,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FormatConverter-Windows-1.3.3-x64
+          name: FormatConverter-Windows-1.3.6-x64
           path: dist/
