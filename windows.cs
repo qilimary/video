@@ -27,22 +27,49 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.5.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.4.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {
     public double X,Y,R;
     public int Power;
-    public Spot(double radius){X=Y=.5;R=radius;Power=0;}
-    public bool Valid {get{return X>=0&&X<=1&&Y>=0&&Y<=1&&R>=.035&&R<=1.25&&Power>=0&&Power<=100;}}
-    public bool Same(Spot b){return Power==b.Power&&(Power==0||X==b.X&&Y==b.Y&&R==b.R);}
+    public double[] Brush; // immutable relative normalized point pairs; null for regular regions
+    public Spot(double radius){X=Y=.5;R=radius;Power=0;Brush=null;}
+    [XmlIgnore] public bool Drawn {get{return Brush!=null&&Brush.Length>=2;}}
+    #if !TEST
+    public Spot Append(Point p,Rect bounds){
+        if(bounds.IsEmpty||bounds.Width<=0||bounds.Height<=0)return this;
+        double px=Math.Max(0,Math.Min(1,(p.X-bounds.X)/bounds.Width)),py=Math.Max(0,Math.Min(1,(p.Y-bounds.Y)/bounds.Height));
+        var next=this;if(!Drawn){next.X=px;next.Y=py;next.Brush=new double[]{0,0};return next;}
+        double nx=px-X,ny=py-Y,w=bounds.Width,h=bounds.Height;int n=Brush.Length;
+        double ddx=(nx-Brush[n-2])*w,ddy=(ny-Brush[n-1])*h;
+        if(Math.Sqrt(ddx*ddx+ddy*ddy)<Math.Max(.5,R*Math.Min(w,h)*.12))return this;
+        if(n>=4){double ax=Brush[n-4]*w,ay=Brush[n-3]*h,bx=Brush[n-2]*w,by=Brush[n-1]*h,cx=nx*w,cy=ny*h,dx=cx-ax,dy=cy-ay,len=Math.Sqrt(dx*dx+dy*dy);
+            if(len>0&&(bx-ax)*dx+(by-ay)*dy>=0&&(cx-bx)*dx+(cy-by)*dy>=0&&Math.Abs((bx-ax)*dy-(by-ay)*dx)/len<.35){next.Brush=(double[])Brush.Clone();next.Brush[n-2]=nx;next.Brush[n-1]=ny;return next;}}
+        next.Brush=new double[n+2];Array.Copy(Brush,next.Brush,n);next.Brush[n]=nx;next.Brush[n+1]=ny;return next;
+    }
+    public Rect BrushBounds(Rect box){
+        if(!Drawn||box.IsEmpty)return Rect.Empty;double r=R*Math.Min(box.Width,box.Height);var rect=Rect.Empty;
+        for(int i=0;i<Brush.Length;i+=2){double x=box.Left+(X+Brush[i])*box.Width,y=box.Top+(Y+Brush[i+1])*box.Height;rect.Union(new Rect(x-r,y-r,r*2,r*2));}return rect;
+    }
+    public bool Hit(Point p,Rect box,int kind,double extra){
+        if(box.IsEmpty||!box.Contains(p)||Power<=0)return false;
+        double cx=box.Left+X*box.Width,cy=box.Top+Y*box.Height,r=R*Math.Min(box.Width,box.Height)+extra;
+        if(kind!=6){double dx=Math.Abs(p.X-cx),dy=Math.Abs(p.Y-cy);return kind<=1||kind==4?dx*dx+dy*dy<=r*r:dx<=r&&dy<=R*Math.Min(box.Width,box.Height)*(kind==3?.4:1)+extra;}
+        if(!Drawn)return false;double ax=0,ay=0;
+        for(int i=0;i<Brush.Length;i+=2){double bx=cx+Brush[i]*box.Width,by=cy+Brush[i+1]*box.Height;if(i==0){ax=bx;ay=by;}double dx=bx-ax,dy=by-ay;
+            if(p.X>=Math.Min(ax,bx)-r&&p.X<=Math.Max(ax,bx)+r&&p.Y>=Math.Min(ay,by)-r&&p.Y<=Math.Max(ay,by)+r&&Math.Abs((p.X-ax)*dy-(p.Y-ay)*dx)<=r*(Math.Abs(dx)+Math.Abs(dy))+.001)return true;ax=bx;ay=by;}return false;
+    }
+    #endif
+    public bool Valid {get{return X>=0&&X<=1&&Y>=0&&Y<=1&&R>=(Brush==null?.035:.005)&&R<=1.25&&Power>=0&&Power<=100&&(Brush==null||Brush.Length<=2000000&&Brush.Length%2==0&&Brush.All(v=>!double.IsNaN(v)&&Math.Abs(v)<=1));}}
+    public bool Same(Spot b){return Power==b.Power&&(Power==0||X==b.X&&Y==b.Y&&R==b.R&&(object.ReferenceEquals(Brush,b.Brush)||Brush!=null&&b.Brush!=null&&Brush.SequenceEqual(b.Brush)));}
 }
 public sealed class RegionCue {
     public double Start,End;
     public int Kind=1;
     public bool Whole;
     [XmlIgnore] public bool IsBlur {get{return Kind==4||Kind==5;}}
-    [XmlIgnore] public string Label {get{return IsBlur?"模糊":Kind==1?"圆形":Kind==2?"方形":"长条";}}
+    [XmlIgnore] public string Label {get{return IsBlur?"模糊":Kind==1?"圆形":Kind==2?"方形":Kind==6?"自由":"长条";}}
     public string Owner;
     public double Lower,Upper;
     public void Rebase(string owner,double a,double b){
@@ -340,7 +367,7 @@ public sealed class Project {
         if(!string.IsNullOrEmpty(p.Music))Engine.Local(p.Music);
         if(p.Temperature< -100||p.Temperature>100||p.Titles==null)throw new IOException("调色或字幕无效");
         if(p.Temperature!=0||p.Sharpness!=0){foreach(var c in p.Clips){c.Temperature=p.Temperature;c.Sharpness=p.Sharpness;}p.Temperature=p.Sharpness=0;}
-        if(p.Regions==null||p.Regions.Any(z=>z==null||!(z.Lower>=0&&z.Upper>=z.Lower&&z.Upper<1e10)||!z.Area.Valid||z.Area.Power<1||z.Kind<1||z.Kind>5||!(z.Start>=0&&z.End>z.Start&&z.End<1e10)))throw new IOException("特效时间或形状无效");
+        if(p.Regions==null||p.Regions.Any(z=>z==null||!(z.Lower>=0&&z.Upper>=z.Lower&&z.Upper<1e10)||!z.Area.Valid||z.Area.Power<1||z.Kind<1||z.Kind>6||!(z.Start>=0&&z.End>z.Start&&z.End<1e10)))throw new IOException("特效时间或形状无效");
         var blurTimes=p.Regions.Where(z=>z.IsBlur).OrderBy(z=>z.Start).ToArray();
         for(int i=1;i<blurTimes.Length;i++)if(blurTimes[i].Start<blurTimes[i-1].End)throw new IOException("同一时间只能有一个模糊区域");
         if(p.Clips.Any(c=>string.IsNullOrEmpty(c.ClipId))||p.Clips.Select(c=>c.ClipId).Distinct().Count()!=p.Clips.Count){
@@ -781,13 +808,26 @@ static class Engine {
         return ",format=yuva444p,split=2[clean][work];[work]gblur=sigma="+N(Math.Max(1,side*(.005+.00035*v.Power)*.54))+
                 ":steps=2[filtered];[clean][filtered]blend=all_expr='"+mix+"'";
     }
+    static string UnionExpr(List<string> terms,int start,int count){
+        if(count==0)return "0";if(count==1)return terms[start];int k=count/2;return "max("+UnionExpr(terms,start,k)+","+UnionExpr(terms,start+k,count-k)+")";
+    }
+    internal static string BrushExpr(Spot a){
+        if(!a.Drawn)return "0";var terms=new List<string>();string r="(min(W,H)*"+N(a.R)+")";
+        double ax=0,ay=0;
+        for(int i=0;i<a.Brush.Length;i+=2){double bx=a.X+a.Brush[i],by=a.Y+a.Brush[i+1];if(i==0){ax=bx;ay=by;}
+            double dx=bx-ax,dy=by-ay;
+            string bounds="between(X,W*"+N(Math.Min(ax,bx))+"-"+r+",W*"+N(Math.Max(ax,bx))+"+"+r+")*between(Y,H*"+N(Math.Min(ay,by))+"-"+r+",H*"+N(Math.Max(ay,by))+"+"+r+")";
+            if(Math.Abs(dx)>1e-9&&Math.Abs(dy)>1e-9)bounds+="*lte(abs((X-W*"+N(ax)+")*H*"+N(dy)+"-(Y-H*"+N(ay)+")*W*"+N(dx)+"),"+r+"*(W*"+N(Math.Abs(dx))+"+H*"+N(Math.Abs(dy))+"))";
+            terms.Add(bounds);ax=bx;ay=by;
+        }return UnionExpr(terms,0,terms.Count);
+    }
     internal static string Regions(List<RegionCue> items,int w,int h,double start,double duration){
         var fx=new StringBuilder();
         foreach(var z in items.OrderBy(v=>v.Start)){
-            if(z.Start>=start+duration||z.End<=start)continue;
+            if(z.Start>=start+duration||z.End<=start||z.Kind==6&&!z.Area.Drawn)continue;
             var v=z.Area;int block=Math.Max(2,Math.Min(1024,(int)Math.Round(Math.Min(w,h)*(.012+.00068*v.Power))));
             string x="(X-W*"+N(v.X)+")",y="(Y-H*"+N(v.Y)+")",r="(min(W,H)*"+N(v.R)+")";
-            string inside=z.Kind==1?"lte(hypot("+x+","+y+"),"+r+")":"lte(abs("+x+"),"+r+")*lte(abs("+y+"),"+r+(z.Kind==3?"*.4":"")+")";
+            string inside=z.Kind==6?BrushExpr(v):z.Kind==1?"lte(hypot("+x+","+y+"),"+r+")":"lte(abs("+x+"),"+r+")*lte(abs("+y+"),"+r+(z.Kind==3?"*.4":"")+")";
             string enable="gte(t,"+N(z.Start-start)+")*lt(t,"+N(z.End-start)+")";
             if(z.IsBlur){
                 string distance=(z.Kind==4?"hypot("+x+","+y+")":"max(abs("+x+"),abs("+y+"))")+"/"+r;
@@ -805,20 +845,21 @@ static class Engine {
         }
         return adjust+Warm(c.Temperature)+SharpFilter(c.Sharpness);
     }
-    internal static void RenderPhoto(Clip c,Spot pixels,string output,int edge,CancellationToken ct,int blurKind=0,int pixelKind=2,List<Caption> titles=null){
+    internal static void RenderPhoto(Clip c,Spot pixels,string output,int edge,CancellationToken ct,int blurKind=0,int pixelKind=2,List<Caption> titles=null,List<RegionCue> masks=null){
         double scale=edge==0?1:Math.Min(1,edge/(double)Math.Max(c.OutW,c.OutH));
         int w=Math.Max(1,(int)Math.Round(c.OutW*scale)),h=Math.Max(1,(int)Math.Round(c.OutH*scale));
         string filter=c.Transform+(scale<1?",scale="+w+":"+h+":flags=lanczos":"")+ColorFilter(c)+Spots(c,w,h,blurKind==4);
-        if(pixels.Power>0)filter+=Regions(new List<RegionCue>{new RegionCue{Kind=pixelKind,Start=0,End=1,Area=pixels}},w,h,0,1);
-        string ass=null;
+        if(masks!=null)filter+=Regions(masks,w,h,0,1);else if(pixels.Power>0)filter+=Regions(new List<RegionCue>{new RegionCue{Kind=pixelKind,Start=0,End=1,Area=pixels}},w,h,0,1);
+        string ass=null,filterFile=null;
         try{
             if(titles!=null&&titles.Count>0){
                 ass=Path.Combine(Path.GetTempPath(),"photo-text-"+Guid.NewGuid().ToString("N")+".ass");
                 var p=new Project{Titles=titles};
                 if(WriteCaptions(p,ass,w,h,0,1))filter+=",format=rgba,setpts=PTS-STARTPTS,"+AssPath(ass)+":alpha=1";
             }
-            Run("-filter_threads 2 "+Input(c.FileName)+"-vf "+Q(filter+",setsar=1")+" -frames:v 1 -an -threads 2 -pix_fmt rgba -update 1 "+Q(output),ct);
-        }finally{if(ass!=null)File.Delete(ass);}
+            filterFile=Path.Combine(Path.GetTempPath(),"photo-filter-"+Guid.NewGuid().ToString("N")+".txt");File.WriteAllText(filterFile,filter+",setsar=1",new UTF8Encoding(false));
+            Run("-filter_threads 2 "+Input(c.FileName)+"-filter_script:v "+Q(filterFile)+" -frames:v 1 -an -threads 2 -pix_fmt rgba -update 1 "+Q(output),ct);
+        }finally{if(ass!=null)File.Delete(ass);if(filterFile!=null)File.Delete(filterFile);}
     }
     static string AssTime(double t){
         long cs=(long)Math.Max(0,Math.Round(100*t));
@@ -2463,6 +2504,7 @@ sealed class Studio {
         readonly Grid deck=new Grid{ClipToBounds=true,Background=ColorOf("#151B29")};
         readonly Image front=new Image(),behind=new Image();
         readonly Canvas overlay=new Canvas{IsHitTestVisible=false};
+        readonly Canvas photoWords=new Canvas{IsHitTestVisible=false,ClipToBounds=true};
         readonly Rectangle rectangle=new Rectangle{Stroke=Brushes.White,StrokeThickness=2,Fill=ColorOf("#265999FF")};
         readonly TranslateTransform shift=new TranslateTransform(),other=new TranslateTransform();
         readonly ScaleTransform scale=new ScaleTransform();
@@ -2476,9 +2518,22 @@ sealed class Studio {
         CancellationTokenSource pending;
         Clip edit;
         Spot mosaic=new Spot(.14);
+        readonly List<RegionCue> storedPixels=new List<RegionCue>();int pixelSlot=-1,pixelHit=-2;
+        bool photoBrush,brushGesture,brushStarted;int brushRadius=5;
+        List<RegionCue> AllPixels(){var list=storedPixels.Select(z=>z.Clone()).ToList();if(mosaic.Power>0&&(pixelKind!=6||mosaic.Drawn)){var z=new RegionCue{Start=0,End=1,Kind=pixelKind,Area=mosaic};list.Insert(pixelSlot<0?list.Count:Math.Min(pixelSlot,list.Count),z);}return list;}
+        void ParkPixel(){var list=AllPixels();storedPixels.Clear();storedPixels.AddRange(list);mosaic=new Spot(.14);pixelSlot=-1;}
+        void NewPixel(bool free){ParkPixel();photoBrush=free;pixelKind=free?6:pixelKind==6?2:pixelKind;Select(7);RefreshPhoto();}
+        void RemovePhotoSpot(){if(tool!=7){ResetTool();return;}if(mosaic.Power==0)return;Remember();mosaic=new Spot(.14);pixelSlot=-1;photoBrush=false;pixelKind=2;Select(7);RefreshPhoto();}
+        void ChoosePixel(int i){if(i<0||i>=storedPixels.Count)return;var z=storedPixels[i];int old=pixelSlot;bool had=mosaic.Power>0&&(pixelKind!=6||mosaic.Drawn);ParkPixel();if(had&&old>=0&&old<=i)i++;storedPixels.RemoveAt(i);pixelSlot=i;mosaic=z.Area;pixelKind=z.Kind;photoBrush=false;}
+        int HitPixel(Point p){var b=PhotoBounds();if(mosaic.Hit(p,b,pixelKind,5))return -1;for(int i=storedPixels.Count-1;i>=0;i--)if(storedPixels[i].Area.Hit(p,b,storedPixels[i].Kind,5))return i;return -2;}
+        void PaintBrush(Point p){if(!brushGesture)return;var b=PhotoBounds();if(b.IsEmpty)return;
+            if(!brushStarted){MarkGesture();ParkPixel();pixelKind=6;mosaic=new Spot(Math.Max(.005,brushRadius/100d/scale.ScaleX)){Power=55,Brush=new double[0]};mosaic=mosaic.Append(origin,b);brushStarted=true;}
+            mosaic=mosaic.Append(p,b);spotSelected=false;if(pending==null)RefreshPhoto();
+        }
         List<Caption> titles=new List<Caption>();Caption selectedTitle;
         Caption titleBase;
-        Rect titleBounds;bool gestureRecorded;
+        Rect titleBounds;bool gestureRecorded,spotSelected,spotDragAllowed,tapMoved;
+        Caption tapTitle;int tapSpot=-1;
         void MarkGesture(){if(!gestureRecorded){Remember();gestureRecorded=true;}}
         int at,tool=-1;
         bool locked,discard,drag;
@@ -2519,28 +2574,39 @@ sealed class Studio {
             BuildControls(bottom);root.Children.Add(deck);
             var group=new TransformGroup();group.Children.Add(scale);group.Children.Add(shift);
             front.RenderTransformOrigin=new Point(.5,.5);front.RenderTransform=group;behind.RenderTransform=other;
-            deck.Children.Add(behind);deck.Children.Add(front);deck.Children.Add(overlay);overlay.Children.Add(rectangle);rectangle.Visibility=Visibility.Collapsed;
-            removeSpot=Btn("×",()=>{if(tool==8)DeleteTitle();else ResetTool();});removeSpot.ToolTip="移除当前区域";
-            removeSpot.Padding=new Thickness(0);removeSpot.Width=removeSpot.Height=24;removeSpot.FontSize=16;
-            removeSpot.Margin=new Thickness(0);removeSpot.Visibility=Visibility.Collapsed;
+            photoWords.RenderTransformOrigin=new Point(.5,.5);photoWords.RenderTransform=group;
+            deck.Children.Add(behind);deck.Children.Add(front);deck.Children.Add(photoWords);deck.Children.Add(overlay);overlay.Children.Add(rectangle);rectangle.Visibility=Visibility.Collapsed;
+            removeSpot=new Button{Style=null,Content="×",Width=24,Height=24,MinWidth=0,MinHeight=0,Padding=new Thickness(0),Margin=new Thickness(0),FontSize=16,
+                Foreground=Brushes.White,Background=ColorOf("#282638"),BorderBrush=Brushes.White,BorderThickness=new Thickness(1),Cursor=Cursors.Hand,Focusable=false,
+                ToolTip="删除（可撤销）",Visibility=Visibility.Collapsed};
+            removeSpot.Click+=(s,e)=>{e.Handled=true;if(locked||edit==null)return;if(tool==8)DeleteTitle();else if(spotSelected&&(tool==6||tool==7))RemovePhotoSpot();};
             actions.Children.Add(removeSpot);deck.Children.Add(actions);
             overlay.Children.Add(guide);deck.SizeChanged+=(s,e)=>Guide();
             deck.PreviewMouseWheel+=(s,e)=>{
-                if(locked||edit==null)return;
+                if(locked||edit==null||brushGesture)return;
                 double factor=e.Delta>0?1.2:1/1.2;
                 if(tool==-1)Zoom(scale.ScaleX*factor);
+                else if(tool==7&&photoBrush)BrushZoom(scale.ScaleX*factor,e.GetPosition(deck),e.GetPosition(deck));
                 else if(tool==-2){var p=Unrotate(Normal(e.GetPosition(deck)));Remember();CropAt(edit.Clone(),p,p,factor);Select(-2);}
-                else if(tool==6||tool==7){if((tool==6?edit.Blur:mosaic).Power==0)return;Remember();SizeSpot((tool==6?edit.Blur:mosaic).R*factor);Select(tool);}
+                else if(tool==6||tool==7){if(photoBrush)return;if(!spotSelected||(tool==6?edit.Blur:mosaic).Power==0)return;Remember();SizeSpot((tool==6?edit.Blur:mosaic).R*factor);Select(tool);}
                 else if(tool==8&&selectedTitle!=null){Remember();selectedTitle.Scale=Limit(selectedTitle.Scale*factor,.0231,.264);Guide();RefreshPhoto(true);}
                 else return;
                 e.Handled=true;
             };
-            deck.MouseLeftButtonDown+=(s,e)=>{if(e.StylusDevice==null){Down(e.GetPosition(deck));if(drag)deck.CaptureMouse();}};
-            deck.MouseMove+=(s,e)=>{if(drag&&deck.IsMouseCaptured)Move(e.GetPosition(deck));};
-            deck.MouseLeftButtonUp+=(s,e)=>{if(deck.IsMouseCaptured){deck.ReleaseMouseCapture();Up(e.GetPosition(deck));}};
+            deck.MouseLeftButtonDown+=(s,e)=>{
+                Point p=e.GetPosition(deck);if(e.StylusDevice!=null||OnRemove(p))return;
+                if(e.ClickCount>=2&&!locked&&edit!=null&&tool!=-2&&scale.ScaleX==1){var word=HitTitle(p);if(word!=null){selectedTitle=word;Select(8);EditTitle(word);e.Handled=true;return;}}
+                Down(photoBrush&&tool==7?BrushPoint(p):p);if(drag)deck.CaptureMouse();
+            };
+            deck.MouseMove+=(s,e)=>{if(drag&&deck.IsMouseCaptured){var p=e.GetPosition(deck);Move(photoBrush&&tool==7?BrushPoint(p):p);}};
+            deck.MouseLeftButtonUp+=(s,e)=>{if(deck.IsMouseCaptured){deck.ReleaseMouseCapture();var p=e.GetPosition(deck);Up(photoBrush&&tool==7?BrushPoint(p):p);}};
             Touch();
             dialog.PreviewKeyDown+=(s,e)=>{
                 if(locked||edit==null)return;
+                if(e.Key==Key.Delete&&!(Keyboard.FocusedElement is TextBox)){
+                    if(tool==8&&selectedTitle!=null){DeleteTitle();e.Handled=true;return;}
+                    if((tool==6||tool==7)&&spotSelected){RemovePhotoSpot();e.Handled=true;return;}
+                }
                 if(Keyboard.Modifiers==ModifierKeys.Control&&(e.Key==Key.Z||e.Key==Key.Y)){Step(e.Key==Key.Y);e.Handled=true;return;}
                 if(e.Key==Key.Escape){if(tool==-1)dialog.Close();else Select(-1);e.Handled=true;}
                 if(tool==-1&&(e.Key==Key.Left||e.Key==Key.Right)){Switch(at+(e.Key==Key.Left?-1:1));e.Handled=true;}
@@ -2569,7 +2635,14 @@ sealed class Studio {
             }
             edit.Blur.Power=55;Select(6);
             if(guide.Visibility!=Visibility.Visible||removeSpot.Visibility!=Visibility.Visible)throw new IOException("缺少局部调整标记");
-            Select(-1);edit=null;
+            var sample=new Caption{Text="选择测试",Start=0,End=2,X=.5,Y=.5};titles.Add(sample);
+            Select(-1);root.Measure(new Size(900,620));root.Arrange(new Rect(0,0,900,620));
+            var t=TextBounds(sample);if(t.IsEmpty||HitTitle(new Point(t.X+t.Width/2,t.Y+t.Height/2))!=sample)throw new IOException("图片文字命中失败");
+            PickPhoto(sample,-1);if(selectedTitle!=sample||removeSpot.Visibility!=Visibility.Visible)throw new IOException("图片文字选中失败");
+            PickPhoto(null,-1);if(selectedTitle!=null||removeSpot.Visibility!=Visibility.Collapsed)throw new IOException("图片文字取消选中失败");
+            PickPhoto(null,6);if(!spotSelected||removeSpot.Visibility!=Visibility.Visible)throw new IOException("图片模糊选中失败");
+            PickPhoto(null,-1);if(spotSelected||removeSpot.Visibility!=Visibility.Collapsed)throw new IOException("图片模糊取消选中失败");
+            titles.Clear();Select(-1);edit=null;
         }
         public void Show(){
             if(files.Count==0&&!AppendFiles(host.win))return;
@@ -2591,16 +2664,18 @@ sealed class Studio {
         }
         void Pick(){int n=files.Count;if(AppendFiles(dialog)){Tiles();Switch(n);}}
         void Touch(){
-            var points=new Dictionary<int,Point>();double span=0,start=1;bool pinch=false,pinchLocked=false;
+            var points=new Dictionary<int,Point>();double span=0,start=1;bool pinch=false,pinchLocked=false,brushPinch=false;
             Clip basis=null;Point pivot=new Point();int mode=-1;
             deck.PreviewTouchDown+=(s,e)=>{
-                if(locked||removeSpot.AreAnyTouchesOver)return;e.Handled=true;Point p=e.GetTouchPoint(deck).Position;
+                Point p=e.GetTouchPoint(deck).Position;if(locked||OnRemove(p))return;e.Handled=true;
                 points[e.TouchDevice.Id]=p;e.TouchDevice.Capture(deck);
-                if(points.Count==1){pinch=pinchLocked=false;Down(p);}
+                if(points.Count==1){pinch=pinchLocked=brushPinch=false;Down(photoBrush&&tool==7?BrushPoint(p):p);}
                 if(points.Count>2||pinch){pinchLocked=true;return;}
-                if(points.Count==2&&edit!=null&&front.Source!=null&&tool!=0&&(tool<6||placing||tool==8&&selectedTitle!=null)){
+                if(points.Count==2){tapMoved=true;drag=false;if(brushGesture&&brushStarted)RefreshPhoto();brushGesture=false;}
+                if(points.Count==2&&edit!=null&&front.Source!=null&&tool!=0&&(photoBrush&&tool==7||tool<6||placing&&spotSelected||tool==8&&selectedTitle!=null)){
                     mode=tool;rectangle.Visibility=Visibility.Collapsed;
-                    var pair=points.Values.ToArray();pinch=true;drag=false;Slide(0);span=Math.Max(1,(pair[0]-pair[1]).Length);start=scale.ScaleX;
+                    var pair=points.Values.ToArray();pinch=true;drag=false;brushPinch=tool==7&&photoBrush;if(!brushPinch)Slide(0);span=Math.Max(1,(pair[0]-pair[1]).Length);start=scale.ScaleX;
+                    if(brushPinch){pivot=pair[0]+(pair[1]-pair[0])*.5;return;}
                     if(mode==-2){
                         basis=edit.Clone();pivot=Unrotate(Normal(pair[0]+(pair[1]-pair[0])*.5));Remember();
                     }else if(mode==8){start=selectedTitle.Scale;}
@@ -2612,21 +2687,30 @@ sealed class Studio {
                 Point p=points[e.TouchDevice.Id]=e.GetTouchPoint(deck).Position;
                 if(pinch&&!pinchLocked&&points.Count==2&&tool==mode&&!locked){
                     var pair=points.Values.ToArray();double k=(pair[0]-pair[1]).Length/span;
-                    if(mode==-1)Zoom(start*k);
+                    if(brushPinch){var mid=pair[0]+(pair[1]-pair[0])*.5;BrushZoom(scale.ScaleX*k,pivot,mid);span=Math.Max(1,(pair[0]-pair[1]).Length);pivot=mid;}
+                    else if(mode==-1)Zoom(start*k);
                     else if(mode==-2)CropAt(basis,pivot,SourcePoint(basis,pair[0]+(pair[1]-pair[0])*.5),k);
                     else if(mode==8&&selectedTitle!=null){double next=Limit(start*k,.0231,.264);if(next!=selectedTitle.Scale){MarkGesture();selectedTitle.Scale=next;Guide();RefreshPhoto(true);}}
-                    else if((mode==6||mode==7)&&(mode==6?edit.Blur:mosaic).Power>0){double next=Limit(start*k,.04,1);if(next!=(mode==6?edit.Blur:mosaic).R){MarkGesture();SizeSpot(next);}}
+                    else if((mode==6||mode==7)&&(mode==6?edit.Blur:mosaic).Power>0){double next=Limit(start*k,mode==7&&pixelKind==6?.01:.04,1);if(next!=(mode==6?edit.Blur:mosaic).R){MarkGesture();SizeSpot(next);}}
                 }
-                else if(!pinch&&points.Count==1)Move(p);
+                else if(!pinch&&points.Count==1&&drag)Move(photoBrush&&tool==7?BrushPoint(p):p);
             };
             deck.PreviewTouchUp+=(s,e)=>{
                 if(!points.Remove(e.TouchDevice.Id))return;e.Handled=true;
                 if(pinch)pinchLocked=true;
-                if(!pinch&&points.Count==0)Up(e.GetTouchPoint(deck).Position);
-                else if(pinch&&points.Count==0&&tool==mode&&mode!=-1&&!locked){Select(tool);RefreshPhoto();}
+                if(!pinch&&points.Count==0){var p=e.GetTouchPoint(deck).Position;Up(photoBrush&&tool==7?BrushPoint(p):p);}
+                else if(pinch&&!brushPinch&&points.Count==0&&tool==mode&&mode!=-1&&!locked){if(mode==6||mode==7)Select(mode);RefreshPhoto();}
                 e.TouchDevice.Capture(null);
             };
-            deck.LostTouchCapture+=(s,e)=>{if(points.Remove(e.TouchDevice.Id)){drag=false;pinchLocked=true;Slide(0);}};
+            deck.LostTouchCapture+=(s,e)=>{if(points.Remove(e.TouchDevice.Id)){drag=false;brushGesture=false;pinchLocked=true;if(!brushPinch)Slide(0);}};
+        }
+        Point BrushPoint(Point p){return new Point(deck.ActualWidth/2+(p.X-deck.ActualWidth/2-shift.X)/scale.ScaleX,deck.ActualHeight/2+(p.Y-deck.ActualHeight/2-shift.Y)/scale.ScaleY);}
+        void BrushZoom(double n,Point before,Point after){
+            double old=scale.ScaleX;double next=Limit(n,1,8);if(double.IsNaN(next))return;
+            double cx=deck.ActualWidth/2,cy=deck.ActualHeight/2,k=next/old;
+            shift.X=PanLimit(after.X-cx-(before.X-cx-shift.X)*k,next,deck.ActualWidth);
+            shift.Y=PanLimit(after.Y-cy-(before.Y-cy-shift.Y)*k,next,deck.ActualHeight);
+            scale.ScaleX=scale.ScaleY=next;reset.Visibility=next==1?Visibility.Collapsed:Visibility.Visible;
         }
         void Zoom(double n){
             if(double.IsNaN(n))return;
@@ -2681,10 +2765,10 @@ sealed class Studio {
                 }finally{readers.Release();}
             }catch(Exception){if(Equals(img.Tag,path))img.ToolTip="缩略图不可用";}
         }
-        static BitmapSource PreviewSource(Clip c,int limit,CancellationToken ct,Spot mask=default(Spot),int blurKind=0,int pixelKind=2,List<Caption> titles=null){
+        static BitmapSource PreviewSource(Clip c,int limit,CancellationToken ct,Spot mask=default(Spot),int blurKind=0,int pixelKind=2,List<Caption> titles=null,List<RegionCue> masks=null){
             var copy=c.W==0?Engine.Probe(c.FileName,ct):c;
             string p=Path.Combine(Path.GetTempPath(),"fc-photo-"+Guid.NewGuid().ToString("N")+".png");
-            try{Engine.RenderPhoto(copy,mask,p,limit,ct,blurKind,pixelKind,titles);return ReadPhoto(File.ReadAllBytes(p));}finally{File.Delete(p);}
+            try{Engine.RenderPhoto(copy,mask,p,limit,ct,blurKind,pixelKind,titles,masks);return ReadPhoto(File.ReadAllBytes(p));}finally{File.Delete(p);}
         }
         readonly Grid panel=new Grid{Margin=new Thickness(2,3,2,3),Background=ColorOf("#323D54")};
         readonly StackPanel pages=new StackPanel();
@@ -2697,7 +2781,7 @@ sealed class Studio {
         readonly Rectangle guide=new Rectangle{Stroke=Brushes.White,StrokeThickness=1.6,StrokeDashArray=new DoubleCollection{4,3}};
         void Guide(){
             guide.Visibility=removeSpot.Visibility=Visibility.Collapsed;
-            if(edit==null)return;
+            DrawPhotoWords();if(edit==null)return;
             if(tool==8){
                 if(selectedTitle==null||!titles.Contains(selectedTitle))return;
                 titleBounds=TextBounds(selectedTitle);
@@ -2708,9 +2792,10 @@ sealed class Studio {
                 Canvas.SetTop(removeSpot,Limit(titleBounds.Top-12,0,Math.Max(0,deck.ActualHeight-24)));
                 guide.Visibility=removeSpot.Visibility=Visibility.Visible;return;
             }
-            if(tool!=6&&tool!=7)return;
+            if((tool!=6&&tool!=7)||!spotSelected)return;
             Spot spot=tool==6?edit.Blur:mosaic;if(spot.Power<=0)return;
             int kind=tool==6?blurKind:pixelKind;
+            if(kind==6){var b=spot.BrushBounds(PhotoBounds());if(b.IsEmpty)return;guide.Width=b.Width;guide.Height=b.Height;guide.RadiusX=guide.RadiusY=0;guide.Clip=null;Canvas.SetLeft(guide,b.X);Canvas.SetTop(guide,b.Y);Canvas.SetLeft(removeSpot,Limit(b.Right-12,0,Math.Max(0,deck.ActualWidth-24)));Canvas.SetTop(removeSpot,Limit(b.Top-12,0,Math.Max(0,deck.ActualHeight-24)));guide.Visibility=removeSpot.Visibility=Visibility.Visible;return;}
             double fit=Math.Min(deck.ActualWidth/edit.OutW,deck.ActualHeight/edit.OutH);
             double w=edit.OutW*fit,h=edit.OutH*fit,r=Math.Min(w,h)*spot.R,ry=kind==3?r*.4:r;
             guide.Width=2*r;guide.Height=2*ry;guide.RadiusX=guide.RadiusY=kind<=1?r:0;
@@ -2723,11 +2808,11 @@ sealed class Studio {
         }
         sealed class Snapshot {
             public Clip clip;
-            public Spot mask;public List<Caption> titles;public int selected;
+            public Spot mask;public List<RegionCue> masks;public int pixelSlot;public List<Caption> titles;public int selected;
             public int blurKind,pixelKind,cropChoice;public bool customAngle;
         }
         readonly List<Snapshot> past=new List<Snapshot>(),future=new List<Snapshot>();
-        Snapshot Current(){return new Snapshot{clip=edit.Clone(),mask=mosaic,titles=titles.Select(t=>t.Clone()).ToList(),selected=titles.IndexOf(selectedTitle),blurKind=blurKind,pixelKind=pixelKind,cropChoice=cropChoice,customAngle=customAngle};}
+        Snapshot Current(){return new Snapshot{clip=edit.Clone(),mask=mosaic,masks=storedPixels.Select(z=>z.Clone()).ToList(),pixelSlot=pixelSlot,titles=titles.Select(t=>t.Clone()).ToList(),selected=titles.IndexOf(selectedTitle),blurKind=blurKind,pixelKind=pixelKind,cropChoice=cropChoice,customAngle=customAngle};}
         void History(){
             tools[0].IsEnabled=past.Count!=0;tools[1].IsEnabled=future.Count!=0;
         }
@@ -2739,7 +2824,7 @@ sealed class Studio {
             var src=forward?future:past;var dst=forward?past:future;
             if(src.Count==0)return;
             dst.Add(Current());var snap=src.Last();src.RemoveAt(src.Count-1);
-            edit=snap.clip;mosaic=snap.mask;blurKind=snap.blurKind;pixelKind=snap.pixelKind;cropChoice=snap.cropChoice;customAngle=snap.customAngle;
+            edit=snap.clip;mosaic=snap.mask;storedPixels.Clear();storedPixels.AddRange(snap.masks);pixelSlot=snap.pixelSlot;photoBrush=false;blurKind=snap.blurKind;pixelKind=snap.pixelKind;cropChoice=snap.cropChoice;customAngle=snap.customAngle;
             titles=snap.titles;selectedTitle=snap.selected>=0&&snap.selected<titles.Count?titles[snap.selected]:null;
             History();Select(tool);RefreshPhoto();
         }
@@ -2749,7 +2834,7 @@ sealed class Studio {
             if(tool==-2||tool==-1){edit.CopyGeometry(new Clip());cropChoice=0;customAngle=false;}
             if(tool==0||tool==-1)edit.CopyColor(new Clip());
             if(tool==6||tool==-1){edit.Blur=new Spot(.17);blurKind=0;}
-            if(tool==7||tool==-1){mosaic=new Spot(.14);pixelKind=2;}
+            if(tool==7||tool==-1){mosaic=new Spot(.14);pixelKind=2;storedPixels.Clear();pixelSlot=-1;photoBrush=false;}
             if(tool==8||tool==-1){titles.Clear();selectedTitle=null;}
             Select(tool);RefreshPhoto();
         }
@@ -2769,7 +2854,7 @@ sealed class Studio {
             string[] labels={"撤销","重做","画面","调整","文字","马赛克","模糊"};int[] ids={-1,-1,-2,0,8,7,6};
             for(int i=0;i<7;i++){
                 int k=i;
-                var b=tools[i]=Btn(labels[i],()=>{if(k<2)Step(k==1);else{Select(tool==ids[k]?-1:ids[k]);if(tool==8&&titles.Count==0)EditTitle(null);}});
+                var b=tools[i]=Btn(labels[i],()=>{if(k<2)Step(k==1);else{int id=tool==ids[k]?-1:ids[k];if(id==8)selectedTitle=titles.LastOrDefault();Select(id);if(tool==8&&titles.Count==0)EditTitle(null);}});
                 b.Padding=new Thickness(13,5,13,5);b.Content=ToolContent(b,i==4?7:i==6?4:i,labels[i],true);
                 b.Background=Brushes.Transparent;b.MinWidth=78;bar.Children.Add(b);
             }
@@ -2797,7 +2882,7 @@ sealed class Studio {
             bar.ValueChanged+=(s,e)=>{
                 if(locked||edit==null)return;
                 if(!marked||!bar.IsMouseCaptureWithin&&!bar.AreAnyTouchesCapturedWithin){Remember();marked=true;}
-                int n=(int)bar.Value;name.Text=label+"  "+n;apply(n);RefreshPhoto(true);
+                int n=(int)bar.Value;name.Text=label+"  "+n;apply(n);if(tool==6||tool==7)spotSelected=(tool==6?edit.Blur:mosaic).Power>0;RefreshPhoto(true);
             };
             row.Children.Add(name);row.Children.Add(bar);group.Children.Add(row);
         }
@@ -2808,7 +2893,8 @@ sealed class Studio {
             return b;
         }
         void Select(int id){
-            tool=id;Guide();Zoom(1);rectangle.Visibility=Visibility.Collapsed;drag=false;
+            tool=id;if(id!=7)photoBrush=false;if(id!=8)selectedTitle=null;spotSelected=edit!=null&&(id==6||id==7)&&(id==6?edit.Blur:mosaic).Power>0&&!photoBrush;
+            Guide();Zoom(1);rectangle.Visibility=Visibility.Collapsed;drag=false;
             panel.Visibility=id==-1?Visibility.Collapsed:Visibility.Visible;
             pages.Children.Clear();
             int active=id==-2?2:id==0?3:id==6?6:id==7?5:id==8?4:-1;
@@ -2838,27 +2924,29 @@ sealed class Studio {
                 Parameter(sliders,"锐化",0,100,edit.Sharpness,n=>edit.Sharpness=n);pages.Children.Add(sliders);
                 var resetColor=Btn("还原",ResetTool);resetColor.HorizontalAlignment=HorizontalAlignment.Left;pages.Children.Add(resetColor);
             }else if(id==8){
-                if(selectedTitle==null&&titles.Count>0)selectedTitle=titles.Last();
-                var row=new WrapPanel();row.Children.Add(Btn("添加文字",()=>EditTitle(null)));row.Children.Add(Btn("编辑文字",()=>EditTitle(selectedTitle)));
+                var row=new WrapPanel();row.Children.Add(Btn("添加文字",()=>EditTitle(null)));
+                var change=Btn("编辑文字",()=>{if(selectedTitle!=null)EditTitle(selectedTitle);});change.IsEnabled=selectedTitle!=null;row.Children.Add(change);
                 foreach(var t in titles){var item=t;var b=Btn(t.Text.Length>12?t.Text.Substring(0,12)+"…":t.Text,()=>{selectedTitle=item;Select(8);});if(t==selectedTitle)b.Background=ColorOf("#6259AE");row.Children.Add(b);}
                 pages.Children.Add(row);Guide();
             }else{
                 bool blur=id==6;var spot=blur?edit.Blur:mosaic;
                 var row=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center};
-                foreach(string label in blur?new[]{"圆形","方形"}:new[]{"圆形","方形","长条"}){
-                    int shape=label=="圆形"?1:label=="方形"?2:3;
-                    var b=Btn(label,()=>{Remember();if(blur)blurKind=shape==1?0:4;else pixelKind=shape;Select(id);RefreshPhoto();});
+                foreach(string label in blur?new[]{"圆形","方形"}:new[]{"圆形","方形","长条","自由"}){
+                    int shape=label=="圆形"?1:label=="方形"?2:label=="长条"?3:6;
+                    var b=Btn(label,()=>{if(!blur&&shape==6){if(!photoBrush)NewPixel(true);return;}if(!blur&&(photoBrush||pixelKind==6)){NewPixel(false);pixelKind=shape;Select(7);return;}Remember();if(blur)blurKind=shape==1?0:4;else pixelKind=shape;Select(id);RefreshPhoto();});
                     if((blur?(blurKind==0?1:2):pixelKind)==shape)b.Background=ColorOf("#6259AE");
                     row.Children.Add(b);
                 }
-                row.Children.Add(Btn("移除",ResetTool));pages.Children.Add(row);
+                if(!blur&&!photoBrush)row.Children.Add(Btn("＋ 添加",()=>NewPixel(false)));
+                if(!photoBrush)row.Children.Add(Btn("移除",RemovePhotoSpot));pages.Children.Add(row);
+                if(!blur&&photoBrush){var brushRow=new DockPanel{Margin=new Thickness(8,3,8,3)};var small=new TextBlock{Text="●",FontSize=10,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(3)};var large=new TextBlock{Text="●",FontSize=23,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(3)};DockPanel.SetDock(large,Dock.Right);brushRow.Children.Add(small);brushRow.Children.Add(large);var slider=new Slider{Minimum=1,Maximum=25,Value=brushRadius,TickFrequency=1,IsSnapToTickEnabled=true,ToolTip="画笔大小"};slider.ValueChanged+=(o,e)=>brushRadius=(int)slider.Value;brushRow.Children.Add(slider);pages.Children.Add(brushRow);return;}
                 Parameter(pages,blur?"模糊":"马赛克",0,100,spot.Power,n=>{if(blur)edit.Blur.Power=n;else mosaic.Power=n;});
-                Parameter(pages,"范围",4,100,(int)Math.Round(spot.R*100),n=>{if(blur)edit.Blur.R=n/100d;else mosaic.R=n/100d;});
+                Parameter(pages,"范围",!blur&&pixelKind==6?1:4,100,(int)Math.Round(spot.R*100),n=>{if(blur)edit.Blur.R=n/100d;else mosaic.R=n/100d;});
             }
         }
         async void Load(int i){
             if(pending!=null)pending.Cancel();
-            at=i;Slide(0);Select(-1);mosaic=new Spot(.14);titles.Clear();selectedTitle=null;Tiles();front.Source=null;edit=null;
+            at=i;Slide(0);mosaic=new Spot(.14);storedPixels.Clear();pixelSlot=-1;photoBrush=false;titles.Clear();selectedTitle=null;Select(-1);Tiles();front.Source=null;edit=null;
             past.Clear();future.Clear();History();blurKind=0;pixelKind=2;cropChoice=0;customAngle=false;
             var c=files[i];
             if(c.W==0){
@@ -2890,15 +2978,15 @@ sealed class Studio {
         }
         async void RefreshPhoto(bool debounce=false){
             Guide();if(pending!=null)pending.Cancel();
-            var ticket=pending=new CancellationTokenSource();var ct=ticket.Token;Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;bool clean=!Changed;var text=titles.Select(t=>t.Clone()).ToList();
+            var ticket=pending=new CancellationTokenSource();var ct=ticket.Token;Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;var masks=AllPixels();bool clean=!Changed;
             try{
                 if(debounce)await Task.Delay(95,ct);
-                var image=await Task.Run(()=>PreviewSource(c,1440,ct,mask,bk,pk,text));
+                var image=await Task.Run(()=>PreviewSource(c,1440,ct,mask,bk,pk,null,masks));
                 if(!ct.IsCancellationRequested){front.Source=image;if(clean)RememberPhoto(c.FileName,image);}
             }catch(Exception ex){if(!ct.IsCancellationRequested)count.Text="预览失败  "+ex.Message;}
             finally{if(pending==ticket)pending=null;ticket.Dispose();}
         }
-        bool Changed{get{return edit!=null&&(!edit.VideoIntact||mosaic.Power>0||titles.Count>0);}}
+        bool Changed{get{return edit!=null&&(!edit.VideoIntact||mosaic.Power>0||storedPixels.Count>0||titles.Count>0);}}
         MessageBoxResult Ask(){return MessageBox.Show(dialog,"要保存更改吗？","图像编辑",MessageBoxButton.YesNoCancel,MessageBoxImage.Question);}
         async void Save(Action done){
             var picker=new SaveFileDialog{Filter="PNG 无损图片|*.png",FileName=Path.GetFileNameWithoutExtension(edit.FileName)+"_编辑.png",DefaultExt=".png"};
@@ -2907,9 +2995,9 @@ sealed class Studio {
             if(host.library.Any(c=>Same(c.FileName,output))||originals.Values.Any(c=>Same(c.FileName,output))||files.Any(c=>Same(c.FileName,output))||!output.EndsWith(".png",StringComparison.OrdinalIgnoreCase)){MessageBox.Show(dialog,"请选择新的 PNG 文件名，保留原图。");Slide(0);return;}
             locked=true;((FrameworkElement)dialog.Content).IsEnabled=false;
             try{
-                Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;var text=titles.Select(t=>t.Clone()).ToList();
+                Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;var masks=AllPixels();var text=titles.Select(t=>t.Clone()).ToList();
                 var saved=await Task.Run(()=>{
-                    Engine.Atomic(output,tmp=>Engine.RenderPhoto(c,mask,tmp,0,lifetime.Token,bk,pk,text));
+                    Engine.Atomic(output,tmp=>Engine.RenderPhoto(c,mask,tmp,0,lifetime.Token,bk,pk,text,masks));
                     return Engine.Probe(output,lifetime.Token);
                 });
                 files[at]=saved;outputs.Add(output);
@@ -2950,19 +3038,31 @@ sealed class Studio {
             edit.ScaleCrop(basis,from.X,from.Y,to.X,to.Y,factor);cropChoice=6;RefreshPhoto(true);
         }
         void SizeSpot(double radius){
-            if(tool==6)edit.Blur.R=Limit(radius,.04,1);else mosaic.R=Limit(radius,.04,1);
+            if(tool==6)edit.Blur.R=Limit(radius,.04,1);else mosaic.R=Limit(radius,pixelKind==6?.01:.04,1);
             RefreshPhoto(true);
         }
-        Rect TextBounds(Caption t){
-            if(edit==null||deck.ActualWidth<=0||deck.ActualHeight<=0)return Rect.Empty;
-            double fit=Math.Min(deck.ActualWidth/edit.OutW,deck.ActualHeight/edit.OutH),w=edit.OutW*fit,h=edit.OutH*fit;
-            double sz=Math.Max(1,Math.Min(w,h)*t.Scale);if(t.Vertical)sz=Math.Min(sz,h*.88/(1.2*(1+t.DisplayText.Count(ch=>ch=='\n'))));
-            var label=new TextBlock{Text=t.DisplayText,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,FontSize=sz,FontFamily=new FontFamily(Caption.Fonts[t.Face]),FontWeight=t.Bold?FontWeights.Bold:FontWeights.Normal};
-            var box=new Border{Child=label,Padding=new Thickness(sz*.12),MaxWidth=w*.94,MaxHeight=h};box.Measure(new Size(w*.94,h));
-            double bw=box.DesiredSize.Width,bh=box.DesiredSize.Height;
-            return new Rect((deck.ActualWidth-w)/2+Limit(t.X*w-bw/2,0,Math.Max(0,w-bw)),(deck.ActualHeight-h)/2+Limit(t.Y*h-bh/2,0,Math.Max(0,h-bh)),bw,bh);
+        Border PhotoWord(Caption t,out Rect bounds){
+            bounds=Rect.Empty;Rect image=PhotoBounds();if(image.IsEmpty)return null;
+            double w=image.Width,h=image.Height,sz=Math.Max(1,Math.Min(w,h)*t.Scale);
+            if(t.Vertical)sz=Math.Min(sz,h*.88/(1.2*(1+t.DisplayText.Count(ch=>ch=='\n'))));
+            var label=new TextBlock{Text=t.DisplayText,TextWrapping=TextWrapping.Wrap,TextAlignment=TextAlignment.Center,FontSize=sz,
+                FontFamily=new FontFamily(Caption.Fonts[t.Face]),FontWeight=t.Bold?FontWeights.Bold:FontWeights.Normal,Foreground=ColorOf("#"+Caption.Colors[t.Color])};
+            if(t.Outline)label.Effect=new System.Windows.Media.Effects.DropShadowEffect{ShadowDepth=0,BlurRadius=3,Color=t.Color==5?Colors.White:Colors.Black};
+            var box=new Border{Child=label,Padding=new Thickness(sz*.12),MaxWidth=w*.94,MaxHeight=h,
+                Background=t.Box?ColorOf(t.Color==5?"#CEFFFFFF":"#AE000000"):Brushes.Transparent};
+            box.Measure(new Size(w*.94,h));double bw=box.DesiredSize.Width,bh=box.DesiredSize.Height;
+            bounds=new Rect(image.Left+Limit(t.X*w-bw/2,0,Math.Max(0,w-bw)),image.Top+Limit(t.Y*h-bh/2,0,Math.Max(0,h-bh)),bw,bh);
+            return box;
         }
-        void DeleteTitle(){if(selectedTitle==null)return;Remember();titles.Remove(selectedTitle);selectedTitle=titles.LastOrDefault();Select(8);RefreshPhoto();}
+        Rect TextBounds(Caption t){Rect bounds;PhotoWord(t,out bounds);return bounds;}
+        void DrawPhotoWords(){
+            photoWords.Children.Clear();var image=PhotoBounds();if(image.IsEmpty)return;
+            photoWords.Clip=new RectangleGeometry(image);
+            foreach(var title in titles){Rect bounds;var word=PhotoWord(title,out bounds);if(word==null)continue;
+                Canvas.SetLeft(word,bounds.Left);Canvas.SetTop(word,bounds.Top);photoWords.Children.Add(word);
+            }
+        }
+        void DeleteTitle(){if(selectedTitle==null||!titles.Contains(selectedTitle))return;Remember();titles.Remove(selectedTitle);selectedTitle=null;Select(8);RefreshPhoto();}
         void EditTitle(Caption old){
             var c=old?.Clone()??new Caption{Start=0,End=2,Y=.5};var pane=Form();
             var words=Field(pane,"文字内容",c.Text,true);
@@ -2976,43 +3076,69 @@ sealed class Studio {
             var w=host.Dialog("文字",pane,()=>{
                 c.Text=words.Text.Trim();c.Face=face.SelectedIndex;c.Color=color.SelectedIndex;c.Scale=Math.Min(.264,size.Value*.00066);
                 c.Bold=bold.IsChecked==true;c.Box=box.IsChecked==true;c.Outline=outline.IsChecked==true;c.Vertical=vertical.IsChecked==true;c.Validate();
-                Remember();if(old!=null)titles.Remove(old);titles.Add(c);selectedTitle=c;Select(8);RefreshPhoto();
+                Remember();int index=old==null?-1:titles.IndexOf(old);if(index>=0)titles[index]=c;else titles.Add(c);selectedTitle=c;Select(8);RefreshPhoto();
             },old==null?null:(Action)(()=>{selectedTitle=old;DeleteTitle();}),"保存");w.Owner=dialog;w.ShowDialog();
         }
         Point spotOffset;
+        bool OnRemove(Point p){return removeSpot.Visibility==Visibility.Visible&&new Rect(Canvas.GetLeft(removeSpot),Canvas.GetTop(removeSpot),removeSpot.Width,removeSpot.Height).Contains(p);}
+        Rect PhotoBounds(){
+            if(edit==null||edit.OutW<=0||edit.OutH<=0||deck.ActualWidth<=0||deck.ActualHeight<=0)return Rect.Empty;
+            double fit=Math.Min(deck.ActualWidth/edit.OutW,deck.ActualHeight/edit.OutH),w=edit.OutW*fit,h=edit.OutH*fit;
+            return new Rect((deck.ActualWidth-w)/2,(deck.ActualHeight-h)/2,w,h);
+        }
+        bool HitSpot(int id,Point p){
+            var b=PhotoBounds();if(id==7){pixelHit=HitPixel(p);return pixelHit!=-2;}var spot=edit.Blur;if(spot.Power<=0||b.IsEmpty||!b.Contains(p))return false;
+            double dx=Math.Abs(p.X-b.Left-b.Width*spot.X),dy=Math.Abs(p.Y-b.Top-b.Height*spot.Y),r=spot.R*Math.Min(b.Width,b.Height);
+            int kind=id==6?blurKind:pixelKind;return kind<=1?dx*dx+dy*dy<=(r+5)*(r+5):dx<=r+5&&dy<=r*(kind==3?.4:1)+5;
+        }
+        Caption HitTitle(Point p){
+            if(!PhotoBounds().Contains(p))return null;
+            return titles.LastOrDefault(t=>{var r=TextBounds(t);if(r.IsEmpty)return false;r.Inflate(5,5);return r.Contains(p);});
+        }
+        void PickPhoto(Caption title,int effect){
+            if(title!=null&&titles.Contains(title)){selectedTitle=title;Select(8);return;}
+            if(effect==6||effect==7){if(effect==7&&pixelHit>=0)ChoosePixel(pixelHit);Select(effect);return;}
+            if(tool==8){selectedTitle=null;Select(8);}
+            else if(tool==6||tool==7){spotSelected=false;Guide();}
+        }
         void Place(Point p){
             Point q=Normal(p);q.X=Limit(q.X+spotOffset.X,0,1);q.Y=Limit(q.Y+spotOffset.Y,0,1);
             if(tool==6){edit.Blur.X=q.X;edit.Blur.Y=q.Y;if(edit.Blur.Power==0)edit.Blur.Power=55;}
             else{mosaic.X=q.X;mosaic.Y=q.Y;if(mosaic.Power==0)mosaic.Power=55;}
-            RefreshPhoto(true);
+            spotSelected=true;RefreshPhoto(true);
         }
         void Down(Point p){
-            placing=false;gestureRecorded=false;if(locked||edit==null||front.Source==null)return;origin=p;drag=true;
+            placing=spotDragAllowed=tapMoved=gestureRecorded=false;tapTitle=null;tapSpot=-1;titleBase=null;
+            if(locked||edit==null||front.Source==null||OnRemove(p))return;
+            origin=p;drag=true;brushGesture=brushStarted=false;
+            if(tool==7&&photoBrush){brushGesture=PhotoBounds().Contains(p);return;}
+            if(tool!=-2&&scale.ScaleX==1){if((tool==6||tool==7)&&HitSpot(tool,p))tapSpot=tool;else{tapTitle=HitTitle(p);if(tapTitle==null)tapSpot=HitSpot(7,p)?7:HitSpot(6,p)?6:-1;}}
             if(tool==8){
-                var hit=titles.LastOrDefault(t=>TextBounds(t).Contains(p));if(hit!=null)selectedTitle=hit;
-                titleBase=selectedTitle?.Clone();Guide();drag=titleBase!=null;return;
+                if(tapTitle!=null){selectedTitle=tapTitle;titleBase=selectedTitle.Clone();Guide();}
+                return;
             }
             if(tool==6||tool==7){
-                double r=Math.Min(deck.ActualWidth/edit.OutW,deck.ActualHeight/edit.OutH);
-                if((tool==6?edit.Blur:mosaic).Power==0&&(Math.Abs(p.X-deck.ActualWidth/2)>edit.OutW*r/2||Math.Abs(p.Y-deck.ActualHeight/2)>edit.OutH*r/2)){drag=false;return;}
+                if(tool==7&&tapSpot==7&&pixelHit>=0){ChoosePixel(pixelHit);Select(7);drag=true;pixelHit=-1;}
                 var spot=tool==6?edit.Blur:mosaic;var q=Normal(p);
-                double dx=(q.X-spot.X)*edit.OutW,dy=(q.Y-spot.Y)*edit.OutH,rad=spot.R*Math.Min(edit.OutW,edit.OutH);
-                int kind=tool==6?blurKind:pixelKind;
-                bool inside=kind<=1?dx*dx+dy*dy<=rad*rad:Math.Abs(dx)<=rad&&Math.Abs(dy)<=rad*(kind==3?.4:1);
+                bool creating=spot.Power==0&&tapTitle==null&&tapSpot==-1&&PhotoBounds().Contains(p);
+                spotDragAllowed=creating||tapTitle==null&&tapSpot==tool;
+                if(tapSpot==tool&&tapTitle==null){spotSelected=true;Guide();}
+                placing=spotDragAllowed||spotSelected&&spot.Power>0;
                 spotOffset=spot.Power>0?new Point(spot.X-q.X,spot.Y-q.Y):new Point();
-                placing=true;
             }
         }
         void Move(Point p){
             if(!drag||locked)return;
+            if(tool==7&&photoBrush){if(brushStarted||(p-origin).Length*scale.ScaleX>=SystemParameters.MinimumHorizontalDragDistance)PaintBrush(p);return;}
+            if((p-origin).Length>=SystemParameters.MinimumHorizontalDragDistance)tapMoved=true;
             if(tool==-2){
                 var box=new Rect(origin,p);rectangle.Visibility=Visibility.Visible;
                 Canvas.SetLeft(rectangle,box.Left);Canvas.SetTop(rectangle,box.Top);rectangle.Width=box.Width;rectangle.Height=box.Height;
             }else if(tool==6||tool==7){
-                if(!gestureRecorded&&(p-origin).Length<SystemParameters.MinimumHorizontalDragDistance)return;
+                if(!spotDragAllowed||!tapMoved&&!gestureRecorded)return;
                 MarkGesture();Place(p);
             }else if(tool==8&&titleBase!=null&&selectedTitle!=null){
-                if(!gestureRecorded&&(p-origin).Length<SystemParameters.MinimumHorizontalDragDistance)return;
+                if(!tapMoved&&!gestureRecorded)return;
                 MarkGesture();var a=Normal(origin);var b=Normal(p);selectedTitle.X=Limit(titleBase.X+b.X-a.X,0,1);selectedTitle.Y=Limit(titleBase.Y+b.Y-a.Y,0,1);Guide();RefreshPhoto(true);
             }else if(tool==-1&&scale.ScaleX!=1){
                 shift.X=PanLimit(shift.X+p.X-origin.X,scale.ScaleX,deck.ActualWidth);
@@ -3029,6 +3155,11 @@ sealed class Studio {
         }
         void Up(Point p){
             if(!drag||locked)return;drag=false;
+            if(tool==7&&photoBrush){PaintBrush(p);brushGesture=false;RefreshPhoto();return;}
+            if((p-origin).Length>=SystemParameters.MinimumHorizontalDragDistance)tapMoved=true;
+            if(tool!=-2&&!tapMoved&&!gestureRecorded&&(tapTitle!=null||tapSpot!=-1)){
+                Slide(0);PickPhoto(tapTitle,tapSpot);return;
+            }
             if(tool==-2){
                 rectangle.Visibility=Visibility.Collapsed;var r=new Rect(Unrotate(Normal(origin)),Unrotate(Normal(p)));
                 r.Union(Unrotate(Normal(new Point(origin.X,p.Y))));r.Union(Unrotate(Normal(new Point(p.X,origin.Y))));
@@ -3038,9 +3169,9 @@ sealed class Studio {
                 edit.Right=edit.Left+w*r.Right;edit.Bottom=edit.Top+h*r.Bottom;edit.Left+=w*r.Left;edit.Top+=h*r.Top;
                 Select(-2);RefreshPhoto();
             }else if(tool==6||tool==7){
-                if(gestureRecorded||(tool==6?edit.Blur:mosaic).Power==0){MarkGesture();Place(p);}
-                placing=false;Select(tool);RefreshPhoto();
-            }else if(tool==8){Guide();if(gestureRecorded)RefreshPhoto();
+                if(spotDragAllowed&&(gestureRecorded||(tool==6?edit.Blur:mosaic).Power==0)){MarkGesture();Place(p);placing=false;Select(tool);RefreshPhoto();}
+                else{placing=false;if(!tapMoved)PickPhoto(null,-1);else Guide();}
+            }else if(tool==8){if(!tapMoved&&!gestureRecorded)PickPhoto(null,-1);else{Guide();if(gestureRecorded)RefreshPhoto();}
             }else if(tool==-1&&scale.ScaleX==1&&files.Count>1){
                 double dx=p.X-origin.X;int i=at-Math.Sign(dx);
                 if(Math.Abs(dx)>deck.ActualWidth*.22&&i>=0&&i<files.Count)Switch(i);else Animate(at);
@@ -3200,7 +3331,8 @@ sealed class Studio {
       <StackPanel x:Name='spotPanel' Visibility='Collapsed'>
        <Button x:Name='clearSpot' Padding='2,5'>移除当前</Button>
        <StackPanel x:Name='pixelOptions'>
-        <UniformGrid Columns='3'><Button x:Name='shape1' Padding='0,5'>○ 圆形</Button><Button x:Name='shape2' Padding='0,5'>□ 方形</Button><Button x:Name='shape3' Padding='0,5'>▭ 长条</Button></UniformGrid>
+        <UniformGrid Columns='4'><Button x:Name='shape1' Padding='0,5'>○ 圆形</Button><Button x:Name='shape2' Padding='0,5'>□ 方形</Button><Button x:Name='shape3' Padding='0,5'>▭ 长条</Button><Button x:Name='shape6' Padding='0,5'>自由</Button></UniformGrid>
+        <DockPanel x:Name='brushRow' Visibility='Collapsed'><TextBlock Text='●' FontSize='10' Margin='5,0' VerticalAlignment='Center'/><TextBlock DockPanel.Dock='Right' Text='●' FontSize='23' Margin='5,0' VerticalAlignment='Center'/><Slider x:Name='brushSize' Minimum='1' Maximum='25' Value='5' TickFrequency='1' IsSnapToTickEnabled='True' ToolTip='画笔大小'/></DockPanel>
         <Button x:Name='regionTime' Padding='3,4'>设置时间</Button>
        </StackPanel>
        <DockPanel><TextBlock x:Name='spotText' Width='70' Style='{StaticResource hint}'>强度</TextBlock><Slider x:Name='power' Minimum='1' Maximum='100' TickFrequency='1' IsSnapToTickEnabled='True'/></DockPanel>
@@ -3512,7 +3644,8 @@ sealed class Studio {
         Bind("clearSpot",()=>{if(spotMode==0||Active==null)return;if(spotMode==1){RemoveAllBlur();return;}if(zone!=null)RemoveRegion(zone);});
         Bind("spotCancel",CancelSpot);
         Bind("regionTime",()=>{if(zone!=null)EditRegion(zone);});
-        for(int i=1;i<=3;i++){int kind=i;Bind("shape"+i,()=>{if(zone==null)return;RememberSpot();zone.Kind=zone.IsBlur?(kind==1?4:5):kind;SpotControls();Draw();QueueSpot();});}
+        for(int i=1;i<=3;i++){int kind=i;Bind("shape"+i,()=>{if(zone==null)return;RememberSpot();videoBrush=false;zone.Kind=zone.IsBlur?(kind==1?4:5):kind;var a=zone.Area;a.Brush=null;zone.Area=a;SpotControls();Draw();QueueSpot();});}
+        Bind("shape6",()=>{if(zone==null||zone.IsBlur)return;videoBrush=true;if(zone.Kind!=6&&spotBefore!=null&&!spotBefore.data.Regions.Any(z=>z.Start==zone.Start&&z.End==zone.End&&z.Kind==zone.Kind&&z.Area.Same(zone.Area))){RememberSpot();zone.Kind=6;var a=zone.Area;a.Brush=new double[0];zone.Area=a;}SpotControls();Draw();QueueSpot();});
         Bind("spotDone",()=>{
             if(Active==null)return;
             if(Check("allSpots").IsChecked==true&&zone!=null){RememberSpot();if(zone.IsBlur)project.Regions.RemoveAll(z=>z.IsBlur&&z!=zone);zone.Whole=true;zone.Owner=null;zone.Start=zone.Lower=0;zone.End=zone.Upper=VideoTotal;}
@@ -3569,7 +3702,7 @@ sealed class Studio {
         player.MediaEnded+=(s,e)=>{if(playing&&Native&&player.Position.TotalSeconds>=Active.Start+Active.Length-.08)Advance();};
         bg.MediaEnded+=(s,e)=>{if(playing){bg.Position=TimeSpan.Zero;bg.Play();}};
         bg.MediaOpened+=(s,e)=>SyncMusic();bg.MediaFailed+=(s,e)=>T("status").Text="无法预览这段配乐";
-        ticker.Tick+=(s,e)=>Tick();seekTimer.Tick+=(s,e)=>{seekTimer.Stop();Preview(true);};
+        ticker.Tick+=(s,e)=>Tick();seekTimer.Tick+=(s,e)=>{if(videoBrush&&videoBrushGesture&&frameJob!=null)return;seekTimer.Stop();Preview(true);};
         stage.SizeChanged+=(s,e)=>{fixedCrop=null;LayoutImage();};
         scroll.SizeChanged+=(s,e)=>Draw();S("zoom").ValueChanged+=(s,e)=>Draw();
         bool wasMinimized=false;
@@ -5527,7 +5660,7 @@ sealed class Studio {
     Rect imageBounds,cropRect;
     void LayoutImage(){
         var c=Active;if(c==null||stage.ActualWidth<2||stage.ActualHeight<2)return;
-        if(viewZoom!=1&&(cropping||spotMode!=0))ZoomPreview(1);
+        if(viewZoom!=1&&(cropping||spotMode!=0&&!videoBrush))ZoomPreview(1);
         B("crop").Content=cropping?"完成裁切":"裁切";
         double w=cropping?c.W:c.OutW,h=cropping?c.H:c.OutH;
         double midX=stage.ActualWidth/2,midY=stage.ActualHeight/2;
@@ -5586,11 +5719,18 @@ sealed class Studio {
     Point mouseStart;
     Spot mouseSpot;
     int spotMode;
+    bool videoBrush,videoBrushGesture,videoBrushStarted;Point videoBrushOrigin;
+    bool BeginVideoBrush(Point p){if(!videoBrush||spotMode!=2||zone==null)return false;videoBrushGesture=projectBounds.Contains(p);videoBrushStarted=false;videoBrushOrigin=p;if(videoBrushGesture){Pause();if(Global<zone.Start||Global>=zone.End){spotSeeking=true;try{Seek(zone.Start);}finally{spotSeeking=false;}}}return true;}
+    void PaintVideoBrush(Point p){if(!videoBrushGesture||zone==null)return;
+        if(!videoBrushStarted){if(zone.Kind!=6||zone.Area.Drawn){CommitSpotEdit();StartSpotEdit();RememberSpot();zone=zone.Clone();zone.Kind=6;project.Regions.Add(zone);}else RememberSpot();
+            var a=new Spot(Math.Max(.005,S("brushSize").Value/100d/viewZoom)){Power=zone.Area.Power,Brush=new double[0]};zone.Area=a.Append(videoBrushOrigin,projectBounds);videoBrushStarted=true;Draw();}
+        zone.Area=zone.Area.Append(p,projectBounds);QueueSpot();
+    }
     Caption selectedTitleCue;
     RegionCue zone;
     bool HasZones {get{return project.Regions.Count>0;}}
     State spotBefore;bool spotChanged,spotWasDirty,spotSeeking;
-    void StartSpotEdit(){if(viewZoom!=1)ZoomPreview(1);spotBefore=Capture();spotChanged=false;spotWasDirty=dirty;}
+    void StartSpotEdit(){if(viewZoom!=1&&!videoBrush)ZoomPreview(1);spotBefore=Capture();spotChanged=false;spotWasDirty=dirty;}
     void RememberSpot(){if(spotBefore==null)StartSpotEdit();spotChanged=true;dirty=true;}
     void CommitSpotEdit(){if(spotBefore!=null&&spotChanged)PushUndo(spotBefore);spotBefore=null;spotChanged=false;}
     void CancelSpot(){
@@ -5603,7 +5743,7 @@ sealed class Studio {
         set{if(zone!=null)zone.Area=value;else Active.Blur=value;}
     }
     void EndSpot(){
-        CommitSpotEdit();
+        if(zone!=null&&zone.Kind==6&&!zone.Area.Drawn)project.Regions.Remove(zone);CommitSpotEdit();videoBrush=videoBrushGesture=false;if(viewZoom!=1)ZoomPreview(1);
         if(maskX!=null)maskX.Visibility=Visibility.Collapsed;
         spotMode=0;zone=null;Check("allSpots").IsChecked=false;SpotControls();
     }
@@ -5613,14 +5753,17 @@ sealed class Studio {
         Get<StackPanel>("spotPanel").Visibility=has&&spotMode!=0?Visibility.Visible:Visibility.Collapsed;
         Get<StackPanel>("pixelOptions").Visibility=zone!=null?Visibility.Visible:Visibility.Collapsed;
         B("shape3").Visibility=spotMode==1?Visibility.Collapsed:Visibility.Visible;
-        ((System.Windows.Controls.Primitives.UniformGrid)B("shape3").Parent).Columns=spotMode==1?2:3;
+        B("shape6").Visibility=spotMode==1?Visibility.Collapsed:Visibility.Visible;
+        Get<DockPanel>("brushRow").Visibility=spotMode==2&&videoBrush?Visibility.Visible:Visibility.Collapsed;
+        ((System.Windows.Controls.Primitives.UniformGrid)B("shape3").Parent).Columns=spotMode==1?2:4;
         B("clearSpot").Content=spotMode==1?"移除全部模糊效果":"移除当前";
         B("focusBlur").Content=has&&(project.Regions.Any(z=>z.IsBlur)||project.Clips.Any(c=>c.Masked))?"模糊 · 开":"模糊";
         if(!has||spotMode==0)return;
         bool old=updating;updating=true;
         S("power").Value=CurrentSpot.Power;T("spotText").Text="强度 "+CurrentSpot.Power;
         if(zone!=null){
-            for(int i=1;i<=3;i++)B("shape"+i).Foreground=i==(zone.IsBlur?zone.Kind-3:zone.Kind)?Brushes.Gold:Brushes.White;
+            for(int i=1;i<=3;i++)B("shape"+i).Foreground=!videoBrush&&i==(zone.IsBlur?zone.Kind-3:zone.Kind)?Brushes.Gold:Brushes.White;
+            B("shape6").Foreground=videoBrush||zone.Kind==6?Brushes.Gold:Brushes.White;
             B("regionTime").Content=Short(zone.Start)+" 秒起 · 持续 "+Short(zone.End-zone.Start)+" 秒";
         }
         updating=old;
@@ -5660,10 +5803,7 @@ sealed class Studio {
     RegionCue HitRegion(Point p){
         var box=projectBounds;if(InTail||box.Width<=0||box.Height<=0)return null;
         foreach(var z in project.Regions.Where(z=>z.Start<=Global&&Global<z.End).OrderBy(z=>z.Start).Reverse()){
-            var a=z.Area;double r=a.R*Math.Min(box.Width,box.Height),ry=z.Kind==3?.4*r:r;
-            double dx=Math.Abs(p.X-box.Left-box.Width*a.X),dy=Math.Abs(p.Y-box.Top-box.Height*a.Y);
-            if(z.Kind==1||z.Kind==4){if(dx*dx+dy*dy<=(r+6)*(r+6))return z;}
-            else if(dx<=r+6&&dy<=ry+6)return z;
+            if(z.Area.Hit(p,box,z.Kind,6))return z;
         }return null;
     }
     bool PickRegion(Point p){
@@ -5675,8 +5815,9 @@ sealed class Studio {
         if(maskX!=null)maskX.Visibility=Visibility.Collapsed;
         guides.Children.Clear();
         if(spotMode==0||Active==null||InTail)return;
-        if(zone!=null&&(Global<zone.Start||Global>=zone.End))return;
+        if(zone!=null&&(Global<zone.Start||Global>=zone.End)||videoBrush)return;
         var a=CurrentSpot;var box=zone==null?contentBounds:projectBounds;
+        if(zone!=null&&zone.Kind==6){var b=a.BrushBounds(box);if(b.IsEmpty)return;var outline=new Rectangle{Width=b.Width,Height=b.Height,Stroke=Brushes.White,StrokeThickness=1.4,StrokeDashArray=new DoubleCollection{4,4}};Canvas.SetLeft(outline,b.Left);Canvas.SetTop(outline,b.Top);guides.Children.Add(outline);PositionCross(ref maskX,b.Right,b.Top,()=>{if(zone!=null)RemoveRegion(zone);});return;}
         double r=a.R*Math.Min(box.Width,box.Height),ry=zone!=null&&zone.Kind==3?.4*r:r;
         double x=box.Left+box.Width*a.X,y=box.Top+box.Height*a.Y;
         for(int pass=0;pass<2;pass++){
@@ -5687,10 +5828,10 @@ sealed class Studio {
         }
         if(zone!=null)PositionCross(ref maskX,x+r,y-ry,()=>{if(zone!=null)RemoveRegion(zone);});
     }
-    void QueueSpot(){heldClip=null;SpotGuide();dirty=true;seekTimer.Stop();seekTimer.Start();}
+    void QueueSpot(){heldClip=null;SpotGuide();dirty=true;if(videoBrush){if(!seekTimer.IsEnabled)seekTimer.Start();}else{seekTimer.Stop();seekTimer.Start();}}
     void MoveSpot(Spot start,Vector delta,double k){
         Rect box=zone==null?contentBounds:projectBounds;if(box.Width<=0||box.Height<=0)return;
-        var v=start;v.X=Limit(v.X+delta.X/box.Width,0,1);v.Y=Limit(v.Y+delta.Y/box.Height,0,1);v.R=Limit(v.R*k,.035,1.25);
+        var v=start;v.X=Limit(v.X+delta.X/box.Width,0,1);v.Y=Limit(v.Y+delta.Y/box.Height,0,1);v.R=Limit(v.R*k,zone!=null&&zone.Kind==6?.005:.035,1.25);
         if(!CurrentSpot.Same(v)){RememberSpot();CurrentSpot=v;QueueSpot();}
     }
     void PanCrop(Clip c,double dx,double dy){
@@ -5712,6 +5853,14 @@ sealed class Studio {
         viewOffset.Y=PanLimit(viewOffset.Y+delta.Y,viewZoom,stage.ActualHeight);
     }
     double viewZoom=1;
+    void BrushVideoZoom(double n,Point before,Point after){
+        double old=viewZoom,next=ViewScale(Limit(n,1,8));if(double.IsNaN(next))return;
+        double k=next/old;ZoomPreview(next); // preserve anchor using stable parent coordinates
+        viewOffset.X=PanLimit(brushOffset.X+(after.X-before.X)+(1-k)*(before.X-brushCenter.X-brushOffset.X),next,stage.ActualWidth);
+        viewOffset.Y=PanLimit(brushOffset.Y+(after.Y-before.Y)+(1-k)*(before.Y-brushCenter.Y-brushOffset.Y),next,stage.ActualHeight);
+    }
+    Point brushCenter;Vector brushOffset;
+    void SetBrushPivot(){brushCenter=stage.TranslatePoint(new Point(stage.ActualWidth/2,stage.ActualHeight/2),(UIElement)stage.Parent)-new Vector(viewOffset.X,viewOffset.Y);brushOffset=new Vector(viewOffset.X,viewOffset.Y);}
     void ZoomPreview(double n){
         viewZoom=ViewScale(n);
         stage.RenderTransformOrigin=new Point(.5,.5);
@@ -5723,13 +5872,18 @@ sealed class Studio {
         var previewTransform=new TransformGroup();
         previewTransform.Children.Add(viewScale);previewTransform.Children.Add(viewOffset);stage.RenderTransform=previewTransform;
         Bind("zoomReset",()=>ZoomPreview(1));
-        stage.PreviewMouseWheel+=(s,e)=>{if(job==null&&Active!=null&&!cropping&&spotMode==0&&selectedTitleCue==null){ZoomPreview(viewZoom*(e.Delta>0?1.2:.83333333));e.Handled=true;}};
+        stage.PreviewMouseWheel+=(s,e)=>{if(job==null&&Active!=null&&videoBrush&&spotMode==2){if(videoBrushGesture){e.Handled=true;return;}var p=e.GetPosition((IInputElement)stage.Parent);SetBrushPivot();BrushVideoZoom(viewZoom*(e.Delta>0?1.2:.83333333),p,p);e.Handled=true;return;}if(job==null&&Active!=null&&!cropping&&spotMode==0&&selectedTitleCue==null){ZoomPreview(viewZoom*(e.Delta>0?1.2:.83333333));e.Handled=true;}};
         var points=new Dictionary<int,Point>();Point origin=new Point();Rect frame=new Rect();
         bool turning=false;double bearing=0;
         Clip saved=null,target=null;Spot initial=new Spot();double span=0;bool multi=false;
         stage.PreviewTouchDown+=(s,e)=>{
             if((maskX!=null&&maskX.AreAnyTouchesOver)||(titleX!=null&&titleX.AreAnyTouchesOver))return;
             if(Active==null||job!=null)return;
+            if(videoBrush&&spotMode==2){Point bp=e.GetTouchPoint((IInputElement)stage.Parent).Position;
+                if(points.Count==0){multi=false;BeginVideoBrush(e.GetTouchPoint(stage).Position);}else{if(videoBrushGesture&&videoBrushStarted)QueueSpot();videoBrushGesture=false;}
+                points[e.TouchDevice.Id]=bp;e.TouchDevice.Capture(stage);e.Handled=true;
+                if(points.Count==2&&!multi){multi=true;var pair=points.Values.ToArray();span=Math.Max(1,(pair[0]-pair[1]).Length);origin=pair[0]+(pair[1]-pair[0])*.5;}
+                else if(points.Count>2)span=0;return;}
             if(!cropping&&points.Count==0&&spotMode==0&&e.OriginalSource!=stage&&HitRegion(e.GetTouchPoint(stage).Position)==null)return;
             if(!cropping&&points.Count==0)PickRegion(e.GetTouchPoint(stage).Position);
             e.Handled=true;Point pt=e.GetTouchPoint(stage).Position;
@@ -5746,6 +5900,9 @@ sealed class Studio {
         };
         stage.PreviewTouchMove+=(s,e)=>{
             int id=e.TouchDevice.Id;if(!points.ContainsKey(id))return;e.Handled=true;
+            if(videoBrush&&spotMode==2){points[id]=e.GetTouchPoint((IInputElement)stage.Parent).Position;
+                if(multi&&points.Count==2&&span>0){var pair=points.Values.ToArray();double d=Math.Max(1,(pair[0]-pair[1]).Length);var mid=pair[0]+(pair[1]-pair[0])*.5;SetBrushPivot();BrushVideoZoom(viewZoom*d/span,origin,mid);span=d;origin=mid;}
+                else if(!multi&&points.Count==1){var bp=e.GetTouchPoint(stage).Position;if(videoBrushStarted||(bp-videoBrushOrigin).Length*viewZoom>=SystemParameters.MinimumHorizontalDragDistance)PaintVideoBrush(bp);}return;}
             if(target!=Active||saved==null||(!turning&&!cropping&&spotMode==0))return;
             Point p=points[id]=e.GetTouchPoint(turning?(IInputElement)stage.Parent:stage).Position;double k=1;
             if(multi){
@@ -5756,14 +5913,14 @@ sealed class Studio {
                 k=(pair[0]-pair[1]).Length/span;p=pair[0]+(pair[1]-pair[0])*.5;
             }
             if(turning){if(viewZoom>1)PanPreview(p-origin);origin=p;return;}
-            if(spotMode!=0)MoveSpot(initial,p-origin,k);
+            if(spotMode!=0)MoveSpot(initial,multi?new Vector():p-origin,k);
             else if(multi)ZoomCrop(saved,frame,origin,p,k);
             else if(imageBounds.Width>0&&imageBounds.Height>0){
                 fixedCrop=frame;PanCrop(saved,(origin.X-p.X)/imageBounds.Width,(origin.Y-p.Y)/imageBounds.Height);
             }
         };
-        stage.PreviewTouchUp+=(s,e)=>{if(points.Remove(e.TouchDevice.Id)){e.Handled=true;e.TouchDevice.Capture(null);if(points.Count==0)multi=false;}};
-        stage.LostTouchCapture+=(s,e)=>{if(e.OriginalSource==stage)points.Remove(e.TouchDevice.Id);};
+        stage.PreviewTouchUp+=(s,e)=>{if(points.Remove(e.TouchDevice.Id)){e.Handled=true;if(videoBrush&&points.Count>0&&multi)span=0;if(videoBrush&&points.Count==0&&!multi){PaintVideoBrush(e.GetTouchPoint(stage).Position);videoBrushGesture=false;QueueSpot();}e.TouchDevice.Capture(null);if(points.Count==0)multi=false;}};
+        stage.LostTouchCapture+=(s,e)=>{if(e.OriginalSource==stage&&points.Remove(e.TouchDevice.Id)){videoBrushGesture=false;if(multi)span=0;}};
         win.Deactivated+=(s,e)=>{points.Clear();saved=null;};
     }
 
@@ -5774,20 +5931,22 @@ sealed class Studio {
             return (pt.X<=r.Left+x?1:pt.X>=r.Right-x?4:0)|(pt.Y<=r.Top+y?2:pt.Y>=r.Bottom-y?8:0);
         };
         stage.MouseLeftButtonDown+=(s,e)=>{
-            if(Active==null||job!=null)return;
+            if(Active==null||job!=null||e.StylusDevice!=null)return;
+            if(BeginVideoBrush(e.GetPosition(stage))){stage.CaptureMouse();e.Handled=true;return;}
             if(!cropping&&PickRegion(e.GetPosition(stage))){mouseStart=e.GetPosition(stage);mouseSpot=CurrentSpot;stage.CaptureMouse();e.Handled=true;return;}
             if(viewZoom>1&&!cropping&&spotMode==0&&selectedTitleCue==null&&e.OriginalSource==stage){
                 down=e.GetPosition((IInputElement)stage.Parent);panning=stage.CaptureMouse();e.Handled=true;return;
             }
             if(!cropping)return;Remember();saved=Active.Clone();down=e.GetPosition(stage);edge=hit(down);stage.CaptureMouse();
         };
-        stage.MouseLeftButtonUp+=(s,e)=>stage.ReleaseMouseCapture();
-        stage.LostMouseCapture+=(s,e)=>{saved=null;panning=false;};
+        stage.MouseLeftButtonUp+=(s,e)=>{if(videoBrushGesture&&stage.IsMouseCaptured){PaintVideoBrush(e.GetPosition(stage));videoBrushGesture=false;QueueSpot();}stage.ReleaseMouseCapture();};
+        stage.LostMouseCapture+=(s,e)=>{saved=null;panning=false;videoBrushGesture=false;};
         stage.MouseMove+=(s,e)=>{
             if(panning&&stage.IsMouseCaptured){
                 var now=e.GetPosition((IInputElement)stage.Parent);PanPreview(now-down);down=now;e.Handled=true;return;
             }
             var c=Active;
+            if(videoBrush&&spotMode==2){stage.Cursor=Cursors.Cross;var bp=e.GetPosition(stage);if(stage.IsMouseCaptured&&(videoBrushStarted||(bp-videoBrushOrigin).Length*viewZoom>=SystemParameters.MinimumHorizontalDragDistance))PaintVideoBrush(bp);return;}
             if(spotMode!=0&&c!=null){stage.Cursor=Cursors.SizeAll;if(stage.IsMouseCaptured)MoveSpot(mouseSpot,e.GetPosition(stage)-mouseStart,1);return;}
             if(!cropping||c==null){stage.Cursor=Cursors.Arrow;return;}
             var pt=e.GetPosition(stage);int v=saved==null?hit(pt):edge;
@@ -5812,6 +5971,7 @@ sealed class Studio {
         stage.MouseWheel+=(s,e)=>{
             var c=Active;if(c==null||stage.IsMouseCaptured||job!=null)return;
             double k=e.Delta>0?1.12:1/1.12;
+            if(videoBrush){e.Handled=true;return;}
             if(spotMode!=0){RememberSpot();MoveSpot(CurrentSpot,new Vector(),k);e.Handled=true;return;}
             if(!cropping)return;Remember();e.Handled=true;
             var point=e.GetPosition(stage);ZoomCrop(c.Clone(),cropRect,point,point,k);
@@ -5875,11 +6035,12 @@ sealed class Studio {
                     string filter=(baked?c.Transform+",":"")+"scale="+w+":"+h+":flags=fast_bilinear"+(zones?":force_original_aspect_ratio=decrease":"")+Engine.ColorFilter(c)+(baked?Engine.Spots(c,w,h):"");
                     if(animate)filter="settb=AVTB,setpts=(PTS-STARTPTS)/"+Engine.N(c.Rate)+",fps="+fps+","+filter+(c.Reverse?",reverse":"");
                     if(zones)filter+=",pad="+w+":"+h+":(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS"+Engine.Regions(regions,w,h,global+frame/(double)fps,animate?span:.001);
+                    string filterFile=Path.Combine(Path.GetTempPath(),"preview-filter-"+Guid.NewGuid().ToString("N")+".txt");File.WriteAllText(filterFile,filter,new UTF8Encoding(false));
                     string args="-loglevel error -filter_threads 2 -threads 2 "+(animate&&c.Photo?"-loop 1 ":"")+(c.Gif?"-ignore_loop 1 ":"")+(begin>0?"-ss "+Engine.N(begin)+" ":"")+
                         (animate?"-t "+Engine.N(Math.Max(.001,span*c.Rate))+" ":"")+Engine.Input(c.FileName)+
-                        "-an -vf "+Engine.Q(filter)+" -frames:v "+count+" -threads 1 -pix_fmt bgra -f rawvideo pipe:1";
+                        "-an -filter_script:v "+Engine.Q(filterFile)+" -frames:v "+count+" -threads 1 -pix_fmt bgra -f rawvideo pipe:1";
                     int until=frame+count;
-                    using(var proc=Engine.Start(args,true))
+                    try{using(var proc=Engine.Start(args,true))
                     using(ct.Register(()=>Engine.Stop(proc))){
                         proc.BeginErrorReadLine();var pipe=proc.StandardOutput.BaseStream;
                         try{
@@ -5904,7 +6065,7 @@ sealed class Studio {
                                 },DispatcherPriority.Render);
                             }
                         }finally{Engine.Stop(proc);}
-                    }
+                    }}finally{File.Delete(filterFile);}
                     frame=until;
                 }
             },ct);
