@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.4.4 — readable, self-contained Android project generator.
+"""Format Converter v8.4.6 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -10,6 +10,80 @@ from pathlib import Path
 import argparse
 
 SOURCES = {
+    'app/src/main/java/com/qi/formatconverter/PreviewGesture.java': r'''package com.qi.formatconverter;
+
+/** Gesture ownership outlives the second finger: no pinch can become a tap. */
+final class PreviewGesture {
+    static final class Tap {
+        private boolean eligible;
+        private int id;
+        private float x,y;
+        private long time;
+        void begin(int pointer,float px,float py,long at){eligible=true;id=pointer;x=px;y=py;time=at;}
+        void move(int pointer,int count,float px,float py,float slop){
+            if(count!=1||pointer!=id||Math.hypot(px-x,py-y)>slop)eligible=false;
+        }
+        void cancel(){eligible=false;}
+        boolean finish(int pointer,int count,float px,float py,long at,float slop,long timeout){
+            move(pointer,count,px,py,slop);
+            boolean tap=eligible&&at>=time&&at-time<timeout;cancel();return tap;
+        }
+    }
+    static final class Pinch {
+        private boolean owned;
+        private int a=-1,b=-1;
+        private double span=1;
+        private float x,y;
+        void reset(){owned=false;a=b=-1;}
+        boolean owns(){return owned;}
+        void begin(int count,int first,int second,float x1,float y1,float x2,float y2){
+            owned=true;lock();
+            if(count!=2||first==second)return;
+            a=first;b=second;span=Math.max(1,Math.hypot(x1-x2,y1-y2));x=(x1+x2)*.5f;y=(y1+y2)*.5f;
+        }
+        void lock(){a=b=-1;}
+        int first(){return a;}
+        int second(){return b;}
+        boolean canMove(int count,int i,int j){return owned&&a>=0&&b>=0&&count==2&&i>=0&&j>=0&&i!=j;}
+        double scale(float x1,float y1,float x2,float y2){return Math.max(1,Math.hypot(x1-x2,y1-y2))/span;}
+        float dx(float x1,float x2){return (x1+x2)*.5f-x;}
+        float dy(float y1,float y2){return (y1+y2)*.5f-y;}
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/PreviewGesture46Test.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class PreviewGesture46Test {
+    @Test public void playRequiresOneShortStationaryFinger(){
+        PreviewGesture.Tap t=new PreviewGesture.Tap();
+        t.begin(7,20,30,100);assertTrue(t.finish(7,1,23,30,160,8,500));
+        assertFalse(t.finish(7,1,23,30,165,8,500));
+        t.begin(7,20,30,100);t.move(7,2,20,30,8);assertFalse(t.finish(7,1,20,30,160,8,500));
+        t.begin(7,20,30,100);t.cancel();assertFalse(t.finish(7,1,20,30,160,8,500));
+        t.begin(7,20,30,100);t.move(7,1,45,30,8);assertFalse(t.finish(7,1,20,30,160,8,500));
+        t.begin(7,20,30,100);assertFalse(t.finish(9,1,20,30,160,8,500));
+        t.begin(7,20,30,100);assertFalse(t.finish(7,1,20,30,650,8,500));
+        t.begin(7,20,30,700);assertTrue(t.finish(7,1,20,30,750,8,500));
+    }
+    @Test public void firstPinchAndPointerChangesCannotLeakIntoAnotherGesture(){
+        PreviewGesture.Pinch p=new PreviewGesture.Pinch();
+        assertFalse(p.owns());p.begin(2,7,12,0,0,20,0);
+        assertTrue(p.owns());assertEquals(7,p.first());assertEquals(12,p.second());
+        assertTrue(p.canMove(2,0,1));assertTrue(p.canMove(2,1,0));
+        assertEquals(2,p.scale(-10,0,30,0),1e-9);assertEquals(0,p.dx(-10,30),1e-6);
+        assertEquals(.5,p.scale(10,0,20,0),1e-9);assertEquals(5,p.dx(10,20),1e-6);
+        assertEquals(10,p.dy(0,20),1e-6);assertFalse(p.canMove(3,0,1));
+        p.lock();assertTrue(p.owns());assertFalse(p.canMove(2,0,1));assertFalse(p.canMove(1,0,-1));
+        p.reset();assertFalse(p.owns());p.begin(2,20,21,30,20,50,20);assertTrue(p.canMove(2,0,1));
+        assertEquals(2,p.scale(20,20,60,20),1e-9);
+        p.reset();p.begin(3,1,2,0,0,20,0);assertTrue(p.owns());assertFalse(p.canMove(2,0,1));
+        p.reset();p.begin(2,1,2,10,10,10,10);assertEquals(1,p.scale(10,10,10,10),1e-9);
+    }
+}
+''',
     'app/src/main/java/com/qi/formatconverter/CloseMark.java': r'''package com.qi.formatconverter;
 import android.graphics.*;
 import android.view.*;
@@ -162,17 +236,30 @@ import java.util.*;
 import org.junit.Test;
 import static org.junit.Assert.*;
 public class TimedBlur42Test {
-    @Test public void onlyOneBlurAndOtherEffectsSurvive(){
+    @Test public void separateBlurTimesAndOtherEffectsSurvive(){
         CaptionTrack.Cue a=new CaptionTrack.Cue(0,200,Spot.BLUR.strength(55),0,null,0,1000);
         CaptionTrack.Cue b=new CaptionTrack.Cue(400,700,Spot.BLUR.strength(77),0,null,0,1000);
         CaptionTrack.Cue m=new CaptionTrack.Cue(100,300,Spot.PIXELS.strength(55),1);
         CaptionTrack.Cue w=new CaptionTrack.Cue(10,20,"字");
         CaptionTrack t=CaptionTrack.EMPTY.change(null,a).change(null,m).change(null,w).change(null,b);
-        assertEquals(1,t.blurs.size());assertSame(b,t.blurs.get(0));assertEquals(1,t.mosaics.size());assertEquals(1,t.cues.size());
+        assertEquals(2,t.blurs.size());assertSame(b,t.blurs.get(1));assertEquals(1,t.mosaics.size());assertEquals(1,t.cues.size());
         assertFalse(t.masking(350));assertTrue(t.masking(400));assertFalse(t.masking(700));
         assertEquals(400,t.nextChange(350));assertEquals(700,t.nextChange(400));
         CaptionTrack removed=t.withMasks(t.mosaics);assertTrue(removed.blurs.isEmpty());assertEquals(1,removed.cues.size());assertSame(m,removed.mosaics.get(0));
-        assertEquals(1,new CaptionTrack(Collections.emptyList(),Arrays.asList(a,b,m)).blurs.size());
+        assertEquals(2,new CaptionTrack(Collections.emptyList(),Arrays.asList(a,b,m)).blurs.size());
+    }
+    @Test public void splitSelectedEffects(){
+        CaptionTrack.Cue a=new CaptionTrack.Cue(0,2000000,Spot.BLUR.strength(55),4,null,0,3000000);
+        CaptionTrack.Cue m=new CaptionTrack.Cue(0,2000000,Spot.PIXELS.strength(55),1);
+        CaptionTrack.Cue w=new CaptionTrack.Cue(0,2000000,"字幕");
+        CaptionTrack t=CaptionTrack.EMPTY.change(null,a).change(null,m).change(null,w);
+        assertSame(t,t.split(a,0));assertSame(t,t.split(a,2000000));
+        CaptionTrack n=t.split(a,1000000);assertEquals(2,n.blurs.size());assertEquals(1,n.mosaics.size());assertEquals(1,n.cues.size());
+        CaptionTrack.Cue left=n.blurs.get(0),right=n.blurs.get(1);
+        assertEquals(1000000,left.end);assertEquals(left.end,right.start);assertEquals(2000000,right.end);assertSame(left.region,right.region);assertEquals(4,right.shape);
+        assertTrue(n.blurConflict(right,right.timed(900000,1900000)));assertFalse(n.blurConflict(right,right.timed(1000000,2100000)));
+        assertEquals(2,n.split(m,1000000).mosaics.size());assertEquals(2,n.split(w,1000000).cues.size());
+        assertEquals(1,n.change(right,null).blurs.size());
     }
     @Test public void timingMoveSliceAndFullScope(){
         CaptionTrack.Cue a=new CaptionTrack.Cue(100,200,Spot.BLUR.strength(55),0,null,0,1000);
@@ -186,7 +273,7 @@ public class TimedBlur42Test {
         assertTrue(EffectHit.region(1,1,0,0,2,0,0));assertFalse(EffectHit.region(2,2,0,0,2,0,0));
         CaptionTrack.Cue square=a.effect(a.region,4);assertTrue(square.blur());
         assertEquals(4,square.timed(10,90).shape);assertEquals(4,square.scope(null,0,2000).shape);
-        assertEquals(4,CaptionTrack.EMPTY.change(null,a).change(null,square).blurs.get(0).shape);
+        assertEquals(4,CaptionTrack.EMPTY.change(null,a).change(a,square).blurs.get(0).shape);
         assertTrue(EffectHit.region(2,2,0,0,2,4,0));assertFalse(EffectHit.region(3,2,0,0,2,4,0));
     }
 }
@@ -507,9 +594,10 @@ final class SpotOverlay extends View {
     private final Paint pen=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float density;
     private Spot value=Spot.BLUR,down,base;
-    private float x,y,span;
-    private boolean pinch;
-    private int a,b;
+    private CaptionTrack.Cue pending;
+    private float x,y;
+    private boolean dragging,changed;
+    private int a;
     final CloseMark closeMark=new CloseMark(this);
         Runnable begin;
     Consumer<Spot> change;
@@ -531,35 +619,39 @@ final class SpotOverlay extends View {
         c.restoreToCount(save);
         closeMark.preview(c,value,new RectF(cx-r,cy-(shape==3?r*.4f:r),cx+r,cy+(shape==3?r*.4f:r)),getWidth(),getHeight());
     }
+    private boolean activate(CaptionTrack.Cue cue){
+        if(cue==null||select==null)return false;
+        if(shape!=cue.shape||value!=cue.region)select.accept(cue);
+        return shape==cue.shape&&value==cue.region&&!area.isEmpty()&&value.power>0;
+    }
     @Override public boolean onTouchEvent(MotionEvent e){
+        int action=e.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN){pending=null;dragging=changed=false;}
         if(closeMark.touch(e,value.power>0?value:null))return true;
         if(blocked||change==null)return false;
-        int action=e.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
-            {
-                CaptionTrack.Cue cue=hitMask(e.getX(),e.getY(),0);
-                if(cue==null)cue=hitMask(e.getX(),e.getY(),6*density);
-                if(cue==null||select==null)return false;
-                if(shape!=cue.shape||value!=cue.region)select.accept(cue);
-                if(shape!=cue.shape||value!=cue.region)return false;
-            }
-            if(area.isEmpty()||value.power<=0)return false;
-            if(begin!=null)begin.run();
+            CaptionTrack.Cue cue=hitMask(e.getX(),e.getY(),0);
+            if(cue==null)cue=hitMask(e.getX(),e.getY(),6*density);
+            if(cue==null||select==null)return false;
+            pending=cue;x=e.getX();y=e.getY();a=e.getPointerId(0);
             getParent().requestDisallowInterceptTouchEvent(true);
-            down=base=value;a=e.getPointerId(0);pinch=false;x=e.getX();y=e.getY();
-        }else if(action==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2){
-            a=e.getPointerId(0);b=e.getPointerId(1);pinch=true;base=value;
-            span=Math.max(1,(float)Math.hypot(e.getX(0)-e.getX(1),e.getY(0)-e.getY(1)));
-            x=(e.getX(0)+e.getX(1))/2;y=(e.getY(0)+e.getY(1))/2;
-        }else if(action==MotionEvent.ACTION_MOVE){
-            int i=e.findPointerIndex(a),j=pinch?e.findPointerIndex(b):i;
-            if(i<0||j<0||e.getPointerCount()>2)return true;
-            double k=pinch?Math.hypot(e.getX(i)-e.getX(j),e.getY(i)-e.getY(j))/span:1;
-            change.accept(new Spot(base.x+((e.getX(i)+e.getX(j))/2-x)/area.width(),
-                    base.y+((e.getY(i)+e.getY(j))/2-y)/area.height(),base.radius*k,base.power));
-        }else if(action==MotionEvent.ACTION_POINTER_UP&&pinch){a=b=-1;}
-        else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
-            if(action==MotionEvent.ACTION_CANCEL&&down!=null)change.accept(down);
+        }else if(action==MotionEvent.ACTION_MOVE&&pending!=null){
+            int i=e.findPointerIndex(a);if(i<0||e.getPointerCount()!=1)return true;
+            if(!dragging){
+                if(Math.hypot(e.getX(i)-x,e.getY(i)-y)<ViewConfiguration.get(getContext()).getScaledTouchSlop())return true;
+                if(begin!=null)begin.run();
+                if(!activate(pending)){pending=null;return true;}
+                dragging=true;down=base=value;
+            }
+            Spot next=new Spot(base.x+(e.getX(i)-x)/area.width(),base.y+(e.getY(i)-y)/area.height(),base.radius,base.power);
+            if(!next.same(value)){changed=true;change.accept(next);}
+        }else if(action==MotionEvent.ACTION_POINTER_DOWN){
+            // The preview parent owns pinches. Never turn the remaining finger into a tap.
+            pending=null;
+        }else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+            if(action==MotionEvent.ACTION_CANCEL&&changed&&down!=null&&!value.same(down))change.accept(down);
+            else if(action==MotionEvent.ACTION_UP&&!dragging&&pending!=null){if(begin!=null)begin.run();activate(pending);}
+            pending=null;dragging=changed=false;
             getParent().requestDisallowInterceptTouchEvent(false);
         }
         return true;
@@ -626,12 +718,21 @@ final class MusicPreviewSync {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.4.4
+    'README.md': r'''# 格式转换器 Android v8.4.6
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.4.6 构建 45
+
+- 剪辑预览统一处理双指手势：仅缩放当前生效且已选中的马赛克、模糊或字幕，无须先命中区域；多指、拖动、长按均不会触发预览播放。裁剪、自定义旋转和画中画保留各自专用手势。
+- 马赛克/模糊的普通点选延迟到单指点击或拖动确认，避免双指起手误选其他区域。双指抬起一根后锁定至全部抬起。
+
+## v8.4.5 构建 44
+
+- 分割优先作用于选中的字幕、马赛克或模糊；同一时刻仍只允许一个模糊区域。
 
 ## v8.4.4 构建 43
 
@@ -838,8 +939,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 43
-        versionName '8.4.4'
+        versionCode 45
+        versionName '8.4.6'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -2701,6 +2802,7 @@ final class EditorTimelineView extends View {
         void pause();
         void seek(long us);
         void select(int index);
+        void videoTap(long at);
         void drop(int from,int to);
         Bitmap frame(int index,int sample,int count);
         void transition(int index);
@@ -3004,6 +3106,7 @@ final class EditorTimelineView extends View {
                             if(Math.abs(e.getX()-(pad-scroll+scale.edge(i)))<=12*unit){listener.transition(i-1);performClick();return true;}
                         }
                     }
+                    if(state==PENDING)listener.videoTap(us);
                     listener.seek(us);
                     if(state==PENDING)performClick();
                 }
@@ -3156,7 +3259,7 @@ final class EditorVideoPlayer extends FrameLayout {
     private final boolean inset;
     EditorVideoPlayer(Context c){this(c,false);}
     EditorVideoPlayer(Context c,boolean overlay){
-        super(c);inset=overlay;
+        super(c);inset=overlay;setMotionEventSplittingEnabled(false);
         screen=new PreviewSurface(c);addView(screen,new LayoutParams(-1,-1));
         renderer=new EditorPreviewRenderer(c);
         // Own the Surface lifecycle. ExoPlayer's first-frame callback denotes a
@@ -4965,6 +5068,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -6646,7 +6750,11 @@ public class MainActivity extends Activity {
             else if(panel==2&&allColor.isChecked())applyVisualAll(true);
             else if(panel==3&&allSpots.isChecked()&&index>=0){
                 if(selectedMask()){
-                    changeCue(selected,new CaptionTrack.Cue(0,total(),selected.region,selected.shape,null,0,total()),false);
+                    CaptionTrack.Cue full=new CaptionTrack.Cue(0,total(),selected.region,selected.shape,null,0,total());
+                    if(selected.blur()){
+                        checkpoint("模糊应用到全片");List<CaptionTrack.Cue> layers=new ArrayList<>(titles.mosaics);layers.add(full);
+                        titles=titles.withMasks(layers);selected=full;bindRails();timeline.subtitles(titles);showPosition(cursor());
+                    }else changeCue(selected,full,false);
                     toast((mosaic?"马赛克":"模糊")+"已应用到全片");
                 }
             }
@@ -6721,8 +6829,53 @@ public class MainActivity extends Activity {
             body.addView(stage,new LinearLayout.LayoutParams(-1,0,1));
             body.addView(controls,matchWrap());
             player.setContentDescription("剪辑预览");bind(player,this::playPause);
+            final PreviewGesture.Tap previewTap=new PreviewGesture.Tap();
+            final int previewSlop=ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+            player.setOnTouchListener((v,e)->{
+                int action=e.getActionMasked();
+                if(action==MotionEvent.ACTION_DOWN)previewTap.begin(e.getPointerId(0),e.getX(),e.getY(),e.getEventTime());
+                else if(action==MotionEvent.ACTION_MOVE)previewTap.move(e.getPointerId(0),e.getPointerCount(),e.getX(),e.getY(),previewSlop);
+                else if(action==MotionEvent.ACTION_UP){
+                    if(previewTap.finish(e.getPointerId(0),e.getPointerCount(),e.getX(),e.getY(),e.getEventTime(),previewSlop,ViewConfiguration.getLongPressTimeout()))v.performClick();
+                }else previewTap.cancel();
+                return true;
+            });
             FrameLayout preview=new FrameLayout(MainActivity.this){
-                boolean turning;int firstId,secondId;double previous,angle;
+                boolean turning,nativeSequence,insetSequence;int firstId,secondId;double previous,angle;
+                final PreviewGesture.Pinch effectPinch=new PreviewGesture.Pinch();
+                CaptionTrack.Cue pinchBase,pinchCurrent;
+                float pinchWidth,pinchHeight;
+                void beginEffectPinch(MotionEvent e){
+                    effectPinch.begin(e.getPointerCount(),e.getPointerId(0),e.getPointerId(1),e.getX(0),e.getY(0),e.getX(1),e.getY(1));
+                    pinchBase=pinchCurrent=null;
+                    if(closed||loading||index<0||choosingCover||expanded||musicTailCursor>=0)return;
+                    CaptionTrack.Cue cue=MovieEditor.this.selected;
+                    long at=Math.min(cursor(),total()-1);
+                    if(cue==null||at<cue.start||at>=cue.end||!(cue.mask()?titles.masks:titles.cues).contains(cue))return;
+                    pause();visualGesture=false;pinchBase=pinchCurrent=cue;
+                    pinchWidth=Math.max(1,Math.min(getWidth(),getHeight()*outputRatio));
+                    pinchHeight=Math.max(1,pinchWidth/outputRatio);
+                }
+                void moveEffectPinch(MotionEvent e){
+                    if(pinchCurrent==null||MovieEditor.this.selected!=pinchCurrent||closed||loading)return;
+                    int a=e.findPointerIndex(effectPinch.first()),b=e.findPointerIndex(effectPinch.second());
+                    if(!effectPinch.canMove(e.getPointerCount(),a,b))return;
+                    float x1=e.getX(a),y1=e.getY(a),x2=e.getX(b),y2=e.getY(b);
+                    double scale=effectPinch.scale(x1,y1,x2,y2);
+                    CaptionTrack.Cue next;
+                    if(pinchBase.mask()){
+                        Spot base=pinchBase.region;
+                        Spot spot=new Spot(base.x+effectPinch.dx(x1,x2)/pinchWidth,base.y+effectPinch.dy(y1,y2)/pinchHeight,base.radius*scale,base.power);
+                        if(spot.same(pinchCurrent.region))return;
+                        next=pinchCurrent.effect(spot,pinchCurrent.shape);
+                    }else{
+                        // A pinch edits only the selected subtitle, even when the style-all switch is on.
+                        next=pinchBase.place(pinchBase.x,pinchBase.y,(float)(pinchBase.size*scale));
+                        if(next.size==pinchCurrent.size)return;
+                    }
+                    changeCue(pinchCurrent,next,true);pinchCurrent=MovieEditor.this.selected;
+                }
+                void finishEffectPinch(){effectPinch.reset();pinchBase=pinchCurrent=null;visualGesture=false;}
                 double direction(MotionEvent e,int a,int b){return Math.toDegrees(Math.atan2(e.getY(b)-e.getY(a),e.getX(b)-e.getX(a)));}
                 @Override public boolean onInterceptTouchEvent(MotionEvent e){
                     if(e.getActionMasked()==MotionEvent.ACTION_DOWN)turning=false;
@@ -6733,9 +6886,32 @@ public class MainActivity extends Activity {
                     return turning||super.onInterceptTouchEvent(e);
                 }
                 @Override public boolean dispatchTouchEvent(MotionEvent e){
+                    int action=e.getActionMasked();
+                    if(action==MotionEvent.ACTION_DOWN){
+                        effectPinch.reset();pinchBase=pinchCurrent=null;
+                        insetSequence=editingInset;
+                        nativeSequence=rotating()&&rotationMode||player.cropOverlay().getVisibility()==View.VISIBLE;
+                    }
+                    // During picture-in-picture editing no subtitle, mask or playback layer can steal a finger.
+                    if(insetSequence){insetLayer.onTouchEvent(e);return true;}
+                    if(effectPinch.owns()){
+                        if(action==MotionEvent.ACTION_MOVE)moveEffectPinch(e);
+                        else if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_POINTER_UP)effectPinch.lock();
+                        else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)finishEffectPinch();
+                        return true;
+                    }
+                    if(action==MotionEvent.ACTION_POINTER_DOWN&&!nativeSequence){
+                        // Cancel the original child before claiming the whole remaining sequence. This
+                        // includes a pending player click, delete mark, subtitle hold or mask drag.
+                        previewTap.cancel();
+                        MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);
+                        try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+                        beginEffectPinch(e);return true;
+                    }
+                    if(e.getPointerCount()>1)previewTap.cancel();
                     // Crop handles request disallow-intercept for their own drag. A second finger
                     // in custom-rotation mode must still be allowed to start rotation.
-                    if(rotating()&&rotationMode&&e.getActionMasked()==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2)requestDisallowInterceptTouchEvent(false);
+                    if(rotating()&&rotationMode&&action==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()==2)requestDisallowInterceptTouchEvent(false);
                     return super.dispatchTouchEvent(e);
                 }
                 @Override public boolean onTouchEvent(MotionEvent e){
@@ -6752,6 +6928,7 @@ public class MainActivity extends Activity {
                     return true;
                 }
             };
+            preview.setMotionEventSplittingEnabled(false);
             preview.addView(player,new FrameLayout.LayoutParams(-1,-1));
             preview.addView(insetLayer,new FrameLayout.LayoutParams(-1,-1));
             subtitles.pause=this::pause;
@@ -6837,17 +7014,18 @@ public class MainActivity extends Activity {
                 else if(projectEnd()>total()){startTail(total());}else {showPosition(total());setPlay(false);}
             });
             timeline.setListener(new EditorTimelineView.Listener(){
-                public void pause(){MovieEditor.this.pause();clearCue();}
+                public void pause(){MovieEditor.this.pause();}
                 public void seek(long us){if(!editingInset&&!timeline.touching())clearMusicSelection();MovieEditor.this.seek(us,false);}
-                public void select(int slot){clearMusicSelection();if(slot!=index)seek(starts[slot]);}
-                public void drop(int from,int to){clearMusicSelection();move(from,to);}
+                public void videoTap(long at){if(selected!=null&&(at<selected.start||at>=selected.end))clearCue();}
+                public void select(int slot){clearCue();clearMusicSelection();if(slot!=index)seek(starts[slot]);}
+                public void drop(int from,int to){clearCue();clearMusicSelection();move(from,to);}
                 public Bitmap frame(int i,int sample,int count){
                     EditorFrames.Strip strip=strips.get(i);
                     Bitmap b=frames.get(strip,sample,count);
                     if(b==null)b=player.placeholder(strip.uri);
                     return b!=null?b:thumbnailCache.get(strip.uri.toString());
                 }
-                public void transition(int i){clearMusicSelection();editTransition(i);}
+                public void transition(int i){clearCue();clearMusicSelection();editTransition(i);}
                 public boolean hasTransition(int i){return clips.get(i).transition!=0;}
             });
             audio();
@@ -7313,6 +7491,7 @@ public class MainActivity extends Activity {
             }else if(edit)openTitle(cue);
         }
         void changeCue(CaptionTrack.Cue old,CaptionTrack.Cue next,boolean continuous){
+            if(titles.blurConflict(old,next)){toast("同一时间只能有一个模糊区域");return;}
             if(!continuous||!visualGesture)checkpoint(((old!=null?old:next).blur()?"模糊":!(old!=null?old:next).mask()?"字幕":"马赛克")+(next==null?"删除":"调整"));
             visualGesture=continuous;
             titles=titles.change(old,next);selected=next;bindRails();
@@ -7339,7 +7518,9 @@ public class MainActivity extends Activity {
                 double a=parseDouble(at.getText().toString(),-1),d=parseDouble(length.getText().toString(),-1);
                 long t=Math.round(a*1e6),b=Math.round((a+d)*1e6);
                 if(!(a>=0&&d>0&&t>=c.lower&&t<c.upper&&b>t)){toast("请检查开始时间和时长");return;}
-                dialog.dismiss();allSpots.setChecked(false);changeCue(c,c.timed(t,Math.min(c.upper,b)),false);seek(t,false);
+                CaptionTrack.Cue next=c.timed(t,Math.min(c.upper,b));
+                if(titles.blurConflict(c,next)){toast("同一时间只能有一个模糊区域");return;}
+                dialog.dismiss();allSpots.setChecked(false);changeCue(c,next,false);seek(t,false);
             });
         }
         void openSpots(boolean pixels){
@@ -7347,7 +7528,11 @@ public class MainActivity extends Activity {
             pause();clearMusicSelection();selected=null;bindRails();
             mosaic=pixels;maskSession=false;maskBefore=null;legacyBlurBefore=null;allSpots.setChecked(false);
             if(pixels){createMask();return;}
-            if(!titles.blurs.isEmpty()){selectCue(titles.blurs.get(0),cursor(),false);return;}
+            if(!titles.blurs.isEmpty()){
+                long now=cursor();CaptionTrack.Cue nearest=titles.blurs.get(0);long best=Long.MAX_VALUE;
+                for(CaptionTrack.Cue c:titles.blurs){long distance=now<c.start?c.start-now:now>=c.end?now-c.end+1:0;if(distance<best){best=distance;nearest=c;}}
+                selectCue(nearest,now,false);return;
+            }
             Spot chosen=blur.power>0?blur:Spot.BLUR.strength(55);
             long lo=starts[index],hi=starts[index+1];
             if(blur.power>0){boolean same=true;for(SelectedItem item:clips)if(!item.visualOr(initial).blur.same(blur)){same=false;break;}if(same){lo=0;hi=total();}}
@@ -7402,6 +7587,7 @@ public class MainActivity extends Activity {
                 public void select(CaptionTrack.Cue cue,long at,boolean edit){selectCue(cue,at,edit);}
                 public void commit(CaptionTrack.Cue old,CaptionTrack.Cue next){
                     if(selected!=old)selectCue(old,-1,false);
+                    if(titles.blurConflict(old,next)){toast("同一时间只能有一个模糊区域");bindRails();return;}
                     allSpots.setChecked(false);changeCue(old,next,false);
                     seek(Math.max(next.start,Math.min(next.end-1,cursor())),false);
                 }
@@ -8221,6 +8407,7 @@ public class MainActivity extends Activity {
                 for(CaptionTrack.Cue c:titles.masks){
                     Integer i=slots.get(c.owner);
                     if(i==null&&c.owner!=null)continue;
+                    if(c.blur()&&c.start>=total())continue;
                     CaptionTrack.Cue next=i==null?c.scope(null,0,total()):c.scope(c.owner,starts[i],starts[i+1]);
                     pinned.add(next);if(selected==c)selected=next;
                 }
@@ -8300,6 +8487,21 @@ public class MainActivity extends Activity {
             handler.postDelayed(hideHistory,1500);
         }
         void split(){
+            if(selected!=null){
+                CaptionTrack.Cue c=selected;long at=musicTailCursor>=0?musicTailCursor:cursor();
+                CaptionTrack next=titles.split(c,at);
+                if(next==titles){toast("请将播放头移到选中时间条中间");return;}
+                checkpoint(c.blur()?"模糊分割":c.mask()?"马赛克分割":"字幕分割");
+                List<CaptionTrack.Cue> previous=c.mask()?titles.masks:titles.cues;
+                titles=next;selected=null;maskBefore=null;maskSession=false;legacyBlurBefore=null;allSpots.setChecked(false);
+                timeline.subtitles(titles);bindRails();
+                for(CaptionTrack.Cue tail:c.mask()?titles.masks:titles.cues){
+                    if(!previous.contains(tail)&&tail.start==at&&tail.end==c.end){
+                        selectCue(tail,at,false);break;
+                    }
+                }
+                showPosition(at);return;
+            }
             clearCue();if(musicSelected()){splitMusic();return;}
             pause();
             SelectedItem item=clips.get(index);
@@ -19775,7 +19977,7 @@ final class PreviewSurface extends FrameLayout {
         projectRatio=ratio;layoutImage();
     }
     PreviewSurface(Context c){
-        super(c);setBackgroundColor(0xFF101014);
+        super(c);setBackgroundColor(0xFF101014);setMotionEventSplittingEnabled(false);
         layers=new FrameLayout(c);
         texture=new TextureView(c);
         texture.setOpaque(false);
@@ -20328,7 +20530,6 @@ final class CaptionPainter {
                         if(x>=r.left-slop&&x<=r.right+slop&&y>=r.top-slop&&y<=r.bottom+slop)hit=item.getKey();
                     }
                     if(hit==null||!track.cues.contains(hit))return false;
-                    if(pause!=null)pause.run();
                     moved=false;mode=1;dx=e.getX();dy=e.getY();base=hit;
                     postDelayed(hold,ViewConfiguration.getLongPressTimeout());break;
                 case MotionEvent.ACTION_POINTER_DOWN:
@@ -20336,6 +20537,7 @@ final class CaptionPainter {
                     moved=true;removeCallbacks(hold);mode=2;span=span(e);base=editing==null?hit:editing;break;
                 case MotionEvent.ACTION_MOVE:
                     if(hit==null||(!moved&&Math.hypot(e.getX()-dx,e.getY()-dy)<slop))break;
+                    if(!moved&&pause!=null)pause.run();
                     removeCallbacks(hold);moved=true;
                     if(mode==2&&e.getPointerCount()>=2)editing=base.place(base.x,base.y,base.size*span(e)/span);
                     else if(mode==1){
@@ -20426,8 +20628,20 @@ final class CaptionTrack {
     CaptionTrack withMasks(Collection<Cue> masks){return new CaptionTrack(cues,masks);}
     CaptionTrack change(Cue old,Cue next){
         if(!(old!=null?old:next).mask())return replace(old,next,false);
-        List<Cue> list=new ArrayList<>(masks);list.remove(old);if(next!=null){if(next.blur())list.removeIf(Cue::blur);list.add(next);}
+        List<Cue> list=new ArrayList<>(masks);list.remove(old);if(next!=null)list.add(next);
         return withMasks(list);
+    }
+    boolean blurConflict(Cue old,Cue next){
+        if(next==null||!next.blur())return false;
+        for(Cue c:blurs)if(c!=old&&c.start<next.end&&next.start<c.end)return true;
+        return false;
+    }
+    CaptionTrack split(Cue c,long at){
+        if(c==null||at-c.start<10000||c.end-at<10000)return this;
+        List<Cue> target=new ArrayList<>(c.mask()?masks:cues);
+        int i=target.indexOf(c);if(i<0)return this;
+        target.set(i,c.timed(c.start,at));target.add(i+1,c.timed(at,c.end));
+        return c.mask()?withMasks(target):new CaptionTrack(target,masks);
     }
     boolean masking(long us){
         for(Cue c:masks){if(c.start>us)break;if(c.end>us)return true;}
@@ -20439,7 +20653,7 @@ final class CaptionTrack {
     private final long[] ends;
     CaptionTrack(Collection<Cue> values){this(values,Collections.emptyList());}
     CaptionTrack(Collection<Cue> values,Collection<Cue> layers){
-        List<Cue> regions=new ArrayList<>();Cue oneBlur=null;for(Cue c:layers){if(c.blur())oneBlur=c;else regions.add(c);}if(oneBlur!=null)regions.add(oneBlur);regions.sort(Comparator.comparingLong(c->c.start));
+        List<Cue> regions=new ArrayList<>(layers);regions.sort(Comparator.comparingLong(c->c.start));
         masks=Collections.unmodifiableList(regions);
         ArrayList<Cue> pixel=new ArrayList<>(),soft=new ArrayList<>();for(Cue c:regions){if(c.blur())soft.add(c);else pixel.add(c);}
         mosaics=Collections.unmodifiableList(pixel);blurs=Collections.unmodifiableList(soft);
@@ -20601,13 +20815,14 @@ final class Inset {
         private final RectF box=new RectF();
         private EditorVideoPlayer player;
         private Inset item,base;
-        private float aspect=1,dx,dy,distance,width,height;
+        private float aspect=1,dx,dy,width,height;
+        private final PreviewGesture.Pinch pinch=new PreviewGesture.Pinch();
         private boolean editing;
         private int gesture;
         private long last=-1;
         Layer(Context c){super(c);setVisibility(GONE);}
         Inset value(){return item;}
-        void edit(boolean flag){editing=flag;gesture=0;}
+        void edit(boolean flag){editing=flag;gesture=0;pinch.reset();}
         void pause(){if(player!=null)player.pause();}
         void suspend(){if(player!=null)player.suspendPreview();}
         void resume(){if(player!=null)player.restorePreview();}
@@ -20652,17 +20867,23 @@ final class Inset {
             player.layout(left,top,left+player.getMeasuredWidth(),top+player.getMeasuredHeight());
         }
         @Override public boolean onInterceptTouchEvent(MotionEvent e){return editing;}
-        private float span(MotionEvent e){return Math.max(16,(float)Math.hypot(e.getX(0)-e.getX(1),e.getY(0)-e.getY(1)));}
         @Override public boolean onTouchEvent(MotionEvent e){
             if(!editing||item==null||width<=0||height<=0)return false;
             switch(e.getActionMasked()){
-                case MotionEvent.ACTION_DOWN:gesture=1;dx=e.getX();dy=e.getY();base=item;break;
-                case MotionEvent.ACTION_POINTER_DOWN:gesture=2;distance=span(e);base=item;break;
+                case MotionEvent.ACTION_DOWN:pinch.reset();gesture=1;dx=e.getX();dy=e.getY();base=item;break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if(pinch.owns()){pinch.lock();break;}
+                    gesture=2;base=item;pinch.begin(e.getPointerCount(),e.getPointerId(0),e.getPointerId(1),e.getX(0),e.getY(0),e.getX(1),e.getY(1));break;
                 case MotionEvent.ACTION_MOVE:
-                    if(gesture==1)item=base.place(base.x+(e.getX()-dx)/width,base.y+(e.getY()-dy)/height,base.size);
-                    if(gesture==2&&e.getPointerCount()>1)item=base.place(base.x,base.y,base.size*span(e)/distance);
-                    requestLayout();break;
-                default:gesture=0;
+                    if(gesture==1&&e.getPointerCount()==1){item=base.place(base.x+(e.getX()-dx)/width,base.y+(e.getY()-dy)/height,base.size);requestLayout();}
+                    else if(gesture==2){
+                        int a=e.findPointerIndex(pinch.first()),b=e.findPointerIndex(pinch.second());
+                        if(pinch.canMove(e.getPointerCount(),a,b)){
+                            item=base.place(base.x,base.y,(float)(base.size*pinch.scale(e.getX(a),e.getY(a),e.getX(b),e.getY(b))));requestLayout();
+                        }
+                    }break;
+                case MotionEvent.ACTION_POINTER_UP:pinch.lock();gesture=0;break;
+                case MotionEvent.ACTION_UP:case MotionEvent.ACTION_CANCEL:pinch.reset();gesture=0;break;
             }
             return true;
         }

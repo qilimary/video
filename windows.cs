@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.3.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.3.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {
@@ -272,6 +272,15 @@ public sealed class Project {
             return !(z.End>z.Start);
         });
     }
+    public bool BlurConflict(RegionCue old,double start,double end){return old!=null&&old.IsBlur&&Regions.Any(z=>z!=old&&z.IsBlur&&z.Start<end&&start<z.End);}
+    public RegionCue SplitRegion(RegionCue z,double at){
+        if(z==null||!Regions.Contains(z)||at-z.Start<.01||z.End-at<.01)return null;
+        var tail=z.Clone();tail.Start=at;tail.Whole=false;z.End=at;z.Whole=false;Regions.Add(tail);return tail;
+    }
+    public Caption SplitCaption(Caption cue,double at){
+        if(cue==null||!Titles.Contains(cue)||at-cue.Start<.01||cue.End-at<.01)return null;
+        var tail=cue.Clone();tail.Start=at;cue.End=at;Titles.Add(tail);Titles.Sort((a,b)=>a.Start.CompareTo(b.Start));return tail;
+    }
     public List<RegionCue> Regions=new List<RegionCue>();
     public List<Caption> Titles=new List<Caption>();
     public Inset Pip;
@@ -306,7 +315,8 @@ public sealed class Project {
         if(p.Temperature< -100||p.Temperature>100||p.Titles==null)throw new IOException("调色或字幕无效");
         if(p.Temperature!=0||p.Sharpness!=0){foreach(var c in p.Clips){c.Temperature=p.Temperature;c.Sharpness=p.Sharpness;}p.Temperature=p.Sharpness=0;}
         if(p.Regions==null||p.Regions.Any(z=>z==null||!(z.Lower>=0&&z.Upper>=z.Lower&&z.Upper<1e10)||!z.Area.Valid||z.Area.Power<1||z.Kind<1||z.Kind>5||!(z.Start>=0&&z.End>z.Start&&z.End<1e10)))throw new IOException("特效时间或形状无效");
-        if(p.Regions.Count(z=>z.IsBlur)>1)throw new IOException("模糊仅支持一个区域");
+        var blurTimes=p.Regions.Where(z=>z.IsBlur).OrderBy(z=>z.Start).ToArray();
+        for(int i=1;i<blurTimes.Length;i++)if(blurTimes[i].Start<blurTimes[i-1].End)throw new IOException("同一时间只能有一个模糊区域");
         if(p.Clips.Any(c=>string.IsNullOrEmpty(c.ClipId))||p.Clips.Select(c=>c.ClipId).Distinct().Count()!=p.Clips.Count){
             if(p.Regions.Any(z=>z.Owner!=null))throw new IOException("项目中片段标识无效");
             foreach(var c in p.Clips)c.ClipId=Guid.NewGuid().ToString("N");
@@ -1119,6 +1129,10 @@ static class Engine {
             if(restoredBlur.End!=1.2)throw new IOException("局部模糊时段被错误延长");
             restoredBlur.Whole=true;restoredBlur.Start=0;focusRead.AlignRegions();
             if(Math.Abs(restoredBlur.End-focusRead.VideoDuration)>.00001)throw new IOException("全片模糊时段未同步");
+            var splitFocus=focus.Clone();var sourceBlur=splitFocus.Regions.Single();var rightBlur=splitFocus.SplitRegion(sourceBlur,.7);
+            if(rightBlur==null||sourceBlur.End!=.7||rightBlur.Start!=.7||rightBlur.End!=1.2||rightBlur.Kind!=sourceBlur.Kind||!rightBlur.Area.Same(sourceBlur.Area)||splitFocus.Regions.Count!=2||!splitFocus.BlurConflict(rightBlur,.6,1.2)||splitFocus.BlurConflict(rightBlur,.7,1.2))throw new IOException("模糊分割失败");
+            splitFocus.Save(focusFile);if(Project.Load(focusFile).Regions.Count!=2)throw new IOException("分割模糊项目读取失败");
+            string splitFocusPath=Path.Combine(root,"focus-split.mp4");Export(splitFocus,splitFocusPath,ct,x=>{});if(Math.Abs(Probe(splitFocusPath,ct).Length-1.5)>.06)throw new IOException("分割模糊导出失败");
             // Exercise the packaged FFmpeg, including libass and Windows path escaping.
             var check=new Project{Music=path};
             check.Clips.Add(a.Slice(0,.8));check.Clips.Add(a.Slice(.8,2));
@@ -1933,7 +1947,7 @@ sealed class Studio {
         for(int i=1;i<=3;i++){int kind=i;Bind("shape"+i,()=>{if(zone==null)return;RememberSpot();zone.Kind=zone.IsBlur?(kind==1?4:5):kind;SpotControls();Draw();QueueSpot();});}
         Bind("spotDone",()=>{
             if(Active==null)return;
-            if(Check("allSpots").IsChecked==true&&zone!=null){RememberSpot();zone.Whole=true;zone.Owner=null;zone.Start=zone.Lower=0;zone.End=zone.Upper=VideoTotal;}
+            if(Check("allSpots").IsChecked==true&&zone!=null){RememberSpot();if(zone.IsBlur)project.Regions.RemoveAll(z=>z.IsBlur&&z!=zone);zone.Whole=true;zone.Owner=null;zone.Start=zone.Lower=0;zone.End=zone.Upper=VideoTotal;}
             EndSpot();Inspector();Draw();Preview(true);
         });
         S("power").ValueChanged+=(s,e)=>{
@@ -2268,6 +2282,9 @@ sealed class Studio {
             };
             hit.MouseLeftButtonUp+=(s,e)=>{
                 if(!hit.IsMouseCaptured)return;hit.ReleaseMouseCapture();e.Handled=true;
+                if(moving&&mask&&project.BlurConflict(z,left,right)){
+                    T("status").Text="同一时间只能有一个模糊区域";Draw();return;
+                }
                 if(moving){
                     if(mask&&zone==z)RememberSpot();else Remember();
                     if(mask){z.Whole=false;z.Owner=null;z.Lower=0;z.Upper=VideoTotal;z.Start=left;z.End=right;}
@@ -2664,7 +2681,7 @@ sealed class Studio {
     }
     void KeyDown(object s,KeyEventArgs e){
         bool ctrl=Keyboard.Modifiers==ModifierKeys.Control;
-        if(e.Key==Key.Escape){if(spotMode!=0){CancelSpot();}else if(cropping){cropping=false;Preview(true);}else if(expanded)Expand();else Keyboard.ClearFocus();return;}
+        if(e.Key==Key.Escape){if(spotMode!=0){CancelSpot();}else if(cropping){cropping=false;Preview(true);}else if(expanded)Expand();else if(selectedTitleCue!=null){selectedTitleCue=null;Draw();LayoutImage();}else Keyboard.ClearFocus();return;}
         if(e.OriginalSource is TextBox||e.OriginalSource is ComboBoxItem||((e.OriginalSource as ComboBox)?.IsDropDownOpen??false))return;
         string n=null;
         if(ctrl)switch(e.Key){case Key.Z:n="undo";break;case Key.Y:n="redo";break;case Key.S:n="save";break;
@@ -3137,7 +3154,17 @@ sealed class Studio {
         if(selectedTitleCue!=null&&project.Titles.Contains(selectedTitleCue)){Remember();project.Titles.Remove(selectedTitleCue);selectedTitleCue=null;Draw();return;}
         Remember();if(current>0)project.Clips[current-1].Transition=0;project.Clips.RemoveAt(current);Refresh(Math.Min(current,project.Clips.Count-1),0);}
     void Split(){
-        if(Active==null)return;Pause();var c=Active;
+        if(Active==null)return;Pause();
+        double at=Global;
+        if(zone!=null&&project.Regions.Contains(zone)){
+            var chosen=zone;if(at-chosen.Start<.01||chosen.End-at<.01){T("status").Text="请将光标移到选中效果条内部";return;}
+            Remember();var tail=project.SplitRegion(chosen,at);if(tail!=null)SelectBand(null,tail,at);Preview(true);return;
+        }
+        if(selectedTitleCue!=null&&project.Titles.Contains(selectedTitleCue)){
+            var chosen=selectedTitleCue;if(at-chosen.Start<.01||chosen.End-at<.01){T("status").Text="请将光标移到选中字幕内部";return;}
+            Remember();var tail=project.SplitCaption(chosen,at);if(tail!=null)SelectBand(tail,null,at);Preview(true);return;
+        }
+        var c=Active;
         if(position<.01||c.Duration-position<.01){T("status").Text="请将光标移到片段内部";return;}
         Remember();var left=c.Slice(0,position);var right=c.Slice(position,c.Duration);
         right.ClipId=Guid.NewGuid().ToString("N");
@@ -3327,7 +3354,7 @@ sealed class Studio {
         bool changed=index!=current;
         if(changed){
             if(current>=0&&current<cells.Count)cells[current].BorderBrush=plain;
-            if(!spotSeeking)EndSpot();fixedCrop=null;current=index;cells[index].BorderBrush=accent;cropping=false;Check("all").IsChecked=false;ClearVisualScope();Inspector();
+            if(!spotSeeking&&zone==null)EndSpot();fixedCrop=null;current=index;cells[index].BorderBrush=accent;cropping=false;Check("all").IsChecked=false;ClearVisualScope();Inspector();
         }
         position=Limit(at,0,current==project.Clips.Count-1?Total-starts[current]:Active.Duration);Display();
         if(drag){if(!seekTimer.IsEnabled)seekTimer.Start();}
@@ -3347,11 +3374,10 @@ sealed class Studio {
             int i=index(x);if(i>=0)Locate(i,AtPixel(x)-starts[i],moving);
         };
 
-        Action reorder=()=>{hold.Stop();if(from<0||from>=cells.Count)return;sort=true;cells[from].Opacity=.45;track.Cursor=Cursors.SizeWE;};
+        Action reorder=()=>{hold.Stop();if(from<0||from>=cells.Count)return;if(selectedTitleCue!=null||zone!=null){selectedTitleCue=null;EndSpot();Draw();LayoutImage();}sort=true;cells[from].Opacity=.45;track.Cursor=Cursors.SizeWE;};
         hold.Tick+=(s,e)=>reorder();
         track.MouseLeftButtonDown+=(s,e)=>{
             if(Active==null||e.Handled)return;
-            if(selectedTitleCue!=null||zone!=null){selectedTitleCue=null;EndSpot();Draw();LayoutImage();}
             Pause();down=e.GetPosition(track);from=to=index(down.X);track.CaptureMouse();sort=false;
             if(Keyboard.Modifiers==ModifierKeys.Shift)reorder();else{scrub(down.X,true);hold.Start();}
         };
@@ -3369,7 +3395,11 @@ sealed class Studio {
         track.MouseLeftButtonUp+=(s,e)=>{
             if(!track.IsMouseCaptured)return;hold.Stop();int a=from,b=to;bool move=sort;
             track.ReleaseMouseCapture();
-            if(!move&&Active!=null)scrub(e.GetPosition(track).X,false);
+            if(!move&&Active!=null){
+                var pt=e.GetPosition(track);double at=AtPixel(pt.X);
+                if((pt-down).Length<=5&&((zone!=null&&(at<zone.Start||at>=zone.End))||(selectedTitleCue!=null&&(at<selectedTitleCue.Start||at>=selectedTitleCue.End)))){selectedTitleCue=null;EndSpot();Draw();LayoutImage();}
+                scrub(pt.X,false);
+            }
             else if(a!=b&&a>=0&&b>=0&&a<project.Clips.Count&&b<project.Clips.Count){
                 Remember();var c=project.Clips[a];project.Clips.RemoveAt(a);project.Clips.Insert(b,c);Refresh(b,0);
             }
@@ -3523,7 +3553,7 @@ sealed class Studio {
         if(Active==null||InTail)return;
         if(mode==1&&spotMode==1&&zone!=null){SpotControls();return;}
         Pause();cropping=false;fixedCrop=null;selectedTitleCue=null;EndSpot();
-        var existing=mode==1?project.Regions.FirstOrDefault(z=>z.IsBlur):null;
+        var existing=mode==1?project.Regions.Where(z=>z.IsBlur).OrderBy(z=>Global<z.Start?z.Start-Global:Global>=z.End?Global-z.End+.000001:0).FirstOrDefault():null;
         if(existing!=null){SelectBand(null,existing,Limit(Global,existing.Start,Math.Max(existing.Start,existing.End-.001)));return;}
         spotMode=mode;StartSpotEdit();RememberSpot();
         double low=starts[current],high=starts[current+1],start=Math.Max(low,Math.Min(Global,high-.001));
@@ -3540,6 +3570,7 @@ sealed class Studio {
         Dialog(z.IsBlur?"模糊":"马赛克",form,()=>{
             double start=Number(a),len=Number(b);
             if(!(start>=0&&start<VideoTotal&&len>0&&start+len>start))throw new IOException("开始时间应位于成片内，时长须大于零");
+            if(project.BlurConflict(z,start,Math.Min(VideoTotal,start+len)))throw new IOException("同一时间只能有一个模糊区域");
             if(zone!=z){SelectBand(null,z,z.Start);}
             RememberSpot();z.Whole=false;z.Owner=null;z.Lower=0;z.Upper=VideoTotal;z.Start=start;z.End=Math.Min(VideoTotal,start+len);
             Check("allSpots").IsChecked=false;spotSeeking=true;try{Seek(start);}finally{spotSeeking=false;}Draw();SpotControls();QueueSpot();
@@ -3549,7 +3580,7 @@ sealed class Studio {
         Remember();project.Regions.RemoveAll(z=>z.IsBlur);foreach(var c in project.Clips)c.Blur=new Spot(.30);
         EndSpot();Inspector();Draw();Preview(true);
     }
-    void RemoveRegion(RegionCue z){if(z.IsBlur){RemoveAllBlur();return;}Remember();project.Regions.Remove(z);EndSpot();Draw();Preview(true);}
+    void RemoveRegion(RegionCue z){Remember();project.Regions.Remove(z);EndSpot();Draw();Preview(true);}
     RegionCue HitRegion(Point p){
         var box=projectBounds;if(InTail||box.Width<=0||box.Height<=0)return null;
         foreach(var z in project.Regions.Where(z=>z.Start<=Global&&Global<z.End).OrderBy(z=>z.Start).Reverse()){
@@ -3838,3 +3869,168 @@ sealed class Studio {
 #endif
 }
 // UI done
+
+/* GPLV3_PAYLOAD_BEGIN
+H4sIAAAAAAAC/8V9W3PbSJLue/0KBF8sRdDqdvdMz854oiNomW7zjCxpJbk9fjsgURSxBgEuLpK5v/7kl5l1A0l1x76cjt0YSwKq
+srLyfkOWHf732/Xn7Lf59fxudpXdfn53tbjM6P/n1/dzkx3/73fbdmVTZz9Ps5/+nv2fobbZTz/++Ddjsstmt2/Lx02fnV2e8y+z
+D6212X2z7p/z1mYfmqEu8p7enmaLenWR/XPT97vuHz/8sO7WF037+MOvJps/2Xbf0Kpll+1suy373hZZ32QrWj7L6yIryq5vy+XQ
+24yeXdKCW/yxtJ3JmnXWb+jNqlzZurNZ0ayGra37aUbPZ6tNXj+W9WNW9li+bvosr6rm2RYX5tR5+b/b1ubbZWXx1MPGCtpsbdu8
+ym6HJe2WXemOtG6erencU4a4suveQ7NuWtM5bOAoTb+xbfatrIsOoD837bfuwm2ib3V4Lds2XZ8deXfX5qu+XBEc/HKGvxa2Kx9r
+WxjCWp9/o8ef8322b4aWASuaLfDZbdxKjBZLiLMKQZa92xP0dd/mXT81/R+euKx7WxdyT49D3ub0sx3vaA52JOTjCkFPfP6cjtM8
+tvn29WtaaAvQu4Feoetq7TYv6SksF3AIzGCRsu+yoaOVCPQvhHlAfJr26Ek8YV44k0c5QYVTuB3fApZ8t6uI2mjnrsG58nqvtwH0
+EaiVzTsgA5QI1C/3DGE+9JuGYfzaDNkqr3kl/A2rMLb0/B0doWmYEr5sbJ09EyJ2Nv8GcIABD88Uf8L5Wru2bQvaJswpzqegcLNr
+6Uy05w0tf/y0KdVkCer7Td7jIs0mfxISiUgo4kRhwAP4sjO97vZRyJ9W2GblGktmz2W3OZ/6LegMK1s+4eWhXWHJwmZ0D0DUo+2Z
+aflF80z0RT9Gr+KZiIz99vQ6bptgWwl0WKTOavtsGM6Ab8Dpl/tWN89+3aLBmkwzhF/lzwav9nbVC5Wz3Ov4NmorONy19okkj1AG
+CJdwVth6jzvCIWRNeRFw5t03/RNz59C2YKmWzyNPXbBcoJtucPF4EJdiVrbtiTcIfd2OGKlcllXZ4zIUzUdvKcbSFNuXa1AgEX1R
+rkGS/zhcj8DC73DomBDAInxGxswHWst+z7e7itZ9CYJuWG0CxxPqNharGPqpLxkjzN3Z2uphtwPx4y7v6G81YGHE2FVJC9aEQj5R
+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
+GPLV3_PAYLOAD_END */
