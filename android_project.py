@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.2 — readable, self-contained Android project generator.
+"""Format Converter v8.7.3 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1240,12 +1240,15 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.2
+    'README.md': r'''# 格式转换器 Android v8.7.3
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.3 构建 71
+- 图片文字、文字列表、还原与保存确认弹窗统一使用与视频字幕相同的应用主题，避免深浅主题混用。
 
 ## v8.7.2 构建 70
 - 图片调整面板还原与完成按钮对齐视频；新增文字，复用字幕样式及渲染。
@@ -1556,8 +1559,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 70
-        versionName '8.7.2'
+        versionCode 71
+        versionName '8.7.3'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -7607,7 +7610,7 @@ public class MainActivity extends Activity {
             select(inFrame()?frameTool():tool);
         }
         void restoreOriginal(){
-            new AlertDialog.Builder(dialog.getContext()).setMessage("确认还原吗？")
+            new AlertDialog.Builder(MainActivity.this).setMessage("确认还原吗？")
                 .setNegativeButton("否",null).setPositiveButton("是",(d,k)->{
                     SelectedItem original=originals.get(index),currentItem=items.get(index);
                     if(original==currentItem){load(index);return;}
@@ -7766,7 +7769,7 @@ public class MainActivity extends Activity {
             if(words.empty()){editWord(null);return;}
             String[] list=new String[words.cues.size()+1];list[0]="添加文字";
             for(int i=0;i<words.cues.size();i++)list[i+1]=words.cues.get(i).text;
-            new AlertDialog.Builder(dialog.getContext()).setTitle("文字").setItems(list,(d,i)->editWord(i==0?null:words.cues.get(i-1))).show();
+            new AlertDialog.Builder(MainActivity.this).setTitle("文字").setItems(list,(d,i)->editWord(i==0?null:words.cues.get(i-1))).show();
         }
         void editWord(CaptionTrack.Cue old){
             if(saving||moving||closed)return;
@@ -7797,7 +7800,7 @@ public class MainActivity extends Activity {
             vertical.setText("竖向排列");vertical.setChecked(c.vertical);
             LinearLayout row=horizontalRow();row.addView(bold);row.addView(background);box.addView(row);LinearLayout extras=horizontalRow();extras.addView(outline);extras.addView(vertical);box.addView(extras);
             ScrollView scroll=new ScrollView(MainActivity.this);scroll.addView(box);
-            AlertDialog.Builder builder=new AlertDialog.Builder(dialog.getContext()).setTitle(old==null?"添加文字":"编辑文字").setView(scroll).setNegativeButton("取消",null).setPositiveButton("保存",null);
+            AlertDialog.Builder builder=new AlertDialog.Builder(MainActivity.this).setTitle(old==null?"添加文字":"编辑文字").setView(scroll).setNegativeButton("取消",null).setPositiveButton("保存",null);
             if(old!=null)builder.setNeutralButton("删除",(d,w)->deleteWord(old));
             AlertDialog editor=builder.show();
             editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
@@ -7983,7 +7986,7 @@ public class MainActivity extends Activity {
         void request(int i){if(i==index||moving||saving)return;confirm(()->slide(i));}
         void confirm(Runnable then){
             if(!dirty()){then.run();return;}
-            new AlertDialog.Builder(dialog.getContext()).setMessage("要保存更改吗？")
+            new AlertDialog.Builder(MainActivity.this).setMessage("要保存更改吗？")
                 .setPositiveButton("是",(d,k)->save(then)).setNegativeButton("否",(d,k)->then.run())
                 .setNeutralButton("取消",(d,k)->slide(index)).setOnCancelListener(d->slide(index)).show();
         }
