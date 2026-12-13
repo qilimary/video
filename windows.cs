@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.3.9.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.11.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {
@@ -512,7 +512,7 @@ sealed class StillExport {
     static double Scale(string ext,int tier){
         if(tier>=3)return 1;
         // The selected quality tier has the same base pixel dimensions for every encoder.
-        return new[]{.60,.80,.90}[tier];
+        return new[]{.52,.75,.88}[tier];
     }
     static void Encode(string file,string path,string ext,double scale,int q,CancellationToken ct){
         string filter="scale=w='max(1,round(iw*"+Engine.N(scale)+"))':h='max(1,round(ih*"+Engine.N(scale)+"))':flags=lanczos";
@@ -1201,7 +1201,7 @@ static class Engine {
             ConvertOne(path,png,ct);
             new StillExport{Tier=2}.Save(png,jpg,ct);
             new StillExport{Tier=4,Limit=1800}.Save(jpg,webp,ct);
-            if(new FileInfo(webp).Length>1800||Probe(jpg,ct).W<144)throw new IOException("静态图片自适应异常");
+            if(new FileInfo(webp).Length>1800||Probe(jpg,ct).W<141)throw new IOException("静态图片自适应异常");
             var b=a.Slice(1,2);b.Rate=2;b.Reverse=true;b.Left=.25;
             movie.Clips.Add(a.Slice(0,1));movie.Clips.Add(b);
             string mp4=Path.Combine(root,"cut.mp4"),gif=Path.Combine(root,"cut.gif");

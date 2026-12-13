@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.5.6 — readable, self-contained Android project generator.
+"""Format Converter v8.5.8 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -34,8 +34,8 @@ public class ImagePlanningTest {
                 assertEquals(encoded,s.predict(p.w,p.h,p.q));
                 assertTrue(p.w<=1260&&p.h<=2800);
                 if(tier==3){assertEquals(1260,p.w);assertEquals(2800,p.h);}
-                assertEquals(new int[]{756,1008,1134,1260}[tier],p.w);
-                assertEquals(new int[]{1680,2240,2520,2800}[tier],p.h);
+                assertEquals(new int[]{655,945,1109,1260}[tier],p.w);
+                assertEquals(new int[]{1456,2100,2464,2800}[tier],p.h);
             }
             SizePlan small=base.plan(f,40000,4);
             assertTrue(small.w<1260&&small.h<2800);
@@ -45,7 +45,7 @@ public class ImagePlanningTest {
         for(int[] dimensions:new int[][]{{1260,2800},{4000,3000},{1500,15000},{1,1}}){
             StillImagePlan jpeg=new StillImagePlan(0,dimensions[0],dimensions[1],92,0);
             double cap=Math.min(1,8192.0/Math.max(dimensions[0],dimensions[1]));
-            double[] scales={.60,.80,.90,1};
+            double[] scales={.52,.75,.88,1};
             for(int i=0;i<4;i++){
                 assertEquals(Math.max(1,(int)Math.round(dimensions[0]*cap*scales[i])),jpeg.w[i]);
                 assertEquals(Math.max(1,(int)Math.round(dimensions[1]*cap*scales[i])),jpeg.h[i]);
@@ -95,7 +95,7 @@ final class StillImagePlan {
         lossless=f==1||f==8;
         double max=Math.min(1,8192.0/Math.max(width,height));
         // Equal preset resolution across target encoders; never shrink lossless formats merely to match JPEG bytes.
-        double[] scales={.60,.80,.90,1};
+        double[] scales={.52,.75,.88,1};
         for(int i=0;i<4;i++){
             double s=max*scales[i];
             w[i]=Math.max(1,(int)Math.round(width*s));h[i]=Math.max(1,(int)Math.round(height*s));
@@ -1080,12 +1080,20 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.5.6
+    'README.md': r'''# 格式转换器 Android v8.5.8
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.5.8 构建 57
+
+- 静态图片精简档基础宽高比例提高至 52%，其余档位及编码逻辑保持不变。
+
+## v8.5.7 构建 56
+
+- 图片自适应四档基础宽高比例调整为 50%、75%、88%、100%，其余逻辑不变。
 
 ## v8.5.6 构建 55
 
@@ -1335,8 +1343,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 55
-        versionName '8.5.6'
+        versionCode 57
+        versionName '8.5.8'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
