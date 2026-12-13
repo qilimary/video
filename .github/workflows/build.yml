@@ -1,4 +1,4 @@
-name: Build Format Converter v8.2
+name: Build Format Converter v8.5.3
 
 on:
   push:
@@ -55,19 +55,17 @@ jobs:
           python android_project.py --icon 转换.png
 
       - name: Build optimized APK
-        run: gradle --no-daemon --stacktrace :app:assembleRelease
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleRelease
       - name: Verify and package APK
         run: |
           set -euo pipefail
-          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.2.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.2.apk
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.2.apk
-          sha256sum FormatConverter-v8.2.apk > FormatConverter-v8.2.sha256
+          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.5.3.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.5.3.apk
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.5.3.apk
+          sha256sum FormatConverter-v8.5.3.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: FormatConverter-v8.2
-          path: |
-            FormatConverter-v8.2.apk
-            FormatConverter-v8.2.sha256
+          name: FormatConverter-v8.5.3
+          path: FormatConverter-v8.5.3.apk
           compression-level: 0
           if-no-files-found: error
