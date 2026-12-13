@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.3.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.9.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {
@@ -511,7 +511,8 @@ sealed class StillExport {
     public static bool Image(string path){return Regex.IsMatch(Path.GetExtension(path),@"^\.(png|jpe?g|bmp|tiff?|webp|avif|heic|tga|ico|ppm|pgm|jxl|jfif)$",RegexOptions.IgnoreCase);}
     static double Scale(string ext,int tier){
         if(tier>=3)return 1;
-        return ext==".jpg"?new[]{.62,.83,.96}[tier]:new[]{.50,.72,.91}[tier];
+        // The selected quality tier has the same base pixel dimensions for every encoder.
+        return new[]{.60,.80,.90}[tier];
     }
     static void Encode(string file,string path,string ext,double scale,int q,CancellationToken ct){
         string filter="scale=w='max(1,round(iw*"+Engine.N(scale)+"))':h='max(1,round(ih*"+Engine.N(scale)+"))':flags=lanczos";
@@ -1200,7 +1201,7 @@ static class Engine {
             ConvertOne(path,png,ct);
             new StillExport{Tier=2}.Save(png,jpg,ct);
             new StillExport{Tier=4,Limit=1800}.Save(jpg,webp,ct);
-            if(new FileInfo(webp).Length>1800||Probe(jpg,ct).W<154)throw new IOException("静态图片自适应异常");
+            if(new FileInfo(webp).Length>1800||Probe(jpg,ct).W<144)throw new IOException("静态图片自适应异常");
             var b=a.Slice(1,2);b.Rate=2;b.Reverse=true;b.Left=.25;
             movie.Clips.Add(a.Slice(0,1));movie.Clips.Add(b);
             string mp4=Path.Combine(root,"cut.mp4"),gif=Path.Combine(root,"cut.gif");
@@ -2172,7 +2173,7 @@ sealed class Studio {
             Func<bool> active=()=>!updating&&project.Target>0&&Equals(box.SelectedItem,"自适应");
             Action<string> propose=selected=>{
                 if(!active()||selected=="自适应")return;
-                var form=Form();form.Children.Add(new TextBlock{Text="修改"+label+"将影响自适应已计算好的分配。是否继续？",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,6)});
+                var form=Form();form.Children.Add(new TextBlock{Text="调整"+label+"将改变自适应参数，是否继续？",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,4,0,6)});
                 if(Dialog("调整"+label,form,()=>{},null,"应用").ShowDialog()!=true)return;
                 updating=true;
                 try{
@@ -3134,10 +3135,10 @@ sealed class Studio {
         var label=new TextBlock{Text="每张图片的大小上限（M）",Margin=new Thickness(0,10,0,4)};
         var input=new TextBox{Padding=new Thickness(6)};
         form.Children.Add(label);form.Children.Add(input);
-        var hint=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,10,0,2),Foreground=Brushes.DimGray};
+        var hint=new TextBlock{TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,10,0,6),Foreground=Brushes.DimGray};
         form.Children.Add(hint);
-        var note=ext==".jpg"?"JPEG 会将透明区域填为白色。":"无损编码。缩小后文件反而更大时，优先保留更清晰的版本。";
-        form.Children.Add(new TextBlock{TextWrapping=TextWrapping.Wrap,Text=note,Foreground=Brushes.DimGray});
+        var note=ext==".jpg"?"JPEG 会将透明区域填为白色。":"无损编码；分辨率缩小仍会损失细节。";
+        form.Children.Add(new TextBlock{TextWrapping=TextWrapping.Wrap,Text=note,Foreground=Brushes.DimGray,Margin=new Thickness(0,0,0,8)});
         CancellationTokenSource previous=null;
         Action show=async ()=>{
             previous?.Cancel();

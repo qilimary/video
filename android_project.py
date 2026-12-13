@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.5.3 — readable, self-contained Android project generator.
+"""Format Converter v8.5.6 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -34,10 +34,27 @@ public class ImagePlanningTest {
                 assertEquals(encoded,s.predict(p.w,p.h,p.q));
                 assertTrue(p.w<=1260&&p.h<=2800);
                 if(tier==3){assertEquals(1260,p.w);assertEquals(2800,p.h);}
-                if(tier==2)assertTrue(p.w>=1100);
+                assertEquals(new int[]{756,1008,1134,1260}[tier],p.w);
+                assertEquals(new int[]{1680,2240,2520,2800}[tier],p.h);
             }
             SizePlan small=base.plan(f,40000,4);
             assertTrue(small.w<1260&&small.h<2800);
+        }
+    }
+    @Test public void presetsUseSameResolutionAcrossFormats(){
+        for(int[] dimensions:new int[][]{{1260,2800},{4000,3000},{1500,15000},{1,1}}){
+            StillImagePlan jpeg=new StillImagePlan(0,dimensions[0],dimensions[1],92,0);
+            double cap=Math.min(1,8192.0/Math.max(dimensions[0],dimensions[1]));
+            double[] scales={.60,.80,.90,1};
+            for(int i=0;i<4;i++){
+                assertEquals(Math.max(1,(int)Math.round(dimensions[0]*cap*scales[i])),jpeg.w[i]);
+                assertEquals(Math.max(1,(int)Math.round(dimensions[1]*cap*scales[i])),jpeg.h[i]);
+            }
+            for(int f:new int[]{1,7,8}){
+                StillImagePlan other=new StillImagePlan(f,dimensions[0],dimensions[1],92,0);
+                assertArrayEquals(jpeg.w,other.w);assertArrayEquals(jpeg.h,other.h);
+                if(f==1||f==8)for(int q:other.q)assertEquals(100,q);
+            }
         }
     }
     @Test public void moreDetailForFewerBytes(){
@@ -77,7 +94,8 @@ final class StillImagePlan {
         this.format=f;this.width=width;this.height=height;this.smart=smart;this.original=original;
         lossless=f==1||f==8;
         double max=Math.min(1,8192.0/Math.max(width,height));
-        double[] scales=lossless?new double[]{.50,.72,.91,1}:new double[]{.62,.83,.96,1};
+        // Equal preset resolution across target encoders; never shrink lossless formats merely to match JPEG bytes.
+        double[] scales={.60,.80,.90,1};
         for(int i=0;i<4;i++){
             double s=max*scales[i];
             w[i]=Math.max(1,(int)Math.round(width*s));h[i]=Math.max(1,(int)Math.round(height*s));
@@ -1062,12 +1080,20 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.5.3
+    'README.md': r'''# 格式转换器 Android v8.5.6
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.5.6 构建 55
+
+- 图片大小自适应四档基础宽高比例统一为 60%、80%、90%、100%，保留更清晰且更小的优化。
+
+## v8.5.4 构建 53
+
+- 简化质量标签，增加灰色提示与按钮的间距。静态图片预设在不同编码格式间采用相同基础分辨率比例；保留更清晰且更小的优化。
 
 ## v8.5.3 构建 52
 
@@ -1309,8 +1335,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 52
-        versionName '8.5.3'
+        versionCode 55
+        versionName '8.5.6'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -6133,7 +6159,7 @@ public class MainActivity extends Activity {
         qualityGate.addView(qualitySeek,new FrameLayout.LayoutParams(-1,-2));
         panel.addView(qualityGate,matchWrap());
         qualityHint = text("质量越高，保留的细节越多，文件通常越大。", 12, SECONDARY_TEXT, false);
-        qualityHint.setPadding(dp(4), 0, dp(4), dp(2));
+        qualityHint.setPadding(dp(4), 0, dp(4), dp(8));
         qualityHint.setVisibility(View.GONE);
         panel.addView(qualityHint, matchWrap());
 
@@ -6490,8 +6516,8 @@ public class MainActivity extends Activity {
         }
         else if (textOut) qualityText.setText("文本转换不涉及画质，无需质量与分辨率设置");
         else if (qualityLocked) {
-            qualityText.setText(byteLimit>0?"自适应质量："+qualitySeek.getProgress()+"（点击滑块可调整）":
-                "智能质量：自动调整（点击滑块可调整）");
+            qualityText.setText(byteLimit>0?"自适应质量："+qualitySeek.getProgress():
+                "智能质量：自动调整");
         } else {
             qualityText.setText("图片质量：" + qualitySeek.getProgress()
                     + (qualityTouched ? "（已调整）" : ""));
