@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.6.1 — readable, self-contained Android project generator.
+"""Format Converter v8.6.3 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -10,6 +10,53 @@ from pathlib import Path
 import argparse
 
 SOURCES = {
+    'app/src/test/java/com/qi/formatconverter/ResolutionPolicyTest.java': r'''package com.qi.formatconverter;
+import java.util.*;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class ResolutionPolicyTest {
+ @Test public void hidesLargerAndDuplicatePresets(){
+   List<int[]> s=Collections.singletonList(new int[]{1280,720});
+   assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(s,8));
+   assertEquals("1280×720（最大）",ResolutionPolicy.maximumLabel(s));
+   assertEquals(Arrays.asList(0,2,1,7,8),ResolutionPolicy.menu(s,9));
+ }
+ @Test public void flagsEitherAxisAndKeepsEqual(){
+   assertTrue(ResolutionPolicy.exceeded(1280,720,1920,480));
+   assertTrue(ResolutionPolicy.exceeded(1280,720,640,1080));
+   assertFalse(ResolutionPolicy.exceeded(1280,720,1280,720));
+   assertFalse(ResolutionPolicy.exceeded(0,0,1920,1080));
+ }
+ @Test public void batchesAndPortrait(){
+   List<int[]> s=Arrays.asList(new int[]{720,1280},new int[]{1920,1080});
+   assertEquals("保持原始（各文件最大）",ResolutionPolicy.maximumLabel(s));
+   assertTrue(ResolutionPolicy.anyExceeded(s,1280,720));
+   assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(s,8));
+ }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/ResolutionPolicy.java': r'''package com.qi.formatconverter;
+import java.util.*;
+final class ResolutionPolicy {
+    static final int[][] PRESETS={{640,480},{1280,720},{1920,1080},{2560,1440},{3840,2160}};
+    static boolean exceeded(int sw,int sh,int w,int h){return sw>0&&sh>0&&(w>sw||h>sh);}
+    static boolean anyExceeded(List<int[]> sizes,int w,int h){for(int[] s:sizes)if(exceeded(s[0],s[1],w,h))return true;return false;}
+    static List<Integer> menu(List<int[]> sizes,int count){
+        List<Integer> ids=new ArrayList<>();ids.add(0);
+        if(sizes.isEmpty()){for(int i=1;i<count;i++)ids.add(i);return ids;}
+        for(int i=0;i<PRESETS.length;i++){
+            int w=PRESETS[i][0],h=PRESETS[i][1];boolean valid=true,smaller=false;
+            for(int[] s:sizes){if(w>s[0]||h>s[1]){valid=false;break;}if(w<s[0]||h<s[1])smaller=true;}
+            if(valid&&smaller)ids.add(i+2);
+        }
+        ids.add(1);for(int i=7;i<count;i++)ids.add(i);return ids;
+    }
+    static String maximumLabel(List<int[]> sizes){
+        int[] a=sizes.get(0);for(int[] s:sizes)if(s[0]!=a[0]||s[1]!=a[1])return "保持原始（各文件最大）";
+        return a[0]+"×"+a[1]+"（最大）";
+    }
+}
+''',
     'app/src/test/java/com/qi/formatconverter/ImagePlanningTest.java': r'''package com.qi.formatconverter;
 
 import org.junit.Test;
@@ -1080,12 +1127,19 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.6.1
+    'README.md': r'''# 格式转换器 Android v8.6.3
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.6.3 构建 61
+
+- 功能设置：剪辑记录保留天数、视频自动跳转编辑（默认开启）。
+- 分辨率选项按素材实际尺寸过滤，自定义超出尺寸时提示并按原尺寸处理（编码器和内存限制仍适用）。
+- 更新使用说明；剪辑记录标题单独上移，按钮和列表位置不变。
+- 预览优先使用记录内保存的封面，未设置时使用首个片段的起始画面；删除图标对称绘制。
 
 ## v8.6.1 构建 59
 
@@ -1353,8 +1407,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 59
-        versionName '8.6.1'
+        versionCode 61
+        versionName '8.6.3'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -5953,6 +6007,23 @@ public class MainActivity extends Activity {
     private TextView qualityHint;
     private View resolutionLabel;
     private View resolutionCustomRow;
+    private TextView resolutionWarning;
+    private List<SelectedItem> resolutionItems=Collections.emptyList();
+    private List<int[]> resolutionSizes=Collections.emptyList();
+    private int resolutionSourceFormat=-1;
+    private boolean resolutionSourceSplit;
+    private List<int[]> mainResolutionSizes(){
+        if(!resolutionItems.equals(selectedItems)||resolutionSourceFormat!=selectedOutputFormat())return Collections.emptyList();
+        boolean split=selectedItems.size()>1&&(separate()||isStaticOutputFormat(selectedOutputFormat())||selectedOutputFormat()==12);
+        return split==resolutionSourceSplit?resolutionSizes:Collections.emptyList();
+    }
+    private void refreshResolutionWarning(){
+        if(resolutionWarning==null)return;
+        int w=parseInt(customWidthEdit.getText().toString(),0),h=parseInt(customHeightEdit.getText().toString(),0);
+        resolutionWarning.setVisibility(resolutionCustomRow.getVisibility()==View.VISIBLE&&ResolutionPolicy.anyExceeded(mainResolutionSizes(),w,h)?View.VISIBLE:View.GONE);
+        if(resolutionSpinner instanceof PlanChoiceSpinner)((PlanChoiceSpinner)resolutionSpinner).refreshResolutionLabel();
+    }
+
     private View fpsLabel;
     private View bitrateLabel;
     private View loopLabel;
@@ -6146,6 +6217,8 @@ public class MainActivity extends Activity {
 
         resolutionLabel = addLabelWithTop(panel, "分辨率", PRIMARY_TEXT);
         resolutionSpinner = createPlanChoiceSpinner(RESOLUTION_OPTIONS);
+        ((PlanChoiceSpinner)resolutionSpinner).resolutionSources=()->mainResolutionSizes();
+        ((PlanChoiceSpinner)resolutionSpinner).resolutionPending=()->!selectedItems.isEmpty()&&!selectedItems.stream().allMatch(i->i.sourceFormat==SourceFormat.PDF)&&mainResolutionSizes().isEmpty();
         resolutionSpinner.setSelection(0);
         panel.addView(resolutionSpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         recommendationText = text("添加文件后显示推荐尺寸", 13, SECONDARY_TEXT, false);
@@ -6161,6 +6234,8 @@ public class MainActivity extends Activity {
         resolutionRow.setPadding(0,dp(5),0,dp(11));
         panel.addView(resolutionRow, matchWrap());
         resolutionCustomRow = resolutionRow;
+        resolutionWarning=text("已超过原始大小，将按原始大小导出",12,0xffc93030,false);
+        resolutionWarning.setPadding(dp(4),0,0,dp(8));resolutionWarning.setVisibility(View.GONE);panel.addView(resolutionWarning,matchWrap());
 
         LinearLayout.LayoutParams sizePlanParams=matchWrap();
         sizePlanParams.topMargin=dp(4);sizePlanParams.bottomMargin=dp(10);
@@ -6315,6 +6390,7 @@ public class MainActivity extends Activity {
         TextWatcher watcher = new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                refreshResolutionWarning();
                 updateActionState();
                 scheduleRecommendation();
             }
@@ -6445,6 +6521,7 @@ public class MainActivity extends Activity {
                 editButton.setEnabled(!busy && canManualEdit);
                 applyEditButtonStyle(editButton, !busy && canManualEdit);
             }
+            refreshResolutionWarning();
             recommendationText.setText("当前文件组合没有可用输出格式");
             updateActionState();
             return;
@@ -6481,6 +6558,7 @@ public class MainActivity extends Activity {
         setViewsVisible(!hideMediaControls, resolutionLabel, resolutionSpinner);
         setViewsVisible(format!=ORIGINAL&&(hideMediaControls||resolutionPosition==0),recommendationText);
         setViewsVisible(!hideMediaControls && resolutionPosition == 7, resolutionCustomRow);
+        refreshResolutionWarning();
         setViewsVisible(animated, fpsLabel, fpsSpinner);
         setViewsVisible(animated && fpsPosition == 6, customFpsEdit);
         setViewsVisible(video, bitrateLabel, bitrateSpinner);
@@ -6588,6 +6666,7 @@ public class MainActivity extends Activity {
         final int repetitions = selectedVideoLoops(), reverseMode = selectedReverseLoop();
         final int loops=format==3?GifPlaybackPlan.passCount(repetitions, reverseMode):selectedLoops();
         final int[] bounds=selectedBounds(0,0,format==3);
+        final int requestedW=parseInt(customWidthEdit.getText().toString(),1280),requestedH=parseInt(customHeightEdit.getText().toString(),720);
         final AnimationEdits edits=animationEdits==null?freshAnimationEdits():animationEdits;
         if(isTextOutputFormat(format)){
             showSourceEstimates(items);recommendationText.setText(format==23?"PDF：A4 595×842 pt · 字号 11 pt · 行距 1.42 · 可选择文字":"文档输出：UTF-8；DOCX / EPUB / ODT 提取正文，复杂版式不保留");return;
@@ -6615,7 +6694,7 @@ public class MainActivity extends Activity {
         recommendationHandler.postDelayed(()->recommendationTask=recommendationExecutor.submit(()->{
             Bitmap sample=null;
             try {
-                List<Long> estimates=new ArrayList<>();List<SizePlan> models=new ArrayList<>();SizePlan firstModel=null;String firstMessage="";int firstQuality=quality;
+                List<Long> estimates=new ArrayList<>();List<SizePlan> models=new ArrayList<>();List<int[]> dimensions=new ArrayList<>();SizePlan firstModel=null;String firstMessage="";int firstQuality=quality;
                 int count=split?items.size():1;
                 for(int index=0;index<count;index++){
                 if(Thread.currentThread().isInterrupted())return;
@@ -6674,6 +6753,9 @@ public class MainActivity extends Activity {
                     if(resolution==0&&!userQuality&&(format==0||format==7))q=qualityForProfile(first,analyzeImage(sample),format,(long)imageSize[0]*imageSize[1]);
                 }
                 if(format>=3&&format<=6){int[] edited=FrameEditor.editedSize(width,height,first.visualOr(edits));width=edited[0];height=edited[1];}
+                if(first.sourceFormat!=SourceFormat.PDF&&width>0&&height>0)dimensions.add(new int[]{width,height});
+                if(resolution==7&&!adaptiveRes&&first.sourceFormat!=SourceFormat.PDF&&ResolutionPolicy.exceeded(width,height,requestedW,requestedH))target=new int[]{width,height};
+                if(format==3)target=gifMemorySafeBounds(target[0],target[1]);
                 int[] size=fitSize(width,height,target[0],target[1],true);
                 if(limit>0)audio=SizePlan.audioRate(limit,seconds,audio);
                 SizePlan model=new SizePlan(format,width,height,fps,seconds,audio,art,pages);
@@ -6744,6 +6826,9 @@ public class MainActivity extends Activity {
                 estimates.add(expected);models.add(model);
                 if(index==0){firstModel=model;firstMessage=message+extra;firstQuality=q;}
                 }
+                if(format==11&&items.size()>1&&items.get(0).sourceFormat!=SourceFormat.PDF&&!split){
+                    for(int i=1;i<items.size();i++){try{dimensions.add(readRasterDimensions(items.get(i).uri));}catch(Exception ignored){dimensions.clear();break;}}
+                }
                 final SizePlan resultModel=firstModel;final String result=firstMessage;final int calculatedQuality=firstQuality;
                 runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration){
                     if(!split&&!manualPlan&&tier>=0&&tier<4&&tier==planTier&&planFormat==format&&resultModel!=null&&resultModel.still!=null){
@@ -6752,6 +6837,13 @@ public class MainActivity extends Activity {
                         if(curve.sampled[tier]&&revised>0&&revised!=curve.suggest(tier)){
                             curve.measured[tier]=revised;curve.sampled[tier]=false;byteLimit=revised;
                         }
+                    }
+                    resolutionItems=items;resolutionSourceFormat=format;
+                    resolutionSourceSplit=items.size()>1&&(separate()||isStaticOutputFormat(format)||format==12);
+                    resolutionSizes=dimensions;refreshResolutionWarning();
+                    int currentResolution=resolutionSpinner.getSelectedItemPosition();
+                    if(!dimensions.isEmpty()&&currentResolution>=2&&currentResolution<=6&&!ResolutionPolicy.menu(dimensions,resolutionSpinner.getCount()).contains(currentResolution)){
+                        resolutionSpinner.setSelection(1);scheduleRecommendation();return;
                     }
                     planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;planControls(format);
                     if(resolution==0&&limit==0&&qualityLocked&&!qualityTouched&&(format==0||format==7))qualitySeek.setProgress(calculatedQuality);
@@ -6825,6 +6917,10 @@ public class MainActivity extends Activity {
         }
         if(previousCount==0)suggestOutput();
         toast(added == 1 ? "已从相册接收文件" : "已从相册接收 " + added + " 个文件");
+        if(autoVideoEdit() && selectedOutputFormat()>=3 && selectedOutputFormat()<=6 &&
+                selectedItems.subList(previousCount,selectedItems.size()).stream().anyMatch(SelectedItem::isVideo)){
+            selectedRecycler.post(()->{if(autoVideoEdit()&&!busy&&!isFinishing()&&!isDestroyed()&&activeEditorDialog==null){try{showAnimationEditor(this::updateActionState);}catch(RuntimeException error){Log.e("FormatConverter","Unable to open imported video",error);toast("无法自动打开剪辑，请手动进入");}}});
+        }
     }
 
     private void openFilePicker() {
@@ -6907,6 +7003,8 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean autoVideoEdit(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getBoolean("autoVideoEdit",true);}
+
     private void receivePickedFiles(Intent data) {
         int firstNewIndex = selectedItems.size();
         int previousFormat=selectedOutputFormat();
@@ -6932,10 +7030,10 @@ public class MainActivity extends Activity {
             for (int i = firstNewIndex; i < selectedItems.size(); i++) {
                 if (selectedItems.get(i).isVideo()) { importedVideo = true; break; }
             }
-            if (importedVideo && selectedOutputFormat()>=3 && selectedOutputFormat()<=6) {
+            if (autoVideoEdit() && importedVideo && selectedOutputFormat()>=3 && selectedOutputFormat()<=6) {
                 // Wait for the picker to return and the Activity window to be attached.
                 selectedRecycler.post(() -> {
-                    if (isFinishing() || isDestroyed() || busy || activeEditorDialog != null) return;
+                    if (!autoVideoEdit() || isFinishing() || isDestroyed() || busy || activeEditorDialog != null) return;
                     try { showAnimationEditor(this::updateActionState); }
                     catch (RuntimeException error) {
                         Log.e("FormatConverter", "Unable to open imported video", error);
@@ -7486,7 +7584,7 @@ public class MainActivity extends Activity {
         List<EditStore.Entry> records=Collections.emptyList();
         LinearLayout body;
         void show(){
-            body=column();body.setPadding(dp(14),dp(8),dp(14),0);body.setBackgroundColor(0xfff6f7fb);
+            body=column();body.setPadding(dp(14),dp(2),dp(14),0);body.setBackgroundColor(0xfff6f7fb);
             LinearLayout title=horizontalRow();
             title.setGravity(Gravity.CENTER_VERTICAL);
             title.addView(text("剪辑记录（近15条）",18,PRIMARY_TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
@@ -7499,7 +7597,7 @@ public class MainActivity extends Activity {
                 b.setBackground(roundRect(b==clear?0xffffe6e9:0xffeae9ff,10));
             }
             options.addView(custom,-2,dp(34));options.addView(new View(MainActivity.this),new LinearLayout.LayoutParams(0,1,1));options.addView(clear,-2,dp(34));
-            options.setPadding(0,dp(4),0,dp(12));body.addView(options);
+            options.setPadding(0,dp(4)+dp(8)-dp(2),0,dp(12));body.addView(options);
             ScrollView scroll=new ScrollView(MainActivity.this);scroll.addView(rows);body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
             custom.setOnClickListener(v->chooseDays());clear.setOnClickListener(v->confirm(records,true));
             FrameLayout safe=new FrameLayout(MainActivity.this);safe.setFitsSystemWindows(true);
@@ -7543,7 +7641,7 @@ public class MainActivity extends Activity {
         Bitmap decodeImagePreview(File file,int size)throws Exception{
             if(Build.VERSION.SDK_INT>=28){
                 ImageDecoder.Source source=ImageDecoder.createSource(file);
-                return ImageDecoder.decodeBitmap(source,(decoder,info,src)->decoder.setTargetSize(size,size));
+                return ImageDecoder.decodeBitmap(source,(decoder,info,src)->{int w=info.getSize().getWidth(),h=info.getSize().getHeight();double scale=Math.min(1.0,size/(double)Math.min(w,h));scale=Math.min(scale,3.0*size/Math.max(w,h));decoder.setTargetSize(Math.max(1,(int)Math.round(w*scale)),Math.max(1,(int)Math.round(h*scale)));decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);});
             }
             android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
             opts.inJustDecodeBounds=true;android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(),opts);
@@ -7558,37 +7656,49 @@ public class MainActivity extends Activity {
         Bitmap loadRecordPreview(EditStore.Entry entry,int size){
             String key="record:"+entry.file.getName();
             Bitmap cached=thumbnailCache.get(key);if(cached!=null)return cached;
-            File source=null;for(String ref:entry.refs){File f=editStore.asset(ref);if(f.isFile()){source=f;break;}}
             Bitmap bitmap=null;
-            if(source!=null){
-                String name=source.getName().toLowerCase(Locale.ROOT);
-                try{
-                    if(name.endsWith(".png")||name.endsWith(".jpg")||name.endsWith(".jpeg")||name.endsWith(".webp")||name.endsWith(".bmp")||name.endsWith(".gif"))bitmap=decodeImagePreview(source,size);
-                    else{
+            try{
+                Draft draft=new Draft().read(entry);
+                if(draft.cover!=null&&draft.cover.length>0){
+                    try{bitmap=ImageDecoder.decodeBitmap(ImageDecoder.createSource(java.nio.ByteBuffer.wrap(draft.cover)),(decoder,info,src)->{
+                        int w=info.getSize().getWidth(),h=info.getSize().getHeight();double scale=Math.min(1.0,size/(double)Math.min(w,h));
+                        scale=Math.min(scale,3.0*size/Math.max(w,h));decoder.setTargetSize(Math.max(1,(int)Math.round(w*scale)),Math.max(1,(int)Math.round(h*scale)));
+                        decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                    });}catch(Exception ignored){}
+                }
+                if(bitmap==null&&!draft.clips.isEmpty()){
+                    SelectedItem clip=draft.clips.get(0);
+                    File source=new File(clip.uri.getPath());
+                    if(clip.isVideo()){
                         MediaMetadataRetriever retriever=new MediaMetadataRetriever();
                         try{
                             retriever.setDataSource(source.getAbsolutePath());
-                            if(Build.VERSION.SDK_INT>=27)bitmap=retriever.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,size,size);
-                            if(bitmap==null)bitmap=retriever.getFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                            if(bitmap!=null&&(bitmap.getWidth()!=size||bitmap.getHeight()!=size))bitmap=Bitmap.createScaledBitmap(bitmap,size,size,true);
+                            long at=clip.window==null?0:Math.max(0,clip.reversed?clip.window.endUs-1:clip.window.startUs);
+                            bitmap=retriever.getScaledFrameAtTime(at,MediaMetadataRetriever.OPTION_CLOSEST,size*2,size*2);
+                            if(bitmap==null)bitmap=retriever.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,size*2,size*2);
                         }finally{try{retriever.release();}catch(Exception ignored){}}
-                    }
-                }catch(Exception ignored){}
-            }
+                    }else bitmap=decodeImagePreview(source,size);
+                }
+            }catch(Exception ignored){}
             if(bitmap==null)bitmap=fallbackPreview(entry,size);
             thumbnailCache.put(key,bitmap);return bitmap;
         }
         void chooseDays(){
-            LinearLayout box=horizontalRow();box.setPadding(dp(20),dp(14),dp(20),dp(8));
-            box.addView(text("最长保存天数：",16,PRIMARY_TEXT,false));EditText number=new EditText(MainActivity.this);
-            number.setInputType(InputType.TYPE_CLASS_NUMBER);number.setText(String.valueOf(days()));number.selectAll();
-            box.addView(number,new LinearLayout.LayoutParams(0,-2,1));box.addView(text(" 天",16,PRIMARY_TEXT,false));
-            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("自定义").setView(box)
-                .setMessage("从保存时算起，超期记录会自动清理。").setNegativeButton("取消",null).setPositiveButton("确定",null).show();
+            LinearLayout panel=column();panel.setPadding(dp(20),dp(12),dp(20),dp(8));
+            panel.addView(text("剪辑记录最长保存天数：",16,PRIMARY_TEXT,false));
+            LinearLayout box=horizontalRow();box.setGravity(Gravity.CENTER_VERTICAL);
+            EditText number=new EditText(MainActivity.this);number.setInputType(InputType.TYPE_CLASS_NUMBER);
+            number.setText(String.valueOf(days()));number.selectAll();
+            box.addView(number,new LinearLayout.LayoutParams(0,-2,1));box.addView(text(" 天",16,PRIMARY_TEXT,false));panel.addView(box,matchWrap());
+            TextView expiry=text("从保存时算起，超期记录会自动清理。",12,SECONDARY_TEXT,false);panel.addView(expiry,matchWrap());
+            CheckBox auto=new CheckBox(MainActivity.this);auto.setText("视频自动跳转编辑");auto.setChecked(autoVideoEdit());
+            auto.setTextColor(PRIMARY_TEXT);auto.setTextSize(15);auto.setPadding(0,dp(12),0,dp(4));panel.addView(auto,matchWrap());
+            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("功能").setView(panel)
+                .setNegativeButton("取消",null).setPositiveButton("确定",null).show();
             d.getButton(-1).setOnClickListener(v->{
                 int value=parseInt(number.getText().toString(),0);
                 if(value<1||value>36500){number.setError("请输入 1 至 36500 天");return;}
-                getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).apply();
+                getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).putBoolean("autoVideoEdit",auto.isChecked()).apply();
                 d.dismiss();reload(null);
             });
         }
@@ -7600,7 +7710,7 @@ public class MainActivity extends Activity {
         }
         void reload(List<EditStore.Entry> remove){
             clear.setEnabled(false);custom.setEnabled(false);rows.removeAllViews();selection.clear();
-            int ttl=days();custom.setText("自定义 · "+ttl+" 天");Set<String> active=pins();
+            int ttl=days();custom.setText("功能");Set<String> active=pins();
             executor.execute(()->{
                 try{
                     List<EditStore.Entry> result=remove==null?editStore.prune(ttl,active):editStore.remove(remove,ttl,active);
@@ -7625,7 +7735,9 @@ public class MainActivity extends Activity {
             desc.addView(label);desc.addView(text(android.text.format.DateFormat.format("yyyy-MM-dd  HH:mm:ss",entry.saved).toString(),12,SECONDARY_TEXT,false));
             row.addView(desc,new LinearLayout.LayoutParams(0,-2,1));
             FrameLayout removeWrap=new FrameLayout(MainActivity.this);removeWrap.setBackground(roundRect(0xffffe7ea,14));
-            TextView x=text("×",16,0xffcc354c,true);x.setContentDescription("删除");x.setGravity(Gravity.CENTER);
+            View x=new View(MainActivity.this){final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override protected void onDraw(Canvas c){float cx=getWidth()/2f,cy=getHeight()/2f,d=dp(4);p.setColor(0xffcc354c);p.setStrokeWidth(dp(2));p.setStrokeCap(Paint.Cap.ROUND);c.drawLine(cx-d,cy-d,cx+d,cy+d,p);c.drawLine(cx-d,cy+d,cx+d,cy-d,p);}};
+            x.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);removeWrap.setContentDescription("删除 "+compact);
             removeWrap.addView(x,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
             row.addView(removeWrap,dp(24),dp(24));
             String previewKey="record:"+entry.file.getName();preview.setTag(previewKey);
@@ -7669,14 +7781,15 @@ public class MainActivity extends Activity {
 
     private void showGuide(){
         new AlertDialog.Builder(this).setTitle("使用说明")
-                .setMessage("这是什么？\n这是一个本地离线的格式转换器，同时也带了一套日常够用的基础剪辑功能。图片、音频、视频、GIF 和常见文档都可以在这里处理。\n\n"
-                    +"怎么用最省事？\n先添加文件，再选输出格式；如果只是普通转换，直接看输出格式、分辨率和质量这几项就够了。想剪视频的话，进入剪辑页以后按时间轴顺着做：先裁片段，再加字幕、音乐、马赛克这些，最后导出会更顺手。\n\n"
-                    +"剪辑记录有什么用？\n右上角的剪辑记录相当于一个临时草稿箱。你点“保存剪辑”后，当前工程和所需素材会一起保存在本机，下次可以接着改。默认保留 45 天，最多 15 条，也可以自己改保存天数。\n\n"
-                    +"各个参数大概怎么选？\n输出格式：想兼容性高，一般选 MP4；想保留透明背景，优先 PNG、WebP 或 GIF；想做动图就选 GIF。\n分辨率：默认智能通常就够用；想清楚一点可以提高清晰度，想省体积就往下调。\n智能推荐：会根据你最近的转换习惯自动帮你选常用格式。\n按文件大小自适应：适合你只关心体积、不想一点点试参数的时候用。\n帧率：30 FPS 适合大多数普通视频，60 FPS 更流畅，但体积通常也更大。\n视频码率：码率越高，一般越清晰，文件也越大；不确定时用自动即可。\n质量：主要影响图片和部分视频导出，数值越高越接近原图，但体积也更大。\n\n"
-                    +"剪辑区能做什么？\n点 ＋ 可以插入视频、图片或 GIF；每张图片默认 3 秒，可以自己改。长按片段可以换顺序，双指可以缩放时间轴。字幕能设置显示时间、字号、颜色和位置；马赛克、模糊、画中画、音乐、变速、裁剪、旋转这些都可以直接在底部工具栏里调。变速默认作用于当前片段；自定义裁剪支持拖边角、拖选框和双指缩放。\n\n"
-                    +"封面和声音怎么处理？\nMP4 可以保留原声，也可以另外加配乐；把原声音量调到 0% 就等于静音。点“封面”可以用当前画面，或者从相册选一张图做封面。GIF 本身不带声音。\n\n"
-                    +"文档和图片格式怎么选？\nJPG 体积通常更小，适合照片；PNG 更适合截图、透明背景和需要无损保存的图片；WebP 兼顾体积和画质，很多场景都很好用；PDF 更适合分享和打印；TXT、DOCX 之类主要用于文本内容转换。文档转换会尽量保留正文，但不同来源文件的版式不一定完全一致。\n\n"
-                    +"最后提醒\n所有处理默认都在本机完成，不走云端。要是你只是想快速出结果，先用默认参数试一次，通常就已经够用了。")
+                .setMessage("【操作】\n软件支持多个格式的互转。\n建议先添加文件（一个或多个），再选输出格式，随后设置参数，设置完毕后导出。如需要剪辑，可在设置参数前先进行剪辑。\n\n"
+                    +"【剪辑】\n软件提供基础剪辑功能，支持分割、变速、重叠、音视频分离、声音导入与调整、调色等多种功能，可以胜任大部分剪辑任务。\n\n"
+                    +"【功能、格式与参数】\n输出格式：视频——MP4（AV1）支持大多数手机，压缩效率和质量均较高，如手机支持，推荐优先选择。\n图片——JPG、JPEG为常见的压缩效率较高的图片格式；WebP 兼顾体积和画质，很多场景都很好用；PDF 更适合分享和打印；TXT、DOCX 之类主要用于文本内容转换。文档转换会尽量保留正文，但不同来源文件的版式不一定完全一致。\n想保留透明背景，优先 PNG、WebP 或 GIF；想做动图就选 GIF。\n\n"
+                    +"分辨率：主要影响图像的质量和清晰度。分辨率越高，图像越清晰。\n\n"
+                    +"视频——帧率：影响视频和GIF等动图的流畅性，帧率越高越流畅。通常60 FPS即可肉眼感到流畅，适合绝大多数视频。\n码率：码率越高，一般越清晰。\n\n"
+                    +"质量：主要影响图片和部分视频导出，数值越高越接近原图，但体积也更大。\n\n"
+                    +"按文件大小自适应：如果你只想压缩文件体积，或者需要根据体积判断，可以使用这个功能。选择体积后，系统会同时考虑画质与体积等自动计算不超过该体积的大小。\n\n"
+                    +"其他：软件可以自适应学习你的转换习惯，并在合适的时候自动推荐转换格式。\n\n"
+                    +"软件完全本地离线，无需网络。")
                 .setPositiveButton("知道了",null).show();
     }
 
@@ -9988,10 +10101,20 @@ public class MainActivity extends Activity {
             addLabelWithTop(options,"分辨率",PRIMARY_TEXT);
             Spinner size=createPlanChoiceSpinner(planOptions(RESOLUTION_OPTIONS,byteLimit>0));
             size.setSelection(resolutionSpinner.getSelectedItemPosition());options.addView(size,matchWrap());
+            java.util.function.Supplier<List<int[]>> editorSizes=()->{
+                List<int[]> result=new ArrayList<>();
+                for(SelectedItem item:batch.isChecked()?groups:Collections.singletonList(clips.get(0))){
+                    if(item.info==null)return Collections.emptyList();
+                    result.add(FrameEditor.editedSize(item.info.orientedWidth(),item.info.orientedHeight(),item.visualOr(initial)));
+                }return result;
+            };
+            ((PlanChoiceSpinner)size).resolutionSources=editorSizes;
+            ((PlanChoiceSpinner)size).resolutionPending=()->editorSizes.get().isEmpty();
             LinearLayout dimensions=horizontalRow();
             EditText width=numberField("宽",customWidthEdit.getText().toString(),false);
             EditText height=numberField("高",customHeightEdit.getText().toString(),false);
             addTwoFields(dimensions,width,height);options.addView(dimensions,matchWrap());
+            TextView sizeWarning=text("已超过原始大小，将按原始大小导出",12,0xffc93030,false);options.addView(sizeWarning,matchWrap());
             addLabelWithTop(options,"帧率",PRIMARY_TEXT);
             Spinner fps=createPlanChoiceSpinner(planOptions(FPS_OPTIONS,byteLimit>0&&fpsSpinner.getSelectedItemPosition()==ADAPT_FPS));fps.setSelection(fpsSpinner.getSelectedItemPosition());options.addView(fps,matchWrap());
             EditText custom=numberField("1–120 FPS",customFpsEdit.getText().toString(),false);
@@ -10028,6 +10151,8 @@ public class MainActivity extends Activity {
                 setViewsVisible(gif && reverse.getSelectedItemPosition()==CUSTOM_REVERSE,which);
                 setViewsVisible(fps.getSelectedItemPosition()==6,custom);
                 setViewsVisible(size.getSelectedItemPosition()==7,dimensions);
+                setViewsVisible(size.getSelectedItemPosition()==7&&ResolutionPolicy.anyExceeded(editorSizes.get(),parseInt(width.getText().toString(),0),parseInt(height.getText().toString(),0)),sizeWarning);
+                ((PlanChoiceSpinner)size).refreshResolutionLabel();
                 repeatLabel.setText(gif?"动画内容重复次数":"整片播放次数");
                 int f=ids.get(format.getSelectedItemPosition()),res=actualResolution(size.getSelectedItemPosition());
                 boolean each=batch.isChecked();
@@ -10764,7 +10889,7 @@ public class MainActivity extends Activity {
             boolean qualityWasTouched) throws Exception {
         updateProgress(60, "正在读取图片……");
         checkCancelled();
-        int[] bounds = selectedBounds(0, 0, false);
+        int[] bounds = rasterExportBounds(item.uri,false);
         Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 80_000_000L);
         checkCancelled();
         if (bitmap == null) throw new IOException("无法解码图片");
@@ -10812,7 +10937,7 @@ public class MainActivity extends Activity {
         boolean smartResolution = isSmartResolution();
         int[] requested = smartResolution
                 ? gifMemorySafeBounds(960, 720)
-                : selectedBounds(1280, 720, true);
+                : rasterExportBounds(keptItems.get(0).uri,true);
         checkCancelled();
         Bitmap firstRaw = decodeBitmap(
                 keptItems.get(0).uri, requested[0], requested[1], 24_000_000L);
@@ -11665,7 +11790,7 @@ public class MainActivity extends Activity {
                 SelectedItem item = items.get(i);
                 updateProgress((int) (i * 800L / items.size()),
                         "正在处理图片：" + (i + 1) + " / " + items.size());
-                int[] bounds = selectedBounds(0, 0, false);
+                int[] bounds = rasterExportBounds(item.uri,false);
                 Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 80_000_000L);
                 checkCancelled();
                 if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
@@ -11706,7 +11831,7 @@ public class MainActivity extends Activity {
 
     /** Builds the square PNG frames for one image, in ascending icon sizes. */
     private List<IcoWriter.Frame> icoFramesFor(SelectedItem item) throws Exception {
-        int[] bounds = selectedBounds(0, 0, false);
+        int[] bounds = rasterExportBounds(item.uri,false);
         Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 40_000_000L);
         checkCancelled();
         if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
@@ -12053,6 +12178,21 @@ public class MainActivity extends Activity {
         });
     }
 
+    private int[] readRasterDimensions(Uri uri)throws IOException{
+        int[] size=new int[2];String kind=ExtraImageFormats.kind(this,uri);
+        Bitmap sample;
+        if(!kind.isEmpty())sample=ExtraImageFormats.decode(this,uri,kind,1,1,16,size);
+        else sample=ImageDecoder.decodeBitmap("file".equals(uri.getScheme())?ImageDecoder.createSource(new File(uri.getPath())):ImageDecoder.createSource(getContentResolver(),uri),(decoder,info,src)->{
+            size[0]=info.getSize().getWidth();size[1]=info.getSize().getHeight();decoder.setTargetSize(1,1);decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+        });
+        if(sample!=null)sample.recycle();return size;
+    }
+    private int[] rasterExportBounds(Uri uri,boolean gifSafe)throws IOException{
+        if(runningSettings!=null&&runningSettings.resolutionPosition==7&&(activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
+            int[] original=readRasterDimensions(uri);return selectedBounds(original[0],original[1],gifSafe);
+        }
+        return selectedBounds(0,0,gifSafe);
+    }
     private int[] selectedBounds(int sourceWidth, int sourceHeight, boolean gifSafe) {
         ConversionSettings settings = runningSettings;
         int position = settings != null ? settings.resolutionPosition
@@ -12086,6 +12226,10 @@ public class MainActivity extends Activity {
             default:
                 width=clamp(customW,16,8192);height=clamp(customH,16,8192);
                 break;
+        }
+        if(position==7&&ResolutionPolicy.exceeded(sourceWidth,sourceHeight,customW,customH)
+                &&(runningSettings==null||activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
+            width=sourceWidth;height=sourceHeight;
         }
         if (gifSafe) return gifMemorySafeBounds(width, height);
         return new int[]{Math.max(1, width), Math.max(1, height)};
@@ -13353,6 +13497,23 @@ public class MainActivity extends Activity {
         private java.util.function.BooleanSupplier guarded=()->false;
         private java.util.function.IntConsumer propose;
         private android.widget.ListPopupWindow choices;
+        java.util.function.Supplier<List<int[]>> resolutionSources;
+        java.util.function.BooleanSupplier resolutionPending=()->false;
+        CharSequence resolutionLabel(int position){
+            List<int[]> sizes=resolutionSources.get();
+            if(position!=1||sizes.isEmpty())return (CharSequence)getAdapter().getItem(position);
+            String label=ResolutionPolicy.maximumLabel(sizes);
+            android.text.SpannableString colored=new android.text.SpannableString(label);
+            colored.setSpan(new android.text.style.ForegroundColorSpan(0xff777780),label.indexOf('（'),label.length(),0);
+            return colored;
+        }
+        void refreshResolutionLabel(){
+            if(resolutionSources!=null&&getSelectedItemPosition()>=0&&getSelectedView() instanceof TextView){
+                TextView label=(TextView)getSelectedView();CharSequence value=resolutionLabel(getSelectedItemPosition());
+                if(!android.text.TextUtils.equals(label.getText(),value))label.setText(value);
+            }
+        }
+        @Override protected void onLayout(boolean changed,int l,int t,int r,int b){super.onLayout(changed,l,t,r,b);refreshResolutionLabel();}
         PlanChoiceSpinner(){super(MainActivity.this,Spinner.MODE_DIALOG);}
         void guard(java.util.function.BooleanSupplier active,java.util.function.IntConsumer choice){guarded=active;propose=choice;}
         @Override public boolean performClick(){
@@ -13361,16 +13522,25 @@ public class MainActivity extends Activity {
             final android.widget.ListPopupWindow popup=new android.widget.ListPopupWindow(getContext());
             choices=popup;popup.setAnchorView(this);popup.setWidth(getWidth());popup.setModal(true);
             popup.setInputMethodMode(android.widget.ListPopupWindow.INPUT_METHOD_NOT_NEEDED);
-            popup.setAdapter((android.widget.ListAdapter)getAdapter());
+            final List<Integer> positions=new ArrayList<>();
+            if(resolutionSources!=null){
+                if(resolutionPending.getAsBoolean()){positions.add(0);positions.add(1);for(int i=7;i<getCount();i++)positions.add(i);}
+                else positions.addAll(ResolutionPolicy.menu(resolutionSources.get(),getCount()));
+                List<CharSequence> labels=new ArrayList<>();for(int pos:positions)labels.add(resolutionLabel(pos));
+                popup.setAdapter(new ArrayAdapter<CharSequence>(getContext(),android.R.layout.simple_spinner_dropdown_item,labels));
+            }else{
+                for(int i=0;i<getCount();i++)positions.add(i);
+                popup.setAdapter((android.widget.ListAdapter)getAdapter());
+            }
             popup.setOnItemClickListener((parent,view,position,id)->{
-                popup.dismiss();
+                position=positions.get(position);popup.dismiss();
                 if(position==getSelectedItemPosition())return;
                 // The menu is a proposal, not the Spinner's committed selection.
                 if(guarded.getAsBoolean()&&propose!=null)propose.accept(position);
                 else setSelection(position);
             });
             popup.setOnDismissListener(()->{if(choices==popup)choices=null;});
-            popup.show();popup.setSelection(getSelectedItemPosition());return true;
+            popup.show();int index=positions.indexOf(getSelectedItemPosition());if(index>=0)popup.setSelection(index);return true;
         }
         @Override public boolean onKeyDown(int key,android.view.KeyEvent event){
             if(guarded.getAsBoolean()&&(key==android.view.KeyEvent.KEYCODE_DPAD_UP||key==android.view.KeyEvent.KEYCODE_DPAD_DOWN))return performClick();
