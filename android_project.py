@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.5.2 — readable, self-contained Android project generator.
+"""Format Converter v8.5.3 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -10,6 +10,118 @@ from pathlib import Path
 import argparse
 
 SOURCES = {
+    'app/src/test/java/com/qi/formatconverter/ImagePlanningTest.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class ImagePlanningTest {
+    @Test public void markdownPreservesDollarsAndLinks(){
+        String input="![图$1](https://example.org/i.png) [价格$9](https://example.org/a$1) "+(char)96+"$5"+(char)96;
+        String html=TextConverter.markdownToHtml(input,"");
+        assertTrue(html.contains("价格$9"));assertTrue(html.contains("a$1"));assertTrue(html.contains("$5"));
+        String plain=TextConverter.markdownToText(input);
+        assertTrue(plain.contains("图$1"));assertTrue(plain.contains("价格$9"));assertTrue(plain.contains("$5"));
+    }
+    @Test public void outputSizeDrivesPlanAndNotInputBytes(){
+        for(int f:new int[]{0,1,7,8}){
+            SizePlan base=new SizePlan(f,1260,2800,30,0,0,0,1);
+            base.sourceBytes=458200;
+            StillImagePlan s=base.still=new StillImagePlan(f,1260,2800,92,0);
+            for(int tier=0;tier<4;tier++){
+                long encoded=s.measured[tier]=100000L*(f+1)*(tier+1);
+                assertEquals(encoded,base.suggested(tier));
+                SizePlan p=base.plan(f,encoded,tier);
+                assertEquals(encoded,s.predict(p.w,p.h,p.q));
+                assertTrue(p.w<=1260&&p.h<=2800);
+                if(tier==3){assertEquals(1260,p.w);assertEquals(2800,p.h);}
+                if(tier==2)assertTrue(p.w>=1100);
+            }
+            SizePlan small=base.plan(f,40000,4);
+            assertTrue(small.w<1260&&small.h<2800);
+        }
+    }
+    @Test public void moreDetailForFewerBytes(){
+        StillImagePlan s=new StillImagePlan(1,1260,2800,100,0);
+        s.measured[0]=100;s.measured[1]=310;s.measured[2]=410;s.measured[3]=300;
+        s.preferDetail();assertEquals(1260,s.w[2]);assertEquals(300,s.suggest(1));assertEquals(100,s.suggest(0));
+    }
+    @Test public void measuredAtFullSizeIsExactAndLongImageKeepsAspect(){
+        assertEquals(437811,StillImagePlan.normalize(437811,60000,60000,1));
+        StillImagePlan p=new StillImagePlan(1,1500,15000,100,395);
+        assertEquals(8192,p.h[3]);assertEquals(819,p.w[3]);assertEquals(395,p.suggest(3));
+        for(int i=0;i<4;i++)assertTrue(p.w[i]>0&&p.h[i]>0);
+    }
+    @Test public void previewUsesScreenPixelsAndZoomNotExportTarget(){
+        CollageLayout.Item image=new CollageLayout.Item(1260,2800);
+        CollageLayout.Box box=new CollageLayout.Box(0,0,1000,2800/1.26);
+        int fit=CollageLayout.previewEdge(image,box,.50,4200000,0);
+        int zoom=CollageLayout.previewEdge(image,box,1.5,4200000,0);
+        assertTrue(fit>1100);assertEquals(2800,zoom);
+        assertTrue(CollageLayout.previewEdge(image,box,1.5,100000,0)<fit);
+        assertEquals(200,CollageLayout.previewEdge(new CollageLayout.Item(100,200),box,1,4200000,0));
+    }
+}
+
+''',
+    'app/src/main/java/com/qi/formatconverter/StillImagePlan.java': r'''package com.qi.formatconverter;
+
+/** A separate curve for each actual encoder. Sizes are bytes, not source-format ratios. */
+final class StillImagePlan {
+    final int format,width,height,smart;
+    final boolean lossless;
+    final int[] w=new int[4],h=new int[4],q=new int[4];
+    final long[] measured=new long[4];
+    final boolean[] sampled=new boolean[4];
+    final long original;
+    StillImagePlan(int f,int width,int height,int smart,long original) {
+        this.format=f;this.width=width;this.height=height;this.smart=smart;this.original=original;
+        lossless=f==1||f==8;
+        double max=Math.min(1,8192.0/Math.max(width,height));
+        double[] scales=lossless?new double[]{.50,.72,.91,1}:new double[]{.62,.83,.96,1};
+        for(int i=0;i<4;i++){
+            double s=max*scales[i];
+            w[i]=Math.max(1,(int)Math.round(width*s));h[i]=Math.max(1,(int)Math.round(height*s));
+            q[i]=lossless?100:i==3?Math.max(96,smart):Math.min(95,smart+new int[]{-20,-9,0}[i]);
+        }
+    }
+    static boolean supported(int f){return f==0||f==1||f==7||f==8;}
+    static long normalize(long bytes,long probePixels,long pixels,int f){
+        if(probePixels>=pixels)return Math.max(1,bytes);
+        long header=Math.min(bytes/2,f==0?600:f==1?80:32);
+        return Math.max(1,header+Math.round((bytes-header)*Math.pow(pixels/(double)Math.max(1,probePixels),f==1||f==8?.87:.82)));
+    }
+    final boolean[] copy=new boolean[4];
+    void preferDetail(){
+        // Downsampling can increase entropy in text screenshots. A larger, blurrier version has no advantage.
+        copy[3]=original>0;
+        for(int i=2;i>=0;i--){
+            if(suggest(i+1)>measured[i])continue;
+            w[i]=w[i+1];h[i]=h[i+1];q[i]=q[i+1];measured[i]=measured[i+1];copy[i]=copy[i+1];sampled[i]=sampled[i+1];
+        }
+    }
+    long suggest(int tier){return copy[tier]||tier==3&&original>0?original:measured[tier];}
+    long predict(int x,int y,int quality){
+        double px=(double)x*y;
+        int nearest=0;double best=Double.MAX_VALUE;
+        for(int i=0;i<4;i++){
+            double score=Math.abs(Math.log(px/(w[i]*(double)h[i])))+(lossless?0:Math.abs(q[i]-quality)*.085);
+            if(score<best){best=score;nearest=i;}
+        }
+        double ratio=px/(w[nearest]*(double)h[nearest]);
+        double k=lossless?1:Math.pow((106-q[nearest])/(double)Math.max(6,106-quality),.74);
+        return Math.max(1,Math.round(measured[nearest]*Math.pow(ratio,lossless?.91:.87)*k));
+    }
+    int[] parameters(long cap,int tier){
+        if(tier<4)return new int[]{w[tier],h[tier],q[tier]};
+        int quality=lossless?100:smart;
+        // Prefer preserving small type and edges at full resolution before reducing dimensions.
+        if(!lossless)while(quality>77&&predict(w[3],h[3],quality)>cap*.97)quality-=2;
+        double scale=Math.min(1,Math.pow(cap*.97/Math.max(1,predict(w[3],h[3],quality)),lossless?.55:.57));
+        return new int[]{Math.max(1,(int)Math.round(w[3]*scale)),Math.max(1,(int)Math.round(h[3]*scale)),quality};
+    }
+}
+
+''',
     'app/src/main/res/drawable/size_plan_arrow.xml': r'''<vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="20dp" android:height="20dp" android:viewportWidth="24" android:viewportHeight="24">
     <path android:fillColor="#686A75" android:pathData="M6,9 L18,9 L12,15 Z" />
@@ -75,6 +187,13 @@ final class CollageLayout {
     }
     final List<Box> boxes=new ArrayList<>(); double width,height;
     static double clamp(double n,double lo,double hi){return Math.max(lo,Math.min(hi,n));}
+    static int previewEdge(Item img,Box box,double scale,long pixels,int mode){
+        double w=img.rotation%180==0?img.sourceW():img.sourceH();
+        double h=img.rotation%180==0?img.sourceH():img.sourceW();
+        double fit=mode==COMIC?Math.max(box.w/w,box.h/h):Math.min(box.w/w,box.h/h);
+        double factor=Math.min(1,Math.min(Math.sqrt(pixels/(img.w*(double)img.h)),fit*scale*1.22));
+        return Math.max(1,Math.min(3072,(int)Math.ceil(Math.max(img.w,img.h)*factor)));
+    }
     static CollageLayout build(List<Item> a,int mode,int cols,double gap,double edge,int comic){
         CollageLayout out=new CollageLayout(); int n=a.size(); if(n==0){out.width=out.height=1;return out;}
         double base=1000,g=clamp(gap,0,100),e=clamp(edge,0,100),p=e;
@@ -914,6 +1033,7 @@ final class MusicPreviewSync {
 /** A preset is a suggestion after a manual override; a custom cap is still a cap. */
 final class ManualParameterPolicy {
     static long limit(long cap,int tier,boolean manual){return manual&&tier>=0&&tier<4?0:cap;}
+    static boolean warn(int tier,long limit,long bytes){return tier==4&&limit>0&&bytes>limit;}
     static boolean locked(boolean smart,long cap,boolean unlocked){return !unlocked&&(smart||cap>0);}
 }
 ''',
@@ -928,18 +1048,32 @@ public class ManualParameterPolicyTest {
         }
         assertEquals(0L,ManualParameterPolicy.limit(0L,-1,true));
     }
+    @Test public void onlyExplicitLimitsWarn(){
+        for(int i=-1;i<=4;i++)for(boolean manual:new boolean[]{true,false}){
+            long cap=ManualParameterPolicy.limit(830000,i,manual);
+            assertEquals(i==4,ManualParameterPolicy.warn(i,cap,4670000));
+            assertFalse(ManualParameterPolicy.warn(i,cap,830000));
+            assertFalse(ManualParameterPolicy.warn(i,0,4670000));
+        }
+    }
     @Test public void locks(){
         for(boolean smart:new boolean[]{false,true})for(long cap:new long[]{0,123})for(boolean unlocked:new boolean[]{false,true})
             assertEquals(!unlocked&&(smart||cap>0),ManualParameterPolicy.locked(smart,cap,unlocked));
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.5.2
+    'README.md': r'''# 格式转换器 Android v8.5.3
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.5.3 构建 52
+
+- JPEG、PNG、有损与无损 WebP 按输出格式在后台试编码并缓存估算。预设的文件大小为参考，只有自定义上限提示超限。
+- 拼接区与缩略条分开取图，缩放时按可见区域补充清晰预览。透明方格仅用于预览。
+- 调整自适应入口间距及按钮触摸反馈，构建产物仅含一个 APK。
 
 ## v8.5.2 构建 51
 
@@ -1175,8 +1309,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 51
-        versionName '8.5.2'
+        versionCode 52
+        versionName '8.5.3'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -2063,7 +2197,7 @@ final class AudioConverter {
                     long ptsUs = Math.max(0L, extractor.getSampleTime());
                     if (firstPtsUs < 0) firstPtsUs = ptsUs;
                     info.set(0, size, Math.max(0L, ptsUs - firstPtsUs),
-                            extractor.getSampleFlags());
+                            (extractor.getSampleFlags()&MediaExtractor.SAMPLE_FLAG_SYNC)!=0?MediaCodec.BUFFER_FLAG_KEY_FRAME:0);
                     buffer.position(0);
                     buffer.limit(size);
                     muxer.writeSampleData(destinationTrack, buffer, info);
@@ -2238,6 +2372,7 @@ import java.nio.*;
 import java.util.*;
 
 /** Platform decoders -> 48 kHz stereo PCM on disk -> mix -> AAC/WAV. RAM stays bounded. */
+@androidx.annotation.OptIn(markerClass=androidx.media3.common.util.UnstableApi.class)
 final class AudioPipeline {
     static final int RATE=48000;
     static final int FRAME_BYTES=4;
@@ -2591,7 +2726,7 @@ final class AudioPipeline {
                         int rate=actual.getInteger(MediaFormat.KEY_SAMPLE_RATE),channels=actual.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                         int encoding=actual.containsKey(MediaFormat.KEY_PCM_ENCODING)?actual.getInteger(MediaFormat.KEY_PCM_ENCODING):2;
                         if(rate<8000||rate>192000||channels<1||channels>32)throw new IOException("不支持的采样率或声道数");
-                        if(sonic==null){sonic=new SonicAudioProcessor();sonic.setOutputSampleRateHz(RATE);sonic.configure(new AudioProcessor.AudioFormat(rate,2,2));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);previousRate=rate;previousChannels=channels;previousEncoding=encoding;weights=PureJavaMp3Encoder.createDownmixWeights(channels,actual.containsKey(MediaFormat.KEY_CHANNEL_MASK)?actual.getInteger(MediaFormat.KEY_CHANNEL_MASK):0);}
+                        if(sonic==null){sonic=new SonicAudioProcessor();sonic.setOutputSampleRateHz(RATE);sonic.configure(new AudioProcessor.AudioFormat(rate,2,androidx.media3.common.C.ENCODING_PCM_16BIT));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);previousRate=rate;previousChannels=channels;previousEncoding=encoding;weights=PureJavaMp3Encoder.createDownmixWeights(channels,actual.containsKey(MediaFormat.KEY_CHANNEL_MASK)?actual.getInteger(MediaFormat.KEY_CHANNEL_MASK):0);}
                         if(rate!=previousRate||channels!=previousChannels||encoding!=previousEncoding)throw new IOException("音轨中途改变了采样格式，请先单独转换为 WAV");
                         int frameBytes=PcmMath.sampleBytes(encoding)*channels;
                         int frames=info.size/frameBytes;
@@ -2619,7 +2754,7 @@ final class AudioPipeline {
         finally{if(decoder!=null){try{decoder.stop();}catch(Exception ignored){}decoder.release();}extractor.release();}
     }
     private static void speed(File input,File output,boolean reverse,double speed,double pitch,Check check)throws Exception {
-        SonicAudioProcessor sonic=new SonicAudioProcessor();sonic.setSpeed((float)speed);sonic.setPitch((float)pitch);sonic.configure(new AudioProcessor.AudioFormat(RATE,2,2));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);
+        SonicAudioProcessor sonic=new SonicAudioProcessor();sonic.setSpeed((float)speed);sonic.setPitch((float)pitch);sonic.configure(new AudioProcessor.AudioFormat(RATE,2,androidx.media3.common.C.ENCODING_PCM_16BIT));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);
         try(RandomAccessFile in=new RandomAccessFile(input,"r");OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)) {
             byte[] bytes=new byte[32768],scratch=new byte[65536];long length=in.length()/4*4,done=0;
             ByteBuffer inputBuffer=ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
@@ -3418,6 +3553,7 @@ import androidx.media3.exoplayer.SeekParameters;
 
 /** One reusable audio/video player, one background-music player, and a bounded
  * software path for reverse frames, GIFs, stills or an unavailable decoder. */
+@androidx.annotation.OptIn(markerClass=androidx.media3.common.util.UnstableApi.class)
 final class EditorVideoPlayer extends FrameLayout {
     interface OnCompletionListener {void onCompletion(EditorVideoPlayer player);}
     private final Handler mainHandler=new Handler(Looper.getMainLooper());
@@ -4308,21 +4444,28 @@ final class ExtraImageFormats {
         return "";
     }
     static Bitmap decode(Context c,Uri uri,String kind,int maxWidth,int maxHeight,long pixelCap)throws IOException {
-        if("SVG".equals(kind))return svg(c,uri,maxWidth,maxHeight,pixelCap);
+        return decode(c,uri,kind,maxWidth,maxHeight,pixelCap,null);
+    }
+    static Bitmap decode(Context c,Uri uri,String kind,int maxWidth,int maxHeight,long pixelCap,int[] size)throws IOException {
+        if("SVG".equals(kind))return svg(c,uri,maxWidth,maxHeight,pixelCap,size);
         // The sampled int buffer and Bitmap briefly coexist. Budget for both.
         pixelCap=Math.max(1,pixelCap/2);
         if("TIFF".equals(kind)) {
             File file=File.createTempFile("image_",".tif",c.getCacheDir());
             try {
                 DocumentKit.copy(c,uri,file,512L*1024*1024,ExtraImageFormats::check);
-                try(RandomAccessFile input=new RandomAccessFile(file,"r")){return tiff(input,maxWidth,maxHeight,pixelCap).bitmap();}
+                try(RandomAccessFile input=new RandomAccessFile(file,"r")){return sampled(tiff(input,maxWidth,maxHeight,pixelCap),size);}
             }catch(IOException e){throw e;}catch(Exception e){throw new IOException(e.getMessage(),e);}finally{file.delete();}
         }
         try(InputStream raw=c.getContentResolver().openInputStream(uri)) {
             if(raw==null)throw new IOException("无法读取图片");
             PushbackInputStream input=new PushbackInputStream(new BufferedInputStream(raw,65536),2);
-            return ("TGA".equals(kind)?tga(input,maxWidth,maxHeight,pixelCap):pnm(input,maxWidth,maxHeight,pixelCap)).bitmap();
+            return sampled("TGA".equals(kind)?tga(input,maxWidth,maxHeight,pixelCap):pnm(input,maxWidth,maxHeight,pixelCap),size);
         }
+    }
+    static Bitmap sampled(Raster data,int[] size){
+        if(size!=null){size[0]=data.sourceWidth;size[1]=data.sourceHeight;}
+        return data.bitmap();
     }
     static final class Raster {
         final int sourceWidth,sourceHeight,width,height;
@@ -4411,7 +4554,7 @@ final class ExtraImageFormats {
             while(code>=256){if(code>=next||top>=4095)throw new IOException("TIFF LZW 字典循环");stack[top++]=suffix[code];code=prefix[code];}first=code;stack[top++]=(byte)first;if(position+top>expected)throw new IOException("TIFF LZW 解压越界");while(top>0)out[position++]=stack[--top];if(previous>=0&&next<4096){prefix[next]=previous;suffix[next]=(byte)first;next++;if(next==(1<<bits)-1&&bits<12)bits++;}previous=original;
         }if(position!=expected)throw new IOException("TIFF LZW 数据不完整");return out;
     }
-    private static Bitmap svg(Context c,Uri uri,int maxW,int maxH,long cap)throws IOException {
+    private static Bitmap svg(Context c,Uri uri,int maxW,int maxH,long cap,int[] size)throws IOException {
         try(InputStream raw=c.getContentResolver().openInputStream(uri)) {
             if(raw==null)throw new IOException("无法读取 SVG");PushbackInputStream probe=new PushbackInputStream(raw,2);int a=probe.read(),b=probe.read();if(b>=0)probe.unread(b);if(a>=0)probe.unread(a);
             InputStream in=a==31&&b==139?new GZIPInputStream(probe):probe;
@@ -4421,7 +4564,7 @@ final class ExtraImageFormats {
             if(upper.contains("<!DOCTYPE")||upper.contains("<!ENTITY")||source.matches("(?is).*<(?:\\w+:)?(?:script|image|filter|foreignObject|animate|animateTransform|animateMotion)\\b.*"))throw new IOException("SVG 支持静态矢量；请去除脚本、外部图像、滤镜、动画或 DTD 后再转换");
             if(source.matches("(?is).*\\b(?:href|xlink:href)\\s*=\\s*['\"](?!#)[^'\"]+['\"].*"))throw new IOException("SVG 不支持外部资源链接");
             SVG svg=SVG.getFromString(source);float w=svg.getDocumentWidth(),h=svg.getDocumentHeight();RectF box=svg.getDocumentViewBox();if(w<=0&&box!=null)w=box.width();if(h<=0&&box!=null)h=box.height();if(w<=0)w=512;if(h<=0)h=512;
-            Raster raster=new Raster((int)Math.ceil(w),(int)Math.ceil(h),maxW,maxH,cap,false);Bitmap bitmap=Bitmap.createBitmap(raster.width,raster.height,Bitmap.Config.ARGB_8888);
+            Raster raster=new Raster((int)Math.ceil(w),(int)Math.ceil(h),maxW,maxH,cap,false);if(size!=null){size[0]=raster.sourceWidth;size[1]=raster.sourceHeight;}Bitmap bitmap=Bitmap.createBitmap(raster.width,raster.height,Bitmap.Config.ARGB_8888);
             svg.setDocumentWidth(raster.width);svg.setDocumentHeight(raster.height);svg.renderToCanvas(new Canvas(bitmap));return bitmap;
         }catch(IOException e){throw e;}catch(Exception e){throw new IOException("SVG 无法解析："+e.getMessage(),e);}
     }
@@ -5445,17 +5588,18 @@ public class MainActivity extends Activity {
     private void planControls(int f){
         boolean split=separate()||selectedItems.size()>1&&isStaticOutputFormat(f);
         if(planFormat!=f||split!=planSeparate){
+            if(split!=planSeparate&&planFormat==f&&byteLimit>0&&planTier!=4)clearSizePlan();
             if(sizeEstimate!=null&&planFormat!=f)showEstimate(-1);
-            if(planFormat!=f){clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
+            if(planFormat!=f){sourcePlans=new ArrayList<>();sourcePlanItems=new ArrayList<>();clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
             planFormat=f;planSeparate=split;sourcePlan=null;
         }
         boolean many=selectedItems.size()>1;
         batchBox.setVisibility(many&&f!=ORIGINAL&&((f>=3&&f<=6)||f==11)?View.VISIBLE:View.GONE);
         planButton.setVisibility(!selectedItems.isEmpty()&&canPlan(f)&&
                 !(isStaticOutputFormat(f)&&selectedItems.get(0).sourceFormat==SourceFormat.PDF)?View.VISIBLE:View.GONE);
-        planButton.setText(byteLimit>0?"按文件大小自适应："+SizePlan.LABELS[planTier]+(manualPlanOverride&&planTier<4?"（已调整）":(split&&planTier<4?"（逐个）":" · "+SizePlan.mb(byteLimit)+(split?" / 个":""))):"按文件大小自适应");
-        planButton.setEnabled(!busy&&sourcePlan!=null);
-        if(sizeEstimate!=null&&manualPlanOverride&&effectiveSizeLimit()==0){
+        planButton.setText(byteLimit>0?"按文件大小自适应："+SizePlan.LABELS[planTier]+(manualPlanOverride&&planTier<4?"（已调整）":(split&&planTier<4?"（逐个）":" · "+(sourcePlan!=null&&sourcePlan.still!=null&&planTier<4?"约 ":"")+SizePlan.mb(byteLimit)+(split?" / 个":""))):"按文件大小自适应");
+        planButton.setEnabled(!busy&&sourcePlan!=null&&!sourcePlans.contains(null));
+        if(sizeEstimate!=null&&planTier!=4){
             String label=sizeEstimate.getText().toString();
             int i=label.indexOf("（已超过 ");if(i<0)i=label.indexOf("（部分超过目标）");
             if(i>=0)sizeEstimate.setText(label.substring(0,i));
@@ -5464,7 +5608,7 @@ public class MainActivity extends Activity {
     private void showEstimate(long bytes){
         String label=bytes<0?"—":(SizePlan.mb(bytes));
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(label);
-        if(effectiveSizeLimit()>0&&bytes>effectiveSizeLimit()){
+        if(ManualParameterPolicy.warn(planTier,byteLimit,bytes)){
             value.append("（已超过 "+SizePlan.mb(byteLimit)+"）");
             value.setSpan(new android.text.style.ForegroundColorSpan(0xffc93030),label.length(),value.length(),33);
         }
@@ -5481,7 +5625,7 @@ public class MainActivity extends Activity {
     private long targetFor(SizePlan model,long fallback,int tier){return tier>=0&&tier<4&&model!=null?model.suggested(tier):fallback;}
     private void showAdaptiveBatch(List<Long> bytes,List<SelectedItem> items,List<SizePlan> models){
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(ratioRange(bytes,items));
-        boolean over=false;for(int i=0;i<bytes.size();i++)over|=bytes.get(i)>targetFor(models.get(i),byteLimit,planTier);
+        boolean over=false;for(int i=0;i<bytes.size();i++)over|=ManualParameterPolicy.warn(planTier,byteLimit,bytes.get(i));
         if(over){int start=value.length();value.append("（部分超过目标）");value.setSpan(new android.text.style.ForegroundColorSpan(0xffc93030),start,value.length(),33);}
         sizeEstimate.setText(value);
     }
@@ -5489,10 +5633,10 @@ public class MainActivity extends Activity {
         StringBuilder label=new StringBuilder();
         boolean over=false;
         for(int i=0;i<bytes.size();i++){
-            if(i>0)label.append("、");long n=bytes.get(i);
-            label.append(n<0?"—":SizePlan.mb(n));over|=effectiveSizeLimit()>0&&n>effectiveSizeLimit();
+            long n=bytes.get(i);if(i>=3){over|=ManualParameterPolicy.warn(planTier,byteLimit,n);continue;}if(i>0)label.append("、");
+            label.append(n<0?"—":SizePlan.mb(n));over|=ManualParameterPolicy.warn(planTier,byteLimit,n);
         }
-        if(count>bytes.size())label.append("……");
+        if(count>Math.min(3,bytes.size()))label.append("……");
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(label);
         if(over){int start=value.length();value.append("（部分超过目标）");
             value.setSpan(new android.text.style.ForegroundColorSpan(0xffc93030),start,value.length(),33);}
@@ -5515,10 +5659,14 @@ public class MainActivity extends Activity {
                     long cap=model.suggested(i);SizePlan plan=model.plan(format,cap,i);
                     long predicted=model.video?plan.movie(plan.rate,plan.fps):model.gif?Math.round(plan.w*(double)plan.h*plan.fps*model.seconds*.39):
                         model.pdf&&model.sourceBytes>0?(model.sourceBytes<=cap?model.sourceBytes:model.pdfEstimate(plan.w,plan.h,plan.q)):
-                        model.sourceBytes>0?Math.min(model.sourceBytes,cap):estimateImage(format,plan.w,plan.h,plan.q,model.pages);
+                        model.still!=null?cap:model.sourceBytes>0?Math.min(model.sourceBytes,cap):estimateImage(format,plan.w,plan.h,plan.q,model.pages);
                     targets.add(predicted);
                 }
                 names[i]=SizePlan.LABELS[i]+"："+ratioRange(targets,sourcePlanItems);continue;
+            }
+            if(base.still!=null){
+                names[i]=SizePlan.LABELS[i]+"：约 "+SizePlan.mb(n)+"\n（"+p.w+"×"+p.h+"）";
+                continue;
             }
             names[i]=SizePlan.LABELS[i]+"："+SizePlan.mb(Math.round(n*(base.vectorOnly?1:.90)))+"～"+SizePlan.mb(n)+"\n（"+p.w+"×"+p.h+"）";
         }
@@ -5527,7 +5675,7 @@ public class MainActivity extends Activity {
         // One dialog: the size field is inserted directly below the custom option.
         RadioGroup choices=new RadioGroup(this);choices.setOrientation(RadioGroup.VERTICAL);
         choices.setPadding(dp(20),dp(4),dp(20),dp(4));
-        EditText field=numberField("大小上限（M）","",true);
+        EditText field=numberField("大小上限（M）",planTier==4?java.math.BigDecimal.valueOf(byteLimit,6).stripTrailingZeros().toPlainString():"",true);
         int[] ids=new int[names.length];
         for(int i=0;i<names.length;i++){
             RadioButton row=new RadioButton(this);ids[i]=View.generateViewId();row.setId(ids[i]);
@@ -5566,6 +5714,7 @@ public class MainActivity extends Activity {
     private void applyPlan(SizePlan base,int f,long bytes,int tier){
         SizePlan p=base.plan(f,bytes,tier);
         planTier=tier;byteLimit=bytes;activePlan=p;manualPlanOverride=false;manualPlanQuality=false;qualityUnlocked=false;
+        if(tier<4&&!planSeparate&&base.still!=null)showEstimate(bytes);else showEstimate(-1);
         planSpinner(resolutionSpinner,RESOLUTION_OPTIONS,true,ADAPT_RES);
         if(p.video||p.gif)planSpinner(fpsSpinner,FPS_OPTIONS,true,ADAPT_FPS);
         if(p.video)planSpinner(bitrateSpinner,BITRATE_OPTIONS,true,ADAPT_RATE);
@@ -5574,6 +5723,51 @@ public class MainActivity extends Activity {
         if(p.video)customBitrateEdit.setText(String.format(Locale.ROOT,"%.4f",p.rate/1e6));
         else{qualityTouched=true;qualitySeek.setProgress(p.q);}
         updateControlStates();
+    }
+    private static final class CountOnly extends OutputStream {
+        long bytes;
+        @Override public void write(int value){bytes++;}
+        @Override public void write(byte[] data,int offset,int length){bytes+=length;}
+    }
+    private StillImagePlan probeStill(SelectedItem item,int f,int w,int h,int smart,boolean batch) throws Exception {
+        StillImagePlan old=item.stillProfile;
+        if(old!=null&&old.format==f&&old.width==w&&old.height==h)return old;
+        StillImagePlan plan=new StillImagePlan(f,w,h,smart,isExactNoOp(item,f,true,false)?item.size:0);
+        long maxPixels=batch?(f==8?65000:260000):f==8?300000:f==7?780000:4000000;
+        Bitmap source=null;
+        try {
+            source=decodeBitmap(item.uri,8192,8192,Math.min(maxPixels,memorySafePixelCap()));
+            for(int i=3;i>=0;i--){
+                checkCancelled();
+                double k=Math.min(1,Math.min(source.getWidth()/(double)plan.w[3],source.getHeight()/(double)plan.h[3]));
+                int pw=Math.max(1,(int)Math.round(k*plan.w[i])),ph=Math.max(1,(int)Math.round(k*plan.h[i]));
+                Bitmap scaled=Bitmap.createScaledBitmap(source,pw,ph,true);
+                try{
+                    CountOnly sink=new CountOnly();encodeBitmap(scaled,f,plan.q[i],sink);
+                    plan.sampled[i]=pw<plan.w[i]||ph<plan.h[i];
+                    plan.measured[i]=StillImagePlan.normalize(sink.bytes,(long)pw*ph,(long)plan.w[i]*plan.h[i],f);
+                }finally{if(scaled!=source)scaled.recycle();}
+            }
+        } catch(IOException|OutOfMemoryError unavailable){
+            for(int i=0;i<4;i++)if(plan.measured[i]==0)plan.measured[i]=Math.max(1,estimateImage(f,plan.w[i],plan.h[i],plan.q[i],1));
+        } finally {if(source!=null)source.recycle();}
+        checkCancelled();plan.preferDetail();item.stillProfile=plan;return plan;
+    }
+    // Recheck only the chosen preset. A thumbnail cannot predict all compression artefacts.
+    private long refineEstimate(SelectedItem item,StillImagePlan plan,int tier,long estimate)throws CancelledException {
+        if(!plan.sampled[tier]||plan.copy[tier])return estimate;
+        int w=plan.w[tier],h=plan.h[tier];
+        if((long)w*h>Math.min(4000000L,memorySafePixelCap()))return estimate;
+        Bitmap trial=null;
+        try{
+            checkCancelled();
+            trial=decodeBitmap(item.uri,w,h,4000000L);
+            if(Math.abs(trial.getWidth()-w)>1||Math.abs(trial.getHeight()-h)>1)return estimate;
+            checkCancelled();
+            CountOnly out=new CountOnly();encodeBitmap(trial,plan.format,plan.q[tier],out);
+            return out.bytes>0?out.bytes:estimate;
+        }catch(IOException|OutOfMemoryError unavailable){return estimate;}
+        finally{if(trial!=null)trial.recycle();}
     }
     private static long estimateImage(int format,int w,int h,int quality,long pages){
         double px=(double)w*h*pages;
@@ -5876,7 +6070,7 @@ public class MainActivity extends Activity {
         planOutline.setStroke(dp(1),0xFFE2E3E8);
         planButton.setBackgroundTintList(null);
         planButton.setBackground(new android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(0x105757D9),planOutline,roundRect(Color.WHITE,8)));
+                android.content.res.ColorStateList.valueOf(0x205757D9),planOutline,roundRect(Color.WHITE,8)));
         planButton.setCompoundDrawablesRelativeWithIntrinsicBounds(0,0,R.drawable.size_plan_arrow,0);
         planButton.setCompoundDrawablePadding(dp(8));
         planButton.setTextColor(new android.content.res.ColorStateList(
@@ -5910,11 +6104,11 @@ public class MainActivity extends Activity {
         resolutionCustomRow = resolutionRow;
 
         LinearLayout.LayoutParams sizePlanParams=matchWrap();
-        sizePlanParams.topMargin=dp(4);
+        sizePlanParams.topMargin=dp(4);sizePlanParams.bottomMargin=dp(10);
         panel.addView(planButton,sizePlanParams);
 
         qualityText = text("图片质量：92", 15, PRIMARY_TEXT, false);
-        qualityText.setPadding(0, dp(16), 0, 0);
+        qualityText.setPadding(0, dp(6), 0, 0);
         panel.addView(qualityText);
         qualityGate=new FrameLayout(this){
             @Override public boolean onInterceptTouchEvent(android.view.MotionEvent e){
@@ -6406,13 +6600,10 @@ public class MainActivity extends Activity {
                 } else if(isTextSourceFormat(first.sourceFormat)||first.sourceFormat==SourceFormat.AUDIO) return;
                 else {
                     String extraKind=ExtraImageFormats.kind(this,first.uri);
-                    if(!extraKind.isEmpty()) {
-                        final String result="扩展图片："+extraKind+" → "+outputSpec(format).shortName+"；当前边界 "+bounds[0]+"×"+bounds[1]+"，保留纵横比；实际尺寸在导出时显示。";
-                        estimates.add(first.size);models.add(null);if(index==0)firstMessage=result;
-                        continue;
-                    }
                     int[] sourceSize=new int[2];
-                    sample=ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(),first.uri),(decoder,info,source)->{
+                    if(!extraKind.isEmpty()){
+                        sample=ExtraImageFormats.decode(this,first.uri,extraKind,72,72,12000,sourceSize);
+                    }else sample=ImageDecoder.decodeBitmap("file".equals(first.uri.getScheme())?ImageDecoder.createSource(new File(first.uri.getPath())):ImageDecoder.createSource(getContentResolver(),first.uri),(decoder,info,source)->{
                         sourceSize[0]=info.getSize().getWidth();sourceSize[1]=info.getSize().getHeight();decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);decoder.setTargetSize(Math.min(72,sourceSize[0]),Math.min(72,sourceSize[1]));
                     });width=sourceSize[0];height=sourceSize[1];
                     if(format==3&&first.sourceFormat!=SourceFormat.GIF){
@@ -6428,14 +6619,26 @@ public class MainActivity extends Activity {
                 if(limit>0)audio=SizePlan.audioRate(limit,seconds,audio);
                 SizePlan model=new SizePlan(format,width,height,fps,seconds,audio,art,pages);
                 boolean samePdf=format==11&&first.sourceFormat==SourceFormat.PDF;
-                boolean sameImage=isExactNoOp(first,format,true,false)||first.sourceFormat==SourceFormat.WEBP&&format==7;
-                boolean sameVideo=model.video&&first.isVideo()&&loops==1&&items.stream().allMatch(SelectedItem::isVideo);
+                boolean sameImage=isExactNoOp(first,format,true,false);
+                boolean sameVideo=model.video&&first.isVideo()&&loops==1&&(split||items.size()==1)
+                    &&firstInfo!=null&&videoCodecSpec(format).mime.equals(firstInfo.mime)&&first.window==null
+                    &&first.speed==1&&!first.reversed&&!layers&&musicUs==0&&!first.visualOr(edits).hasVisualEdits();
+                if(sample!=null&&StillImagePlan.supported(format)){
+                    int smart=(format==0||format==7)?qualityForProfile(first,analyzeImage(sample),format,(long)width*height):100;
+                    model.still=probeStill(first,format,width,height,smart,split);
+                }
                 if(samePdf||sameImage||sameVideo||format==3&&first.sourceFormat==SourceFormat.GIF&&items.size()==1&&loops==1)
                     model.sourceBytes=split?first.size:sourceBytes;
                 model.scan=pdfKind==1;model.vectorOnly=pdfKind==2;
                 if(samePdf&&first.pdfMeta!=null&&first.pdfMeta.length>4)model.photoShare=first.pdfMeta[4]/1000.0;
                 long predicted=estimateImage(format,size[0],size[1],q,pages);
-                if(sameImage&&first.size>0){
+                if(model.still!=null){
+                    if(referenceLimit>0&&!manualPlan&&tier>=0&&tier<4)predicted=split?model.suggested(tier):
+                        refineEstimate(first,model.still,tier,model.suggested(tier));
+                    else if(isExactNoOp(first,format,resolution<=1,userQuality)&&first.size>0)predicted=first.size;
+                    else if(!manualPlan&&referenceLimit>0&&model.still.original>0&&model.still.original<=referenceLimit)predicted=model.still.original;
+                    else predicted=model.still.predict(size[0],size[1],q);
+                }else if(sameImage&&first.size>0){
                     double k=size[0]*(double)size[1]/width/height;
                     predicted=Math.round(first.size*k*((format==0||format==7)&&userQuality?Math.pow(q/84.,1.4):1));
                 }
@@ -6460,10 +6663,12 @@ public class MainActivity extends Activity {
                     if(model.video)predicted=model.movie(pr>0?pr:Mp4Encoder.autoBitrate(videoCodecSpec(format).mime,pw,ph,pf),pf);
                     else if(model.gif)predicted=Math.round(pw*(double)ph*pf*seconds*.39);
                     else if(samePdf)predicted=!manualPlan&&first.size<=cap?first.size:model.pdfEstimate(pw,ph,pq);
+                    else if(model.still!=null)predicted=!manualPlan&&tier>=0&&tier<4?cap:
+                        !manualPlan&&model.still.original>0&&model.still.original<=cap?model.still.original:model.still.predict(pw,ph,pq);
                     else if(sameImage&&first.size>0)predicted=!manualPlan&&first.size<=cap?first.size:Math.round(first.size*(pw*(double)ph/width/height)*((format==0||format==7)?Math.pow(pq/84.,1.4):1));
                     else predicted=estimateImage(format,pw,ph,pq,pages);
                 }
-                if(samePdf&&limit>0&&first.size>0&&first.size<=limit&&!split&&items.size()==1)predicted=first.size;
+                if(samePdf&&!manualPlan&&limit>0&&first.size>0&&first.size<=limit&&!split&&items.size()==1)predicted=first.size;
                 if(samePdf&&model.scan)extra+=" · 黑白扫描页主要由分辨率决定体积";
                 if(samePdf&&pdfKind==3)extra+=" · 混合扫描：质量主要影响非二值图片";
                 if(samePdf&&model.vectorOnly)extra+=" · 文字/矢量内容不受图片质量影响";
@@ -6482,10 +6687,17 @@ public class MainActivity extends Activity {
                 }
                 final SizePlan resultModel=firstModel;final String result=firstMessage;final int calculatedQuality=firstQuality;
                 runOnUiThread(()->{if(!isDestroyed()&&!busy&&generation==recommendationGeneration){
+                    if(!split&&!manualPlan&&tier>=0&&tier<4&&tier==planTier&&planFormat==format&&resultModel!=null&&resultModel.still!=null){
+                        StillImagePlan curve=resultModel.still;
+                        long revised=estimates.get(0);
+                        if(curve.sampled[tier]&&revised>0&&revised!=curve.suggest(tier)){
+                            curve.measured[tier]=revised;curve.sampled[tier]=false;byteLimit=revised;
+                        }
+                    }
                     planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;planControls(format);
                     if(resolution==0&&limit==0&&qualityLocked&&!qualityTouched&&(format==0||format==7))qualitySeek.setProgress(calculatedQuality);
                     if(split&&limit>0&&!manualPlan){showAdaptiveBatch(estimates,items,models);recommendationText.setText("");}
-                    else {if(split)showBatchEstimate(estimates.subList(0,Math.min(3,estimates.size())),items.size());else showEstimate(estimates.get(0));recommendationText.setText(resolution==0?result:"");}
+                    else {if(split)showBatchEstimate(estimates,items.size());else showEstimate(estimates.get(0));recommendationText.setText(resolution==0?result:"");}
                     if(format==11&&resultModel!=null){
                         qualityHint.setText(resultModel.vectorOnly?"文字与矢量内容不受图片质量影响。":
                             resultModel.scan?"黑白扫描页主要受分辨率影响，质量通常不改变体积。":
@@ -6621,7 +6833,10 @@ public class MainActivity extends Activity {
                         & (Intent.FLAG_GRANT_READ_URI_PERMISSION
                         | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 try {
-                    getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
+                    if((takeFlags & Intent.FLAG_GRANT_WRITE_URI_PERMISSION)!=0)
+                        getContentResolver().takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    if((takeFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION)!=0)
+                        getContentResolver().takePersistableUriPermission(treeUri,Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 } catch (Exception ignored) { }
                 savePendingBatchToFolder(treeUri);
             } else {
@@ -6731,7 +6946,7 @@ public class MainActivity extends Activity {
             comicChoice=createSpinner(new String[]{"双格优先","大格优先","均分漫画"});comicChoice.setSelection(1);options.addView(comicChoice,new LinearLayout.LayoutParams(0,dp(42),1));
             bgChoice=createSpinner(new String[]{"白色背景","黑色背景","透明背景","灰色背景"});options.addView(bgChoice,new LinearLayout.LayoutParams(0,dp(42),1));root.addView(options,matchWrap());
             gapBar=sliderRow("间距",root);edgeBar=sliderRow("外边框",root);
-            buttons=horizontalRow();buttons.setPadding(0,dp(4),0,0);add=action(buttons,"＋图片",()->pick());remove=action(buttons,"删除",()->{if(valid()){photos.remove(selected).thumb.recycle();selected=Math.min(selected,photos.size()-1);refresh();}});
+            buttons=horizontalRow();buttons.setPadding(0,dp(4),0,0);add=action(buttons,"＋图片",()->pick());remove=action(buttons,"删除",()->{if(valid()){CollagePhoto removed=photos.remove(selected);removed.detail=null;selected=Math.min(selected,photos.size()-1);refresh();}});
             rotate=action(buttons,"旋转",()->{if(valid()){CollageLayout.Item p=photos.get(selected).item;p.rotation=(p.rotation+90)%360;refresh();}});root.addView(buttons,matchWrap());
             AdapterView.OnItemSelectedListener change=new AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> p){} public void onItemSelected(AdapterView<?> p,View v,int index,long id){
                 if(loading)return;cols=colsChoice.getSelectedItemPosition()+1;comic=comicChoice.getSelectedItemPosition();bg=new int[]{Color.WHITE,Color.BLACK,Color.TRANSPARENT,0xffdddddd}[Math.max(0,bgChoice.getSelectedItemPosition())];refresh();}};
@@ -6756,7 +6971,11 @@ public class MainActivity extends Activity {
                 final int failed=errors;runOnUiThread(()->{loading=false;if(closed){for(CollagePhoto p:got)p.thumb.recycle();dispose();return;}
                     for(CollagePhoto p:got){int k=photos.size();p.item.x=.2+(k%3)*.3;p.item.y=.2+(k/3%3)*.3;photos.add(p);}if(!photos.isEmpty()&&selected<0)selected=0;refresh();if(failed>0)toast(failed+"张图片读取失败");});});
         }
-        void dispose(){for(CollagePhoto p:photos)if(!p.thumb.isRecycled())p.thumb.recycle();photos.clear();}
+        void dispose(){
+            if(preview!=null)preview.removeCallbacks(preview.refine);
+            for(CollagePhoto p:photos)p.detail=null;
+            photos.clear();shownThumbs.clear();
+        }
         void refresh(){if(closed||preview==null||modeButtons[4]==null||add==null||edgeBar==null)return;
             List<CollageLayout.Item> a=new ArrayList<>();for(CollagePhoto p:photos)a.add(p.item);
             layout=CollageLayout.build(a,mode,cols,gap,edge,comic);
@@ -6765,7 +6984,7 @@ public class MainActivity extends Activity {
             save.setEnabled(!loading&&!photos.isEmpty());applyButtonStyle(save,save.isEnabled(),true);
             for(Button b:new Button[]{add,remove,rotate}){boolean enabled=!loading&&(b==add||valid());b.setEnabled(enabled);applyEditButtonStyle(b,enabled);}
             EditorIcon.Kind[] icons={EditorIcon.Kind.COLLAGE_VERTICAL,EditorIcon.Kind.COLLAGE_HORIZONTAL,EditorIcon.Kind.COLLAGE_GRID,EditorIcon.Kind.COLLAGE_FREE,EditorIcon.Kind.COLLAGE_COMIC};
-            for(int k=0;k<5;k++){Button v=modeButtons[k];v.setEnabled(!loading);int color=k==mode?PRIMARY:SECONDARY_TEXT;v.setTextColor(color);v.setBackground(roundRect(k==mode?0xffeeecff:0xfff6f6f9,9));v.setCompoundDrawables(null,new EditorIcon(icons[k],color,dp(21)),null,null);}
+            for(int k=0;k<5;k++){Button v=modeButtons[k];v.setEnabled(!loading);int color=k==mode?PRIMARY:SECONDARY_TEXT;v.setTextColor(color);v.setBackground(ripple(roundRect(k==mode?0xffeeecff:0xfff6f6f9,9),0x275757d9,9));v.setCompoundDrawables(null,new EditorIcon(icons[k],color,dp(21)),null,null);}
             colsChoice.setEnabled(!loading);comicChoice.setEnabled(!loading);bgChoice.setEnabled(!loading);gapBar.setEnabled(!loading);edgeBar.setEnabled(!loading);
             if(!shownThumbs.equals(photos)){thumbRow.removeAllViews();shownThumbs.clear();shownThumbs.addAll(photos);for(int k=0;k<photos.size();k++){final int at=k;ImageView v=new ImageView(MainActivity.this);v.setScaleType(ImageView.ScaleType.FIT_CENTER);v.setImageBitmap(photos.get(k).thumb);v.setPadding(dp(3),dp(3),dp(3),dp(3));thumbRow.addView(v,new LinearLayout.LayoutParams(dp(60),dp(54)));v.setContentDescription("第"+(k+1)+"张图片");v.setOnClickListener(t->{if(!loading){selected=at;refresh();}});
                 final CollagePhoto photo=photos.get(k);
@@ -6778,7 +6997,10 @@ public class MainActivity extends Activity {
             return layout==null?new int[]{1,1}:layout.pixels(Math.min(4.096,preferred),Math.min(28_000_000L,memorySafePixelCap()),16384);}
         void save(){if(loading||photos.isEmpty())return;
             if(!selectedItems.isEmpty()&&selectedItems.stream().anyMatch(i->!i.still()&&i.sourceFormat!=SourceFormat.GIF)){new AlertDialog.Builder(MainActivity.this).setTitle("保存拼接").setMessage("拼接图将替换当前转换列表，原文件不会改变。是否继续？").setNegativeButton("取消",null).setPositiveButton("继续",(d,w)->saveConfirmed()).show();return;}saveConfirmed();}
-        void saveConfirmed(){if(loading||photos.isEmpty())return;final int format=selectedOutputFormat();final int[] dims=dimensions();final CollageLayout l=layout;loading=true;refresh();
+        void saveConfirmed(){if(loading||photos.isEmpty())return;final int format=selectedOutputFormat();final int[] dims=dimensions();final CollageLayout l=layout;loading=true;
+            preview.removeCallbacks(preview.refine);
+            for(CollagePhoto p:photos){p.detail=null;p.requested=0;}
+            refresh();
             worker.execute(()->{File file=null;Bitmap output=null;String error=null;
                 try{file=File.createTempFile("collage_",".png",getCacheDir());output=Bitmap.createBitmap(dims[0],dims[1],Bitmap.Config.ARGB_8888);Canvas c=new Canvas(output);c.drawColor(bg);c.scale((float)(dims[0]/l.width),(float)(dims[1]/l.height));
                     for(int k=0;k<photos.size();k++){if(closed)throw new IOException("已取消");CollagePhoto p=photos.get(k);CollageLayout.Box b=l.boxes.get(k);double sc=Math.max(dims[0]/l.width,dims[1]/l.height);int cap=Math.min(8192,Math.max(1,(int)Math.ceil(Math.max(b.w,b.h)*sc*1.6/Math.min(1-p.item.left-p.item.right,1-p.item.top-p.item.bottom))));Bitmap src=decodeBitmap(p.uri,cap,cap,Math.min(20_000_000L,memorySafePixelCap()));try{paintCollage(c,src,p.item,b,mode);}finally{src.recycle();}}
@@ -6787,7 +7009,7 @@ public class MainActivity extends Activity {
                 final File result=file;final String why=error;runOnUiThread(()->{loading=false;if(closed){if(result!=null)result.delete();dispose();return;}if(result==null){refresh();toast("拼接失败："+why);return;}
                     collageFiles.add(result);selectedItems.clear();selectedItems.add(new SelectedItem(Uri.fromFile(result),"拼接_"+System.currentTimeMillis()+".png","image/png",result.length(),SourceFormat.PNG));
                     animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;backgroundMusic=null;musicClips=Collections.emptyList();musicDurationUs=0;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;musicLoop=true;musicStartSeconds=0;
-                    clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();if(isOutputFormatCompatible(format))setSelectedOutputFormat(format);else setSelectedOutputFormat(1);resolutionSpinner.setSelection(1);dialog.dismiss();toast("拼接已保存到转换列表，可继续设置格式和导出");});});
+                    clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();if(bg==Color.TRANSPARENT&&format!=7&&format!=8&&format!=29&&format!=30&&format!=34||!isOutputFormatCompatible(format))setSelectedOutputFormat(1);else setSelectedOutputFormat(format);resolutionSpinner.setSelection(1);dialog.dismiss();toast("拼接已保存到转换列表，可继续设置格式和导出");});});
         }
         final class ThumbStrip extends LinearLayout {
             int slot=-1;final Paint marker=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -6812,7 +7034,59 @@ public class MainActivity extends Activity {
             android.view.VelocityTracker velocity;
             final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
             final Runnable hold=()->{if(loading||multi||moved||started<0||started>=photos.size())return;dragging=true;selected=started;geometry();CollageLayout.Box b=layout.boxes.get(started);grabX=ox+(float)(b.x+b.w/2)*scale-downX;grabY=oy+(float)(b.y+b.h/2)*scale-downY;liftAt=android.os.SystemClock.uptimeMillis();refresh();performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);updateSlot();postInvalidateOnAnimation();};
-            CollageView(){super(MainActivity.this);setBackgroundColor(0xffe1e1e5);}
+            final Paint checks=new Paint();
+            boolean decoding;
+            final Runnable refine=this::refineVisible;
+            CollageView(){
+                super(MainActivity.this);setBackgroundColor(0xffe1e1e5);
+                int side=Math.max(2,dp(9));
+                Bitmap tile=Bitmap.createBitmap(side*2,side*2,Bitmap.Config.ARGB_8888);
+                Canvas t=new Canvas(tile);t.drawColor(Color.WHITE);
+                Paint ink=new Paint();ink.setColor(0xffaaaaaa);
+                t.drawRect(0,0,side,side,ink);t.drawRect(side,side,side*2,side*2,ink);
+                checks.setShader(new android.graphics.BitmapShader(tile,android.graphics.Shader.TileMode.REPEAT,android.graphics.Shader.TileMode.REPEAT));
+            }
+            boolean visible(CollageLayout.Box b){
+                return ox+(b.x+b.w)*scale>0&&oy+(b.y+b.h)*scale>0&&ox+b.x*scale<getWidth()&&oy+b.y*scale<getHeight();
+            }
+            // One decode at a time. Only retain visible detail, sharing a fixed pixel budget.
+            void refineVisible(){
+                if(closed||loading||decoding||layout==null||dragging||multi||getWidth()<=0)return;
+                geometry();int count=0;
+                for(int i=0;i<photos.size();i++){
+                    CollagePhoto photo=photos.get(i);
+                    if(!visible(layout.boxes.get(i))){photo.detail=null;photo.requested=0;}else count++;
+                }
+                if(count==0)return;
+                long budget=Math.min(6000000L,Runtime.getRuntime().maxMemory()/56L);
+                long pixels=Math.max(1,Math.min(4200000L,budget/count));
+                CollagePhoto next=null;int desired=0;
+                for(int i=0;i<photos.size();i++){
+                    CollagePhoto photo=photos.get(i);CollageLayout.Box b=layout.boxes.get(i);
+                    if(photo.failed||!visible(b))continue;
+                    int edge=CollageLayout.previewEdge(photo.item,b,scale,pixels,mode);
+                    if(photo.detail!=null&&((long)photo.detail.getWidth()*photo.detail.getHeight()>pixels*1.15||photo.requested>edge*2)){
+                        photo.detail=null;photo.requested=0;
+                    }
+                    if(edge<=256||photo.requested>=edge*.94)continue;
+                    if(next==null||i==selected){next=photo;desired=edge;}
+                }
+                if(next==null||closed)return;
+                decoding=true;final CollagePhoto target=next;final int cap=desired;
+                worker.execute(()->{
+                    Bitmap decoded=null;
+                    try{if(!closed)decoded=decodeBitmap(target.uri,cap,cap,pixels);}
+                    catch(IOException|RuntimeException|OutOfMemoryError ignored){}
+                    final Bitmap result=decoded;
+                    runOnUiThread(()->{
+                        decoding=false;
+                        if(closed||loading||!photos.contains(target)){if(result!=null)result.recycle();if(!closed&&!loading)invalidate();return;}
+                        if(result==null)target.failed=true;
+                        else{target.detail=result;target.requested=cap;}
+                        invalidate();
+                    });
+                });
+            }
             void resetViewport(){scroller.forceFinished(true);zoomFactor=1;panX=panY=0;invalidate();}
             float fit(){return layout==null?0:(float)Math.min(Math.max(1,getWidth()-dp(12))/layout.width,Math.max(1,getHeight()-dp(12))/layout.height);}
             float maxPanX(){return Math.max(0,((float)layout.width*scale-getWidth())/2+dp(6));}
@@ -6822,11 +7096,15 @@ public class MainActivity extends Activity {
             void zoomCanvas(float by,float fx,float fy,float oldFx,float oldFy){geometry();float a=(oldFx-ox)/scale,b=(oldFy-oy)/scale;float readable=(float)(Math.max(1,getWidth()-dp(12))/(layout.width*fit()));float maxZoom=Math.max(12,Math.min(128,readable));zoomFactor=Math.max(1,Math.min(maxZoom,zoomFactor*by));float ns=fit()*zoomFactor;panX=fx-a*ns-(getWidth()-(float)layout.width*ns)/2;panY=fy-b*ns-(getHeight()-(float)layout.height*ns)/2;geometry();invalidate();}
             float lastFocusX,lastFocusY;
             @Override protected void onDraw(Canvas c){super.onDraw(c);if(layout==null||photos.isEmpty())return;geometry();if(scale<=0)return;
-                c.save();c.translate(ox,oy);c.scale(scale,scale);c.clipRect(0,0,(float)layout.width,(float)layout.height);p.setStyle(Paint.Style.FILL);p.setColor(bg==Color.TRANSPARENT?0xffcccccc:bg);c.drawRect(0,0,(float)layout.width,(float)layout.height,p);
+                removeCallbacks(refine);
+                if(!loading&&!closed&&!decoding&&!multi&&!dragging)postDelayed(refine,panning?105:24);
+                if(bg==Color.TRANSPARENT)c.drawRect(ox,oy,ox+(float)layout.width*scale,oy+(float)layout.height*scale,checks);
+                c.save();c.translate(ox,oy);c.scale(scale,scale);c.clipRect(0,0,(float)layout.width,(float)layout.height);
+                p.setStyle(Paint.Style.FILL);if(bg!=Color.TRANSPARENT){p.setColor(bg);c.drawRect(0,0,(float)layout.width,(float)layout.height,p);}
                 boolean floating=dragging&&!multi&&started>=0&&started<photos.size()&&mode!=CollageLayout.FREE;
-                for(int i=0;i<photos.size();i++){CollageLayout.Box b=layout.boxes.get(i);if(ox+(b.x+b.w)*scale<0||oy+(b.y+b.h)*scale<0||ox+b.x*scale>getWidth()||oy+b.y*scale>getHeight())continue;if(floating&&i==started){p.setColor(0xffbdbdc8);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)(b.y+b.h),p);}else paintCollage(c,photos.get(i).thumb,photos.get(i).item,b,mode);}
+                for(int i=0;i<photos.size();i++){CollageLayout.Box b=layout.boxes.get(i);if(ox+(b.x+b.w)*scale<0||oy+(b.y+b.h)*scale<0||ox+b.x*scale>getWidth()||oy+b.y*scale>getHeight())continue;if(floating&&i==started){p.setColor(0xffbdbdc8);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)(b.y+b.h),p);}else paintCollage(c,photos.get(i).display(),photos.get(i).item,b,mode);}
                 if(valid()&&!floating){CollageLayout.Box b=layout.boxes.get(selected);p.setColor(0xff7868ef);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(dp(2)/scale);c.drawRect((float)b.x,(float)b.y,(float)(b.x+b.w),(float)(b.y+b.h),p);p.setStyle(Paint.Style.FILL);}c.restore();
-                if(floating){CollageLayout.Box b=layout.boxes.get(started);float t=Math.min(1,(android.os.SystemClock.uptimeMillis()-liftAt)/120f);float z=1+.07f*t;float cx=lastX+grabX,cy=lastY+grabY-dp(7)*t;float w=(float)b.w*scale*z,h=(float)b.h*scale*z;p.setColor(0x33000000);c.drawRoundRect(cx-w/2+dp(2),cy-h/2+dp(3),cx+w/2+dp(2),cy+h/2+dp(3),dp(3),dp(3),p);c.save();c.translate(cx-w/2,cy-h/2);c.scale(scale*z,scale*z);paintCollage(c,photos.get(started).thumb,photos.get(started).item,new CollageLayout.Box(0,0,b.w,b.h),mode);c.restore();
+                if(floating){CollageLayout.Box b=layout.boxes.get(started);float t=Math.min(1,(android.os.SystemClock.uptimeMillis()-liftAt)/120f);float z=1+.07f*t;float cx=lastX+grabX,cy=lastY+grabY-dp(7)*t;float w=(float)b.w*scale*z,h=(float)b.h*scale*z;p.setColor(0x33000000);c.drawRoundRect(cx-w/2+dp(2),cy-h/2+dp(3),cx+w/2+dp(2),cy+h/2+dp(3),dp(3),dp(3),p);c.save();c.translate(cx-w/2,cy-h/2);c.scale(scale*z,scale*z);paintCollage(c,photos.get(started).display(),photos.get(started).item,new CollageLayout.Box(0,0,b.w,b.h),mode);c.restore();
                     if(slot>=0){double[] l=layout.insertionLine(mode,slot);p.setColor(0xff7868ef);p.setStrokeWidth(dp(3));p.setStrokeCap(Paint.Cap.ROUND);float x1=ox+(float)l[0]*scale,y1=oy+(float)l[1]*scale,x2=ox+(float)l[2]*scale,y2=oy+(float)l[3]*scale;c.drawLine(x1,y1,x2,y2,p);c.drawCircle(x1,y1,dp(3),p);c.drawCircle(x2,y2,dp(3),p);}
                     if(t<1)postInvalidateOnAnimation();
                     if(zoomFactor>1){float oldX=panX,oldY=panY;float edge=dp(30);if(lastX<edge)panX+=dp(5)*Math.min(1,1-lastX/edge);else if(lastX>getWidth()-edge)panX-=dp(5)*Math.min(1,1-(getWidth()-lastX)/edge);if(lastY<edge)panY+=dp(5)*Math.min(1,1-lastY/edge);else if(lastY>getHeight()-edge)panY-=dp(5)*Math.min(1,1-(getHeight()-lastY)/edge);geometry();if(oldX!=panX||oldY!=panY){updateSlot();postInvalidateOnAnimation();}}
@@ -6851,9 +7129,14 @@ public class MainActivity extends Activity {
             @Override public boolean performClick(){super.performClick();return true;}
         }
     }
-    private static final class CollagePhoto {final Uri uri;final Bitmap thumb;final CollageLayout.Item item;CollagePhoto(Uri u,Bitmap t,int w,int h){uri=u;thumb=t;item=new CollageLayout.Item(w,h);}}
+    private static final class CollagePhoto {Bitmap detail;int requested;boolean failed;Bitmap display(){return detail!=null?detail:thumb;}final Uri uri;final Bitmap thumb;final CollageLayout.Item item;CollagePhoto(Uri u,Bitmap t,int w,int h){uri=u;thumb=t;item=new CollageLayout.Item(w,h);}}
     private CollagePhoto readCollagePhoto(Uri uri)throws IOException{
-        if(!ExtraImageFormats.kind(this,uri).isEmpty()){Bitmap src=decodeBitmap(uri,4096,4096,Math.min(8_000_000L,memorySafePixelCap()));int w=src.getWidth(),h=src.getHeight();double scale=Math.min(1,256.0/Math.max(w,h));Bitmap t=Bitmap.createScaledBitmap(src,Math.max(1,(int)(w*scale)),Math.max(1,(int)(h*scale)),true);if(src!=t)src.recycle();return new CollagePhoto(uri,t,w,h);}
+        String extraKind=ExtraImageFormats.kind(this,uri);
+        if(!extraKind.isEmpty()){
+            int[] original=new int[2];
+            Bitmap tiny=ExtraImageFormats.decode(this,uri,extraKind,256,256,131072,original);
+            return new CollagePhoto(uri,tiny,original[0],original[1]);
+        }
         final int[] size={1,1};Bitmap t=ImageDecoder.decodeBitmap(("file".equals(uri.getScheme())?ImageDecoder.createSource(new File(uri.getPath())):ImageDecoder.createSource(getContentResolver(),uri)),(decoder,info,src)->{size[0]=info.getSize().getWidth();size[1]=info.getSize().getHeight();decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);double s=Math.min(1,256.0/Math.max(size[0],size[1]));decoder.setTargetSize(Math.max(1,(int)(size[0]*s)),Math.max(1,(int)(size[1]*s)));});return new CollagePhoto(uri,t,size[0],size[1]);
     }
     private static void paintCollage(Canvas c,Bitmap src,CollageLayout.Item item,CollageLayout.Box b,int mode){
@@ -7099,7 +7382,7 @@ public class MainActivity extends Activity {
             b.setText(label);b.setSingleLine(true);b.setAllCaps(false);
             b.setGravity(Gravity.CENTER);b.setPadding(0,0,0,0);
             b.setTextColor(primary?0xFF201C44:ink);
-            b.setTypeface(android.graphics.Typeface.create("sans-serif",primary?1:0));
+            b.setTypeface(android.graphics.Typeface.create("sans-serif",primary?android.graphics.Typeface.BOLD:android.graphics.Typeface.NORMAL));
             b.setBackground(touch(primary?accent:Color.TRANSPARENT,12));
             b.setAutoSizeTextTypeUniformWithConfiguration(10,primary?15:13,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             bind(b,action);return b;
@@ -7237,6 +7520,13 @@ public class MainActivity extends Activity {
             ((ScrollView)inspector.getChildAt(0)).scrollTo(0,0);
             inspector.setVisibility(panel<0?View.GONE:View.VISIBLE);
             sizeEditor();
+        }
+        void backOneLevel(){
+            if(editingInset)finishInset(false);
+            else if(choosingCover)finishCover(false,null);
+            else if(expanded)expand();
+            else if(panel>=0)showPanel(-1);
+            else dialog.cancel();
         }
         void sizeEditor(){
             if(closed||dialog==null||dialog.getWindow()==null)return;
@@ -7472,7 +7762,7 @@ public class MainActivity extends Activity {
             FrameLayout transport=new FrameLayout(MainActivity.this);
             transport.setBackgroundColor(0xFF111114);
             clock.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
-            clock.setTypeface(android.graphics.Typeface.create("sans-serif-medium",0));
+            clock.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
             clock.setSingleLine(true);clock.setPadding(dp(12),0,0,0);
             clock.setAutoSizeTextTypeUniformWithConfiguration(8,11,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             transport.addView(clock,new FrameLayout.LayoutParams(-2,-1,Gravity.START));
@@ -7513,17 +7803,24 @@ public class MainActivity extends Activity {
             controls.addView(footer,matchWrap());
             setupCover();setupInsetBar();
 
-            dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Dialog_NoActionBar){
-                @Override public void onBackPressed(){
-                    if(editingInset)finishInset(false);else if(choosingCover)finishCover(false,null);else if(expanded)expand();else if(panel>=0)showPanel(-1);else super.onBackPressed();
-                }
-            };
+            dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Dialog_NoActionBar);
+            if(Build.VERSION.SDK_INT<33)dialog.setOnKeyListener((d,key,e)->{
+                if(key!=android.view.KeyEvent.KEYCODE_BACK)return false;
+                if(e.getAction()==android.view.KeyEvent.ACTION_UP&&!e.isCanceled())backOneLevel();
+                return true;
+            });
             dialog.setContentView(body);
             dialog.setCanceledOnTouchOutside(false);
             dialog.setOnDismissListener(d->close());
             if(dialog.getWindow()!=null)dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             activeEditorDialog=dialog;
             dialog.show();sizeEditor();
+            if(Build.VERSION.SDK_INT>=33){
+                android.window.OnBackInvokedCallback back=this::backOneLevel;
+                android.window.OnBackInvokedDispatcher dispatcher=dialog.getOnBackInvokedDispatcher();
+                dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,back);
+                dialog.setOnDismissListener(d->{dispatcher.unregisterOnBackInvokedCallback(back);close();});
+            }
             pauseEditorPreview=()->{timeline.cancelGesture();pause();if(stopTransitionPreview!=null)stopTransitionPreview.run();player.suspendPreview();insetLayer.suspend();};
             refreshEditorAudio=()->{audio();if(index>=0)showPosition(cursor());};
             player.setOnCompletionListener(p->{
@@ -9283,11 +9580,11 @@ public class MainActivity extends Activity {
                 }
                 if(each&&limit>0&&!editedPlan){
                     SizePlan model=new SizePlan(f,raw[0],raw[1],freq,seconds,audio,cover==null?0:cover.length,1);
-                    if(first.isVideo()&&!gif&&count==1)model.sourceBytes=first.size;
+                    if(first.isVideo()&&!gif&&count==1&&f==planFormat&&sourcePlan!=null&&sourcePlan.sourceBytes>0)model.sourceBytes=first.size;
                     limit=targetFor(model,limit,planTier);SizePlan per=model.plan(f,limit,planTier<0?4:planTier);
                     bytes=gif?Math.round(per.w*(double)per.h*per.fps*seconds*.39):per.movie(per.rate,per.fps);
                 }
-                predictions.add(bytes);over|=limit>0&&bytes>limit;
+                predictions.add(bytes);over|=ManualParameterPolicy.warn(planTier,limit,bytes);
                 }
                 StringBuilder label=new StringBuilder();
                 for(int i=0;i<Math.min(3,predictions.size());i++){if(i>0)label.append("、");long n=predictions.get(i);label.append(n<0?"—":SizePlan.mb(n));}
@@ -9485,7 +9782,7 @@ public class MainActivity extends Activity {
                         finishCancelledUi();
                         return;
                     }
-                    if(smallResult)toast("部分结果低于目标的 90%，已保留较小文件");
+                    if(smallResult&&activeTier==4)toast("部分结果低于目标的 90%，已保留较小文件");
                     if(completedSingle!=null)sizeEstimate.setText("实际 "+SizePlan.mb(completedSingle.file.length()));
                     else if(completedBatch!=null){StringBuilder actual=new StringBuilder("实际 ");
                         for(int i=0;i<Math.min(3,files.size());i++){if(i>0)actual.append("、");actual.append(SizePlan.mb(files.get(i).file.length()));}
@@ -9542,7 +9839,7 @@ public class MainActivity extends Activity {
                                     int bitrate,int loops,int repeats,int reverse,byte[] artwork)throws Exception{
         SelectedItem first=items.get(0);
         boolean preserve=keepOriginalTier&&items.size()==1&&first.size>0&&first.size<=activeLimit&&
-                (isExactNoOp(first,f,true,false)||f==11&&first.sourceFormat==SourceFormat.PDF||f==7&&first.sourceFormat==SourceFormat.WEBP)&&
+                (isExactNoOp(first,f,true,false)||f==11&&first.sourceFormat==SourceFormat.PDF )&&
                 runningSettings.resolutionPosition==7&&(f==1||quality==94);
         if(f==ORIGINAL||preserve||isStaticOutputFormat(f)&&isExactNoOp(first,f,runningSettings.resolutionPosition<=1,touched)){
             String ext=lockedFileSuffix(first.name).replaceAll("[^A-Za-z0-9.]","");
@@ -9599,7 +9896,7 @@ public class MainActivity extends Activity {
             if(!zip)return original;
             ConversionResult packed=zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(original.file,original.mime,original.fileName)),
                 safeBaseName(original.fileName)+".zip");
-            if(packed.file.length()<=SizePlan.ceiling(limit))return packed;
+            if(packed.file.length()<=(activeTier==4?limit:SizePlan.ceiling(limit)))return packed;
             packed.file.delete();
         }
         if(video&&keepOriginalTier&&items.size()==1&&only.isVideo()&&loops==1&&only.size>0&&only.size<=limit&&
@@ -9614,10 +9911,16 @@ public class MainActivity extends Activity {
                 if(!zip)return original;
                 ConversionResult packed=zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(original.file,original.mime,original.fileName)),
                     safeBaseName(original.fileName)+".zip");
-                if(packed.file.length()<=SizePlan.ceiling(limit))return packed;
+                if(packed.file.length()<=(activeTier==4?limit:SizePlan.ceiling(limit)))return packed;
                 packed.file.delete();
             }
         }
+        // A preset predicts the selected encoder's output. Do not shrink a clear image
+        // simply because the actual compressed size differs from a sampled estimate.
+        if(StillImagePlan.supported(f)&&activeTier>=0&&activeTier<4)limit=0;
+        final boolean customImage=activeTier==4&&StillImagePlan.supported(f)&&limit>0;
+        double upperScale=Double.POSITIVE_INFINITY,lowerScale=0;
+        int probeW=0,probeH=0;
         boolean document=f==11&&only.sourceFormat==SourceFormat.PDF;
         boolean scan=document&&items.get(0).pdfMeta!=null&&items.get(0).pdfMeta[3]==1;
         try{
@@ -9639,22 +9942,50 @@ public class MainActivity extends Activity {
             }
             long last=0;int upper=0,lower=0;
             int lowEdge=0,highEdge=0,lowQ=0,highQ=0;
-            for(int pass=0;pass<(limit<=0?1:video?3:5);pass++){
+            for(int pass=0;pass<(limit<=0?1:video?3:customImage?8:5);pass++){
                 checkCancelled();
                 if(pass>0)updateProgress(0,"校准体积 · 第 "+(pass+1)+" 次");
                 ConversionResult result=render(items,f,quality,touched,fps,bitrate,loops,repeats,reverse,artwork);
                 if(zip)result=zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(result.file,result.mime,result.fileName)),
                         safeBaseName(result.fileName)+".zip");
                 long actual=result.file.length();
-                if(limit==0||activeManualPlan&&actual<=limit||SizePlan.near(actual,limit)||document&&items.size()==1&&!zip&&actual<=limit&&actual==only.size){
+                if(limit==0||activeTier==4&&actual<=limit&&(!customImage||activeManualPlan||actual>=limit*.92)||activeTier!=4&&SizePlan.near(actual,limit)||document&&items.size()==1&&!zip&&actual<=limit&&actual==only.size){
                     if(best!=null)best.file.delete();
                     best=null;return result;
                 }
-                boolean over=actual>SizePlan.ceiling(limit);
+                boolean over=actual>(activeTier==4?limit:SizePlan.ceiling(limit));
                 if(!over&&(best==null||actual>best.file.length())){
                     if(best!=null)best.file.delete();best=result;
                 }else result.file.delete();
                 if(actual==last&&!document)break;last=actual;
+                if(customImage){
+                    if(pass==0){
+                        int[] bounds=selectedBounds(0,0,false);
+                        StillImagePlan profile=only.stillProfile;
+                        if(profile!=null&&profile.format==f)bounds=fitSize(profile.width,profile.height,bounds[0],bounds[1],true);
+                        probeW=Math.max(1,bounds[0]);probeH=Math.max(1,bounds[1]);
+                    }
+                    if(!over&&only.stillProfile!=null&&probeW>=only.stillProfile.width-1&&probeH>=only.stillProfile.height-1){
+                        if((f==0||f==7)&&quality<96&&pass<5){
+                            quality=Math.min(96,quality+Math.max(1,(int)Math.round(Math.log((double)limit/actual)*12)));
+                            touched=true;continue;
+                        }
+                        break;
+                    }
+                    if(over&&(f==0||f==7)&&quality>76&&pass<2&&actual<limit*1.55){
+                        quality=Math.max(75,quality-5);touched=true;continue;
+                    }
+                    int edge=Math.max(probeW,probeH);
+                    if(over)upperScale=edge;else lowerScale=edge;
+                    double candidate=edge*Math.pow(.965*limit/actual,.56);
+                    if(lowerScale>0&&Double.isFinite(upperScale))candidate=Math.max(lowerScale+.18*(upperScale-lowerScale),Math.min(upperScale-.16*(upperScale-lowerScale),candidate));
+                    double k=candidate/edge;
+                    int nw=clamp((int)Math.round(probeW*k),16,8192),nh=clamp((int)Math.round(probeH*k),16,8192);
+                    if(nw==probeW&&nh==probeH)break;
+                    probeW=nw;probeH=nh;
+                    runningSettings=new ConversionSettings(7,nw,nh,initial.edits,initial.gifLoopCount,false);
+                    continue;
+                }
                 if(video){
                     if(over)upper=bitrate;else lower=bitrate;
                     int next=SizePlan.nextRate(bitrate,actual,limit,duration,audio,artwork==null?0:artwork.length);
@@ -9690,7 +10021,7 @@ public class MainActivity extends Activity {
             }
             if(best==null&&document)throw new IOException("未能在保留页面内容的前提下压到 "+SizePlan.mb(limit)+"，请提高目标大小");
             if(best==null)throw new IOException("无法压到 "+SizePlan.mb(limit)+" 以内，请提高目标大小或降低分辨率");
-            smallResult=true;ConversionResult smaller=best;best=null;return smaller;
+            smallResult=best.file.length()<limit*.9&&!customImage;ConversionResult smaller=best;best=null;return smaller;
         }finally{runningSettings=initial;if(best!=null)best.file.delete();}
     }
     private int batchCount;
@@ -9729,7 +10060,8 @@ public class MainActivity extends Activity {
                     int perQuality=quality,perFps=fps,perRate=bitrate;
                     if(split&&activeReferenceLimit>0){
                         SizePlan profile=null;
-                        for(int j=0;j<activeModelItems.size()&&j<activeModels.size();j++)if(activeModelItems.get(j).uri.equals(item.uri)){profile=activeModels.get(j);break;}
+                        if(i<activeModelItems.size()&&i<activeModels.size()&&activeModelItems.get(i)==item)profile=activeModels.get(i);
+                        else for(int j=0;j<activeModelItems.size()&&j<activeModels.size();j++)if(activeModelItems.get(j)==item||activeModelItems.get(j).origin==item.origin){profile=activeModels.get(j);break;}
                         if(profile!=null){
                             long cap=targetFor(profile,activeReferenceLimit,activeTier);
                             activeLimit=ManualParameterPolicy.limit(cap,activeTier,activeManualPlan);
@@ -11027,17 +11359,19 @@ public class MainActivity extends Activity {
             return requestedQuality;
         }
 
+        if(item!=null&&item.stillProfile!=null&&item.stillProfile.format==format)return item.stillProfile.smart;
         ImageProfile profile = analyzeImage(bitmap);
         return qualityForProfile(item, profile, format, (long)bitmap.getWidth()*bitmap.getHeight());
     }
 
     private int qualityForProfile(SelectedItem item,ImageProfile profile,int format,long pixelCount) {
-        int quality = format == 0 ? 86 : 80;
+        int quality = format == 0 ? 88 : 83;
         if (profile.edgeStrength >= 30) quality += 7;
         else if (profile.edgeStrength >= 18) quality += 5;
         else if (profile.edgeStrength >= 10) quality += 3;
         else if (profile.edgeStrength >= 5) quality += 1;
         if (profile.contrast >= 70) quality += 1;
+        if(profile.textEdges)quality=Math.max(quality,format==0?94:91);
 
         if (item != null && item.size > 0
                 && (item.sourceFormat == SourceFormat.JPEG
@@ -11049,7 +11383,7 @@ public class MainActivity extends Activity {
             else if (compressedBytesPerPixel < 0.12) quality -= 1;
         }
 
-        return format == 0 ? clamp(quality, 84, 95) : clamp(quality, 78, 92);
+        return format == 0 ? clamp(quality, 86, 96) : clamp(quality, 81, 94);
     }
 
     private ImageProfile analyzeImage(Bitmap bitmap) throws CancelledException {
@@ -11070,6 +11404,7 @@ public class MainActivity extends Activity {
 
         long lumaSum = 0;
         long lumaSquaredSum = 0;
+        int flat=0,sharp=0;
         long edgeSum = 0;
         long edgeCount = 0;
         int previousRowOffset = -1;
@@ -11084,7 +11419,9 @@ public class MainActivity extends Activity {
                 lumaSum += luma;
                 lumaSquaredSum += (long) luma * luma;
                 if (previousLuma >= 0) {
-                    edgeSum += Math.abs(luma - previousLuma);
+                    int diff=Math.abs(luma-previousLuma);
+                    if(diff<=3)flat++;else if(diff>=70)sharp++;
+                    edgeSum += diff;
                     edgeCount++;
                 }
                 if (previousRowOffset >= 0) {
@@ -11092,7 +11429,9 @@ public class MainActivity extends Activity {
                     int aboveLuma = (77 * ((above >>> 16) & 0xFF)
                             + 150 * ((above >>> 8) & 0xFF)
                             + 29 * (above & 0xFF)) >>> 8;
-                    edgeSum += Math.abs(luma - aboveLuma);
+                    int diff=Math.abs(luma-aboveLuma);
+                    if(diff<=3)flat++;else if(diff>=70)sharp++;
+                    edgeSum += diff;
                     edgeCount++;
                 }
                 previousLuma = luma;
@@ -11104,7 +11443,7 @@ public class MainActivity extends Activity {
         double variance = Math.max(0, lumaSquaredSum / count - mean * mean);
         return new ImageProfile(
                 edgeSum / (double) Math.max(1, edgeCount),
-                Math.sqrt(variance));
+                Math.sqrt(variance),flat>edgeCount*.48&&sharp>edgeCount*.012);
     }
 
     private boolean isSmartResolution() {
@@ -11696,6 +12035,13 @@ public class MainActivity extends Activity {
 
     private void updateSelectionUi() {
         if (selectionSummary == null) return;
+        if(!busy&&selectedItems.stream().noneMatch(row->row.parts!=null))collageFiles.removeIf(file->{
+            Uri u=Uri.fromFile(file);
+            if(selectedItems.stream().anyMatch(item->item.uri.equals(u)))return false;
+            thumbnailCache.remove(u.toString());return file.delete()||!file.exists();
+        });
+        // A plan captures the current selection. Never export a new file using the previous first item's settings.
+        if(byteLimit>0&&isStaticOutputFormat(planFormat)&&!sourcePlanItems.equals(selectedItems))clearSizePlan();
         if(selectedItems.isEmpty()){clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
         int images = 0;
         int videos = 0;
@@ -11725,7 +12071,8 @@ public class MainActivity extends Activity {
         }
         clearButton.setEnabled(!busy && !selectedItems.isEmpty());
         applyButtonStyle(clearButton, clearButton.isEnabled(), false);
-        sourcePlan=null;sourcePlans=new ArrayList<>();sourcePlanItems=new ArrayList<>();refreshOutputFormatOptions();
+        if(!sourcePlanItems.equals(selectedItems)){showEstimate(-1);sourcePlan=null;sourcePlans=new ArrayList<>();sourcePlanItems=new ArrayList<>();}
+        refreshOutputFormatOptions();
         updateControlStates();
     }
 
@@ -12195,12 +12542,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    private android.graphics.drawable.Drawable ripple(GradientDrawable shape,int color,int radius){
+        return new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(color),shape,roundRect(Color.WHITE,radius));
+    }
     private void applyButtonStyle(Button button, boolean enabled, boolean primary) {
         button.setTextColor(0xFFFFFFFF);
         int color;
         if (!enabled) color = DISABLED;
         else color = primary ? PRIMARY : 0xFF777A88;
-        button.setBackground(roundRect(color, 14));
+        button.setBackground(ripple(roundRect(color, 14),0x30ffffff,14));
         button.setAlpha(1f);
     }
 
@@ -12208,7 +12558,7 @@ public class MainActivity extends Activity {
     private void applyEditButtonStyle(Button button, boolean enabled) {
         GradientDrawable background = roundRect(enabled ? 0xFFF0EFFF : 0xFFF0F1F5, 14);
         background.setStroke(dp(1), enabled ? PRIMARY : 0xFFD3D5DD);
-        button.setBackground(background);
+        button.setBackground(ripple(background,0x245757d9,14));
         button.setTextColor(enabled ? PRIMARY : 0xFF8A8C96);
         button.setAlpha(1f);
     }
@@ -12494,7 +12844,7 @@ public class MainActivity extends Activity {
         view.setText(content);
         view.setTextSize(size);
         view.setTextColor(color);
-        if (bold) view.setTypeface(null, 1);
+        if (bold) view.setTypeface(null, android.graphics.Typeface.BOLD);
         return view;
     }
 
@@ -12625,7 +12975,7 @@ public class MainActivity extends Activity {
         button.setText(label);
         button.setAllCaps(false);
         button.setTextSize(16);
-        button.setTypeface(null, 1);
+        button.setTypeface(null, android.graphics.Typeface.BOLD);
         button.setMinHeight(dp(52));
         applyButtonStyle(button, true, primary);
         return button;
@@ -12816,7 +13166,7 @@ public class MainActivity extends Activity {
             renameEdit.setSingleLine(true);
             renameEdit.setTextSize(14);
             renameEdit.setTextColor(PRIMARY_TEXT);
-            renameEdit.setTypeface(null, 1);
+            renameEdit.setTypeface(null, android.graphics.Typeface.BOLD);
             renameEdit.setPadding(0, 0, 0, 0);
             renameEdit.setBackgroundColor(Color.TRANSPARENT);
             renameEdit.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
@@ -13098,6 +13448,7 @@ public class MainActivity extends Activity {
         AnimationEdits visual;
         AnimationEdits visualOr(AnimationEdits fallback){return visual==null?fallback:visual;}
         volatile int[] pdfMeta;
+        volatile StillImagePlan stillProfile;
         Object origin=new Object(),clipKey=new Object();
         List<SelectedItem> parts;
         boolean reversed;
@@ -13177,7 +13528,9 @@ public class MainActivity extends Activity {
         final double edgeStrength;
         final double contrast;
 
-        ImageProfile(double edgeStrength, double contrast) {
+        final boolean textEdges;
+        ImageProfile(double edgeStrength,double contrast,boolean textEdges) {
+            this.textEdges=textEdges;
             this.edgeStrength = edgeStrength;
             this.contrast = contrast;
         }
@@ -14470,7 +14823,7 @@ final class SubtitleKit {
         long hours = totalSeconds / 3600;
         long minutes = (totalSeconds % 3600) / 60;
         long seconds = totalSeconds % 60;
-        return String.format("%02d:%02d:%02d%c%03d",
+        return String.format(java.util.Locale.ROOT,"%02d:%02d:%02d%c%03d",
                 hours, minutes, seconds, comma ? ',' : '.', millis);
     }
 
@@ -16165,6 +16518,18 @@ public final class TextConverter {
                 .replace("'", "&#39;");
     }
 
+    // Android 9–13 do not have Matcher.replaceAll(Function) or the StringBuilder
+    // overloads. Append literal replacement text, including dollar signs in URLs.
+    private static String mapInline(Pattern pattern,String source,java.util.function.Function<Matcher,String> render){
+        Matcher matcher=pattern.matcher(source);
+        StringBuilder out=new StringBuilder(source.length());
+        int offset=0;
+        while(matcher.find()){
+            out.append(source,offset,matcher.start()).append(render.apply(matcher));
+            offset=matcher.end();
+        }
+        return out.append(source,offset,source.length()).toString();
+    }
     private static String renderInlineHtml(String text) {
         if (text == null || text.isEmpty()) return "";
         List<String> fragments = new ArrayList<>();
@@ -16174,7 +16539,7 @@ public final class TextConverter {
         s = protectAutolinks(s, fragments, fragmentTypes);
         s = escapeHtml(s);
         // Images first; the generated tag is protected so emphasis cannot corrupt the URL.
-        s = IMAGE.matcher(s).replaceAll(match -> {
+        s = mapInline(IMAGE,s,match -> {
             String alt = match.group(1);
             String url = match.group(2);
             if (url != null && url.startsWith("&lt;") && url.endsWith("&gt;")) {
@@ -16189,7 +16554,7 @@ public final class TextConverter {
         });
         s = applyEmphasis(s, true);
         // Links run last so their inner text already carries emphasis markup.
-        s = LINK.matcher(s).replaceAll(match -> {
+        s = mapInline(LINK,s,match -> {
             String inner = match.group(1);
             String url = match.group(2);
             if (url != null && url.startsWith("&lt;") && url.endsWith("&gt;")) {
@@ -16209,9 +16574,9 @@ public final class TextConverter {
         String s = protectCodeSpans(text, fragments, fragmentTypes);
         s = protectBackslashEscapes(s, fragments, fragmentTypes);
         s = protectAutolinks(s, fragments, fragmentTypes);
-        s = IMAGE.matcher(s).replaceAll(match -> match.group(1));
+        s = mapInline(IMAGE,s,match -> match.group(1));
         s = applyEmphasis(s, false);
-        s = LINK.matcher(s).replaceAll(match -> match.group(1));
+        s = mapInline(LINK,s,match -> match.group(1));
         return restoreProtected(s, fragments, fragmentTypes, false);
     }
 
@@ -16247,7 +16612,7 @@ public final class TextConverter {
     private static String protectCodeSpans(String text, List<String> fragments,
                                            List<Integer> types) {
         Matcher matcher = CODE_SPAN.matcher(text);
-        StringBuilder sb = new StringBuilder();
+        StringBuffer sb = new StringBuffer();
         StringBuilder token = new StringBuilder();
         while (matcher.find()) {
             String content = matcher.group(2);
@@ -16267,7 +16632,7 @@ public final class TextConverter {
     private static String protectBackslashEscapes(String text, List<String> fragments,
                                                    List<Integer> types) {
         Matcher matcher = BACKSLASH_ESCAPE.matcher(text);
-        StringBuilder sb = new StringBuilder();
+        StringBuffer sb = new StringBuffer();
         StringBuilder token = new StringBuilder();
         while (matcher.find()) {
             token.setLength(0);
@@ -16281,7 +16646,7 @@ public final class TextConverter {
     private static String protectAutolinks(String text, List<String> fragments,
                                             List<Integer> types) {
         Matcher matcher = AUTOLINK.matcher(text);
-        StringBuilder sb = new StringBuilder();
+        StringBuffer sb = new StringBuffer();
         StringBuilder token = new StringBuilder();
         while (matcher.find()) {
             String url = matcher.group(0);
@@ -20915,7 +21280,7 @@ final class CaptionPainter {
             int width=Math.max(1,(int)Math.min(widthLimit,Math.ceil(Layout.getDesiredWidth(text,ink))+2));
             StaticLayout line=StaticLayout.Builder.obtain(text,0,text.length(),ink,width)
                     .setAlignment(Layout.Alignment.ALIGN_CENTER).setIncludePad(false)
-                    .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build();
+                    .setBreakStrategy(android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE).build();
             lines.add(line);this.width+=width;height=Math.max(height,line.getHeight());
         }
         void paint(Canvas c){
@@ -22217,6 +22582,7 @@ final class SizePlan {
     static final double[] BPP={.075,.10,.14,.19};
     static final int[] QUALITY={55,72,84,94};
     final int w,h,fps,rate,q;
+    StillImagePlan still;
     final long bytes;
     final double seconds;
     final boolean video,gif,pdf;
@@ -22259,7 +22625,12 @@ final class SizePlan {
     boolean scan,vectorOnly;
     double photoShare=-1;
     private static final double[] FRACTION={.42,.60,.78,1};
+    private SizePlan(SizePlan base,int[] dims,long target){
+        w=dims[0];h=dims[1];q=dims[2];fps=base.fps;seconds=base.seconds;
+        rate=audio=cover=0;video=gif=pdf=false;factor=1;pages=1;bytes=target;still=base.still;
+    }
     SizePlan plan(int format,long budget,int tier){
+        if(still!=null&&still.format==format)return new SizePlan(this,still.parameters(budget,tier),budget);
         if(pdf&&sourceBytes>0){
             double k=budget>=sourceBytes||vectorOnly?1:Math.pow(.966*budget/sourceBytes,scan?1:.60);
             return new SizePlan(format,(int)Math.round(w*k),(int)Math.round(h*k),
@@ -22283,6 +22654,7 @@ final class SizePlan {
         return Math.min(sourceBytes,Math.round(sourceBytes*ratio));
     }
     long suggested(int tier){
+        if(still!=null)return still.suggest(tier);
         if(sourceBytes>0)return Math.max(1,Math.round(sourceBytes*(vectorOnly?1:FRACTION[tier])));
         double k=Math.min(1,SHORT[tier]/(double)Math.min(w,h));
         double px=w*(double)h*k*k;
@@ -22301,7 +22673,7 @@ final class SizePlan {
     }
     static long ceiling(long limit){return limit+limit/100;}
     static boolean near(long bytes,long limit){return bytes>=limit*.9&&bytes<=ceiling(limit);}
-    static String mb(long bytes){return String.format(Locale.ROOT,"%.2fM",bytes/1e6);}
+    static String mb(long bytes){return bytes>0&&bytes<10000?String.format(Locale.ROOT,"%.2f KB",bytes/1000.):String.format(Locale.ROOT,"%.2fM",bytes/1e6);}
     static long parse(String text){
         try{
             double d=Double.parseDouble(text.trim().replaceFirst("(?i)\\s*m(b)?$",""));
