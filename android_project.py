@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.4.3 — readable, self-contained Android project generator.
+"""Format Converter v8.4.4 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -229,7 +229,7 @@ final class CueRail extends View {
         setContentDescription(masks?"马赛克轨道":"字幕轨道");setVisibility(GONE);
         p.setTextSize(11*d);
     }
-    private int row(){return Math.round((active==null?17:37)*d);}
+    private int row(){return Math.round((active==null?14:31)*d);}
     void bind(List<Cue> list,Cue selected,long duration){
         end=duration;
         boolean changed=items!=list;
@@ -261,6 +261,18 @@ final class CueRail extends View {
             float top=n*step+d,bot=(n+1)*step-d;
             p.setColor(cue.blur()?(sel?0xffa9dce7:0xff528c9e):pixels?(sel?0xffc2bbff:0xff776dc1):(sel?0xffffdf85:0xffcc9d45));
             c.drawRoundRect(l,top,r,bot,4*d,4*d,p);
+            if(active==null&&pixels){
+                // Use the visible portion of the bar, never truncate the type name.
+                String label=cue.blur()?"模糊":"马赛克";
+                float left=Math.max(l,0)+3*d,right=Math.min(r,getWidth())-3*d;
+                p.setTextSize(9*d);
+                if(right-left>=p.measureText(label)){
+                    p.setColor(Color.WHITE);Paint.FontMetrics fm=p.getFontMetrics();
+                    int save=c.save();c.clipRect(left,top,right,bot);
+                    c.drawText(label,left,(top+bot-fm.ascent-fm.descent)/2,p);c.restoreToCount(save);
+                }
+                p.setTextSize(11*d);
+            }
             if(active!=null){
                 if(sel){
                     p.setColor(Color.WHITE);float grip=Math.min(7*d,(r-l)*.27f);
@@ -614,12 +626,17 @@ final class MusicPreviewSync {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.4.3
+    'README.md': r'''# 格式转换器 Android v8.4.4
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.4.4 构建 43
+
+- 字幕、模糊、马赛克收起时每轨 14dp（与音频一致），展开每轨 31dp（音频 37dp）；收起时模糊和马赛克在文字能完整显示时标出类型。
+- 模糊面板改为强度、圆形/方形/秒数/全片、移除全部模糊效果/取消/确认三行，保持单一区域；马赛克面板布局不变。
 
 ## v8.4.3 构建 42
 
@@ -821,8 +838,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 42
-        versionName '8.4.3'
+        versionCode 43
+        versionName '8.4.4'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -6614,6 +6631,9 @@ public class MainActivity extends Activity {
             // Weighted space also keeps the speed-panel confirmation at the right edge.
             View spacer=new View(MainActivity.this);spacer.setTag("speedFooterSpace");
             footer.addView(spacer,new LinearLayout.LayoutParams(0,dp(38),1));
+            blurRemove=tool("移除全部模糊效果",()->{removeAllBlur();showPanel(-1);});
+            blurRemove.setVisibility(View.GONE);
+            footer.addView(blurRemove,0,new LinearLayout.LayoutParams(0,dp(34),1.8f));
             Button cancelSpot=tool("取消",this::cancelMaskPanel);cancelSpot.setTag("cancelMaskPanel");cancelSpot.setVisibility(View.GONE);
             footer.addView(cancelSpot,new LinearLayout.LayoutParams(dp(68),dp(34)));
             footer.addView(transportButton("完成调整",Kind.DONE,this::finishVisualPanel),new LinearLayout.LayoutParams(dp(44),dp(38)));
@@ -6649,7 +6669,7 @@ public class MainActivity extends Activity {
             }
             inspector.getChildAt(1).setVisibility(panel==1?View.GONE:View.VISIBLE);
             colorActions.setVisibility(panel==2?View.VISIBLE:View.GONE);
-            inspector.findViewWithTag("speedFooterSpace").setVisibility(panel==0||panel==3?View.VISIBLE:View.GONE);
+            inspector.findViewWithTag("speedFooterSpace").setVisibility(panel==0||(panel==3&&mosaic)?View.VISIBLE:View.GONE);
             ((ScrollView)inspector.getChildAt(0)).scrollTo(0,0);
             inspector.setVisibility(panel<0?View.GONE:View.VISIBLE);
             sizeEditor();
@@ -6691,7 +6711,7 @@ public class MainActivity extends Activity {
             }
             geometryScopeRow.setVisibility(wrapScope?View.VISIBLE:View.GONE);
             int geometryHeight=90+(wrapScope?39:0)+(crop.getSelectedItemPosition()==AnimationEdits.CROP_CUSTOM?30:0);
-            inspector.getLayoutParams().height=Math.min(dp(panel==1?geometryHeight:panel==2?216:panel==3?165:191),
+            inspector.getLayoutParams().height=Math.min(dp(panel==1?geometryHeight:panel==2?216:panel==3?(mosaic?165:124):191),
                     Math.max(dp(78),height-track-bar-reserve));
             body.requestLayout();
         }
@@ -6778,9 +6798,9 @@ public class MainActivity extends Activity {
             LinearLayout tracks=column();tracks.setMotionEventSplittingEnabled(false);
             controls.addView(tracks,matchWrap());
             tracks.addView(timeline,new LinearLayout.LayoutParams(-1,dp(70)));
-            tracks.addView(wordsRail,new LinearLayout.LayoutParams(-1,dp(17)));
-            tracks.addView(maskRail,new LinearLayout.LayoutParams(-1,dp(17)));
-            tracks.addView(blurRail,new LinearLayout.LayoutParams(-1,dp(17)));
+            tracks.addView(wordsRail,new LinearLayout.LayoutParams(-1,dp(14)));
+            tracks.addView(maskRail,new LinearLayout.LayoutParams(-1,dp(14)));
+            tracks.addView(blurRail,new LinearLayout.LayoutParams(-1,dp(14)));
             timeline.words=wordsRail;timeline.regions=maskRail;timeline.blurRegions=blurRail;
             tracks.addView(musicRail,new LinearLayout.LayoutParams(-1,dp(14)));timeline.companion=musicRail;
             refreshMusicRail();
@@ -7263,8 +7283,9 @@ public class MainActivity extends Activity {
             maskSession=false;maskBefore=null;legacyBlurBefore=null;showPanel(-1);
         }
         Button[] shapes=new Button[3];
-        LinearLayout shapeRow;
-        Button timeMask,addMask,dropMask;
+        LinearLayout shapeRow,blurShapeRow;
+        final Button[] blurShapes=new Button[2];
+        Button timeMask,addMask,dropMask,blurRemove;
         boolean selectedMask(){return selected!=null&&selected.mask()&&titles.masks.contains(selected);}
         void bindRails(){
             if(selected!=null&&!(selected.mask()?titles.masks:titles.cues).contains(selected))selected=null;
@@ -7342,6 +7363,9 @@ public class MainActivity extends Activity {
         void syncSpots(){
             View cancel=inspector.findViewWithTag("cancelMaskPanel");
             if(cancel!=null)cancel.setVisibility(panel==3?View.VISIBLE:View.GONE);
+            if(blurRemove!=null)blurRemove.setVisibility(panel==3&&!mosaic?View.VISIBLE:View.GONE);
+            View footerSpace=inspector.findViewWithTag("speedFooterSpace");
+            if(footerSpace!=null)footerSpace.setVisibility(panel==0||(panel==3&&mosaic)?View.VISIBLE:View.GONE);
             if(maskButton!=null){
                 boolean on=panel==3&&mosaic;
                 if(maskButton.isSelected()!=on){maskButton.setSelected(on);icon(maskButton,Kind.PIXELS,on);}
@@ -7353,16 +7377,14 @@ public class MainActivity extends Activity {
                 allSpots.setContentDescription(mosaic?"将当前马赛克从当前片段扩展到全片":"将模糊效果扩展到全片");
                 Spot value=selected.region;
                 power.setProgress(value.power);strength.setText("强度 "+value.power);
-                shapeRow.setVisibility(View.VISIBLE);
-                for(int i=0;i<3;i++){
-                    shapes[i].setVisibility(mosaic||i<2?View.VISIBLE:View.GONE);
-                    int shape=mosaic?i+1:i==0?0:4;
-                    shapes[i].setTextColor(shape==selected.shape?accent:ink);
-                }
+                shapeRow.setVisibility(mosaic?View.VISIBLE:View.GONE);
+                blurShapeRow.setVisibility(mosaic?View.GONE:View.VISIBLE);
+                for(int i=0;i<3;i++)shapes[i].setTextColor(i+1==selected.shape?accent:ink);
+                for(int i=0;i<2;i++)blurShapes[i].setTextColor((i==0?0:4)==selected.shape?accent:ink);
                 timeMask.setVisibility(View.VISIBLE);
                 addMask.setVisibility(mosaic?View.VISIBLE:View.GONE);
+                dropMask.setVisibility(mosaic?View.VISIBLE:View.GONE);
                 timeMask.setText(java.math.BigDecimal.valueOf(selected.end-selected.start,6).setScale(2,java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()+" 秒");
-                dropMask.setText(mosaic?"删除":"移除全部模糊效果");dropMask.setTextSize(mosaic?14:12);dropMask.setLayoutParams(new LinearLayout.LayoutParams(0,dp(33),mosaic?1:1.75f));
                 long now=cursor();
                 player.guide(now>=selected.start&&now<selected.end?value:Spot.BLUR,selected.shape);
             }else player.guide(Spot.BLUR,0);
@@ -7409,11 +7431,19 @@ public class MainActivity extends Activity {
             line.addView(power,new LinearLayout.LayoutParams(0,dp(34),1));
             pages[3].addView(line,matchWrap());
             addMask=tool("＋ 添加",this::createMask);timeMask=tool("时长",this::maskSeconds);
-            dropMask=tool("删除",()->{if(mosaic&&selectedMask())changeCue(selected,null,false);else if(!mosaic)removeAllBlur();showPanel(-1);});
+            dropMask=tool("删除",()->{if(mosaic&&selectedMask())changeCue(selected,null,false);showPanel(-1);});
             allSpots.setText("应用到全片");allSpots.setTextSize(12);allSpots.setPadding(0,0,0,0);
             allSpots.setButtonTintList(android.content.res.ColorStateList.valueOf(accent));
             LinearLayout hint=horizontalRow();hint.setGravity(Gravity.CENTER_VERTICAL);
-            hint.setPadding(0,0,0,0);for(Button b:new Button[]{addMask,timeMask,dropMask})hint.addView(b,new LinearLayout.LayoutParams(0,dp(33),1));
+            hint.setPadding(0,0,0,0);
+            blurShapeRow=horizontalRow();blurShapeRow.setPadding(0,0,0,0);blurShapeRow.setVisibility(View.GONE);
+            for(int i=0;i<2;i++){
+                final int kind=i==0?0:4;
+                blurShapes[i]=tool(i==0?"○ 圆形":"□ 方形",()->{if(!mosaic&&selectedMask())changeCue(selected,selected.effect(selected.region,kind),false);});
+                blurShapeRow.addView(blurShapes[i],new LinearLayout.LayoutParams(0,dp(33),1));
+            }
+            hint.addView(blurShapeRow,new LinearLayout.LayoutParams(0,dp(33),2));
+            for(Button b:new Button[]{addMask,timeMask,dropMask})hint.addView(b,new LinearLayout.LayoutParams(0,dp(33),1));
             hint.addView(allSpots,new LinearLayout.LayoutParams(-2,dp(36)));
             pages[3].addView(hint,matchWrap());
         }
