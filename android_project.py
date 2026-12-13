@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.6.3 — readable, self-contained Android project generator.
+"""Format Converter v8.6.4 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -10,6 +10,29 @@ from pathlib import Path
 import argparse
 
 SOURCES = {
+    'app/src/main/java/com/qi/formatconverter/SourceParameterText.java': r'''package com.qi.formatconverter;
+import java.util.Locale;
+final class SourceParameterText {
+    static String join(String a,String b){return a.isEmpty()?b:b.isEmpty()?a:a+" · "+b;}
+    static String dimensions(int w,int h){return w>0&&h>0?w+"×"+h:"";}
+    static String fps(double fps,boolean average){
+        if(!(fps>0)||!Double.isFinite(fps))return "";
+        String rate=Math.abs(fps-Math.rint(fps))<.005?String.format(Locale.ROOT,"%.0f",fps):String.format(Locale.ROOT,"%.2f",fps).replaceAll("0$","");
+        return (average?"平均 ":"")+rate+" FPS";
+    }
+    static String sampleRate(int hz){return hz<=0?"":(hz%1000==0?Integer.toString(hz/1000):String.format(Locale.ROOT,"%.3f",hz/1000.0).replaceAll("0+$",""))+" kHz";}
+    static String duration(long us){if(us<=0)return "";long secs=us/1000000;return secs>=3600?String.format(Locale.ROOT,"%d:%02d:%02d",secs/3600,secs/60%60,secs%60):String.format(Locale.ROOT,"%d:%02d",secs/60,secs%60);}
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/SourceParameterTextTest.java': r'''package com.qi.formatconverter;
+import org.junit.Test;
+import static org.junit.Assert.*;
+public class SourceParameterTextTest {
+    @Test public void imageAndVideo(){assertEquals("1080×1920",SourceParameterText.dimensions(1080,1920));assertEquals("1920×1080 · 60 FPS",SourceParameterText.join(SourceParameterText.dimensions(1920,1080),SourceParameterText.fps(60,false)));}
+    @Test public void gifAndUnknown(){assertEquals("平均 12.5 FPS",SourceParameterText.fps(12.5,true));assertEquals("",SourceParameterText.fps(0,false));assertEquals("",SourceParameterText.dimensions(0,12));assertEquals("24 FPS",SourceParameterText.join("",SourceParameterText.fps(24,false)));}
+    @Test public void audio(){assertEquals("44.1 kHz",SourceParameterText.sampleRate(44100));assertEquals("48 kHz",SourceParameterText.sampleRate(48000));assertEquals("1:03",SourceParameterText.duration(63000000));assertEquals("1:01:01",SourceParameterText.duration(3661000000L));}
+}
+''',
     'app/src/test/java/com/qi/formatconverter/ResolutionPolicyTest.java': r'''package com.qi.formatconverter;
 import java.util.*;
 import org.junit.Test;
@@ -1127,12 +1150,17 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.6.3
+    'README.md': r'''# 格式转换器 Android v8.6.4
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.6.4 构建 62
+
+- 文件卡片增加原始分辨率、视频/GIF 帧率、音频采样率和时长、PDF 页数等信息；后台读取并缓存，不阻塞界面。
+- 剪辑记录使用整窗滑入滑出动画，包括面板背景；使用说明不变。
 
 ## v8.6.3 构建 61
 
@@ -1407,8 +1435,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 61
-        versionName '8.6.3'
+        versionCode 62
+        versionName '8.6.4'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -5965,6 +5993,8 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final LruCache<String, String> sourceParameterCache = new LruCache<>(256);
+
     private TextView selectionSummary;
     private TextView qualityText;
     private android.app.Dialog activeEditorDialog;
@@ -7589,7 +7619,7 @@ public class MainActivity extends Activity {
             title.setGravity(Gravity.CENTER_VERTICAL);
             title.addView(text("剪辑记录（近15条）",18,PRIMARY_TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
             TextView close=text("×",23,SECONDARY_TEXT,false);close.setGravity(Gravity.CENTER);close.setContentDescription("关闭");
-            close.setOnClickListener(v->dismissAnimated());title.addView(close,dp(38),dp(40));body.addView(title);
+            close.setOnClickListener(v->dialog.dismiss());title.addView(close,dp(38),dp(40));body.addView(title);
             LinearLayout options=horizontalRow();
             for(TextView b:new TextView[]{custom,clear}){
                 b.setGravity(Gravity.CENTER);b.setPadding(dp(9),0,dp(9),0);
@@ -7605,15 +7635,15 @@ public class MainActivity extends Activity {
             dialog.setContentView(safe);dialog.setCanceledOnTouchOutside(true);
             android.view.Window window=dialog.getWindow();window.setGravity(Gravity.END|Gravity.TOP);
             window.setBackgroundDrawable(new ColorDrawable(0xfff6f7fb));window.setDimAmount(.34f);
-            WindowManager.LayoutParams attrs=window.getAttributes();attrs.y=dp(4);window.setAttributes(attrs);
+            window.setWindowAnimations(R.style.EditDrawerWindowAnimation);
+            WindowManager.LayoutParams attrs=window.getAttributes();attrs.y=dp(4);
+            attrs.width=Math.round(getWindow().getDecorView().getWidth()*.8f);attrs.height=-1;window.setAttributes(attrs);
             currentDrawer=this;dialog.setOnDismissListener(d->{if(currentDrawer==this)currentDrawer=null;});
-            dialog.show();resize();animateIn();
+            dialog.show();resize();
 
             reload(null);
         }
         void resize(){dialog.getWindow().setLayout(Math.round(getWindow().getDecorView().getWidth()*.8f),-1);}
-        void animateIn(){if(body==null)return;body.post(()->{body.setTranslationX(dp(28));body.setAlpha(.96f);body.animate().translationX(0).alpha(1f).setDuration(220).setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f)).start();});}
-        void dismissAnimated(){if(body==null||!dialog.isShowing()){dialog.dismiss();return;}body.animate().translationX(dp(26)).alpha(.94f).setDuration(170).setInterpolator(new android.view.animation.AccelerateInterpolator(1.2f)).withEndAction(()->{if(dialog.isShowing())dialog.dismiss();}).start();}
         String compactTitle(EditStore.Entry entry){
             String raw=entry.title==null?"未命名":entry.title.trim();
             java.util.regex.Matcher m=java.util.regex.Pattern.compile("^(.*?)(?:\\s*[·•]\\s*)(\\d+)\\s*段$").matcher(raw);
@@ -7748,7 +7778,7 @@ public class MainActivity extends Activity {
                 row.setBackground(roundRect(on?0xffe6e6ff:0xffffffff,13));
             });
             row.setOnLongClickListener(v->{mark.toggle();return true;});
-            row.setOnClickListener(v->{if(!selection.isEmpty())mark.toggle();else{dismissAnimated();transferDraft(null,entry,null);}});
+            row.setOnClickListener(v->{if(!selection.isEmpty())mark.toggle();else{dialog.dismiss();transferDraft(null,entry,null);}});
             removeWrap.setOnClickListener(v->confirm(selection.size()>1||selection.contains(entry)?selection:Collections.singleton(entry),false));
             LinearLayout.LayoutParams lp=matchWrap();lp.bottomMargin=dp(9);rows.addView(row,lp);
         }
@@ -7788,7 +7818,7 @@ public class MainActivity extends Activity {
                     +"视频——帧率：影响视频和GIF等动图的流畅性，帧率越高越流畅。通常60 FPS即可肉眼感到流畅，适合绝大多数视频。\n码率：码率越高，一般越清晰。\n\n"
                     +"质量：主要影响图片和部分视频导出，数值越高越接近原图，但体积也更大。\n\n"
                     +"按文件大小自适应：如果你只想压缩文件体积，或者需要根据体积判断，可以使用这个功能。选择体积后，系统会同时考虑画质与体积等自动计算不超过该体积的大小。\n\n"
-                    +"其他：软件可以自适应学习你的转换习惯，并在合适的时候自动推荐转换格式。\n\n"
+                    +"其他：软件可以自适应学习你的转换习惯，并在合适的时候自动推荐转换格式。码率、帧率、分辨率等参数越高，文件体积通常越大，根据实际需求选择合适的参数即可。\n\n"
                     +"软件完全本地离线，无需网络。")
                 .setPositiveButton("知道了",null).show();
     }
@@ -13094,6 +13124,88 @@ public class MainActivity extends Activity {
                 || lowerName.endsWith(".mpg");
     }
 
+    private String sourceParameterKey(SelectedItem item){
+        return item.uri.toString()+"|"+item.size+"|"+item.sourceFormat.name();
+    }
+    private String sourceParameters(SelectedItem item){
+        try {
+            if(item.sourceFormat==SourceFormat.GIF){
+                pl.droidsonroids.gif.GifAnimationMetaData m=new pl.droidsonroids.gif.GifAnimationMetaData(getContentResolver(),item.uri);
+                String label=SourceParameterText.dimensions(m.getWidth(),m.getHeight());
+                if(m.getDuration()>0&&m.getNumberOfFrames()>1)
+                    label=SourceParameterText.join(label,SourceParameterText.fps(m.getNumberOfFrames()*1000.0/m.getDuration(),true));
+                return label;
+            }
+            if(item.isVideo()){
+                android.media.MediaExtractor extractor=new android.media.MediaExtractor();
+                try{
+                    extractor.setDataSource(this,item.uri,null);
+                    for(int i=0;i<extractor.getTrackCount();i++){
+                        android.media.MediaFormat f=extractor.getTrackFormat(i);String mime=f.getString(android.media.MediaFormat.KEY_MIME);
+                        if(mime==null||!mime.startsWith("video/"))continue;
+                        int w=f.containsKey(android.media.MediaFormat.KEY_WIDTH)?f.getInteger(android.media.MediaFormat.KEY_WIDTH):0;
+                        int h=f.containsKey(android.media.MediaFormat.KEY_HEIGHT)?f.getInteger(android.media.MediaFormat.KEY_HEIGHT):0;
+                        int rotation=f.containsKey(android.media.MediaFormat.KEY_ROTATION)?f.getInteger(android.media.MediaFormat.KEY_ROTATION):0;
+                        if(Math.abs(rotation%180)==90){int swap=w;w=h;h=swap;}
+                        double fps=0;
+                        if(f.containsKey(android.media.MediaFormat.KEY_FRAME_RATE)){
+                            try{fps=f.getFloat(android.media.MediaFormat.KEY_FRAME_RATE);}catch(Exception e){try{fps=f.getInteger(android.media.MediaFormat.KEY_FRAME_RATE);}catch(Exception ignored){}}
+                        }
+                        boolean average=false;
+                        if(!(fps>0)){
+                            extractor.selectTrack(i);long min=Long.MAX_VALUE,max=Long.MIN_VALUE;int count=0;
+                            while(count<120&&!Thread.currentThread().isInterrupted()){
+                                long t=extractor.getSampleTime();if(t<0)break;
+                                min=Math.min(min,t);max=Math.max(max,t);count++;
+                                if(!extractor.advance())break;
+                            }
+                            if(count>=3&&max>min){fps=(count-1)*1000000.0/(max-min);average=true;}
+                        }
+                        return SourceParameterText.join(SourceParameterText.dimensions(w,h),SourceParameterText.fps(fps,average));
+                    }
+                }finally{extractor.release();}
+                return "";
+            }
+            if(item.still()){
+                int[] dims=new int[2];String kind=ExtraImageFormats.kind(this,item.uri);
+                if(!kind.isEmpty()){
+                    Bitmap sample=ExtraImageFormats.decode(this,item.uri,kind,1,1,65536,dims);
+                    if(sample!=null)sample.recycle();
+                }else{
+                    Bitmap sample=ImageDecoder.decodeBitmap(ImageDecoder.createSource(getContentResolver(),item.uri),(decoder,info,source)->{
+                        dims[0]=info.getSize().getWidth();dims[1]=info.getSize().getHeight();
+                        decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);decoder.setTargetSize(1,1);
+                    });
+                    if(sample!=null)sample.recycle();
+                }
+                return SourceParameterText.dimensions(dims[0],dims[1]);
+            }
+            if(item.sourceFormat==SourceFormat.PDF){
+                ParcelFileDescriptor fd=getContentResolver().openFileDescriptor(item.uri,"r");
+                if(fd==null)return "";
+                PdfRenderer renderer=null;
+                try{renderer=new PdfRenderer(fd);int n=renderer.getPageCount();return n>0?n+" 页":"";}
+                finally{if(renderer!=null)renderer.close();else fd.close();}
+            }
+            if(item.sourceFormat==SourceFormat.AUDIO){
+                android.media.MediaExtractor extractor=new android.media.MediaExtractor();
+                try{
+                    extractor.setDataSource(this,item.uri,null);
+                    for(int i=0;i<extractor.getTrackCount();i++){
+                        android.media.MediaFormat f=extractor.getTrackFormat(i);String mime=f.getString(android.media.MediaFormat.KEY_MIME);
+                        if(mime==null||!mime.startsWith("audio/"))continue;
+                        int hz=f.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE)?f.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE):0;
+                        int channels=f.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)?f.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT):0;
+                        long duration=f.containsKey(android.media.MediaFormat.KEY_DURATION)?f.getLong(android.media.MediaFormat.KEY_DURATION):0;
+                        return SourceParameterText.join(SourceParameterText.join(SourceParameterText.sampleRate(hz),channels==1?"单声道":channels==2?"双声道":channels>2?channels+" 声道":""),SourceParameterText.duration(duration));
+                    }
+                }finally{extractor.release();}
+            }
+        }catch(Exception ignored){}
+        return "";
+    }
+    private boolean hasSourceParameters(SelectedItem item){return item.editable()||item.sourceFormat==SourceFormat.PDF||item.sourceFormat==SourceFormat.AUDIO;}
+
     private Bitmap loadThumbnail(SelectedItem item) {
         String key = item.uri.toString();
         Bitmap cached = thumbnailCache.get(key);
@@ -13764,7 +13876,8 @@ public class MainActivity extends Activity {
             row.setPadding(dp(8), dp(8), dp(8), dp(8));
             row.setBackground(roundRect(0xFFF0F1F5, 13));
             RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(88));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            row.setMinimumHeight(dp(88));
             params.bottomMargin = dp(7);
             row.setLayoutParams(params);
 
@@ -13790,7 +13903,7 @@ public class MainActivity extends Activity {
             info.setOrientation(LinearLayout.VERTICAL);
             info.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             infoParams.setMarginStart(dp(10));
             row.addView(info, infoParams);
 
@@ -13832,7 +13945,10 @@ public class MainActivity extends Activity {
             TextView detail = text("", 12, SECONDARY_TEXT, false);
             detail.setPadding(0, dp(4), 0, 0);
             info.addView(detail, matchWrap());
-            return new Holder(row, thumbnail, name, renameRow, renameEdit, renameSuffix, detail, remove);
+            TextView parameters=text("",12,SECONDARY_TEXT,false);
+            parameters.setPadding(0,dp(2),0,0);parameters.setVisibility(View.GONE);
+            info.addView(parameters,matchWrap());
+            return new Holder(row, thumbnail, name, renameRow, renameEdit, renameSuffix, detail, parameters, remove);
         }
 
         @Override public void onBindViewHolder(Holder holder, int position) {
@@ -13869,6 +13985,7 @@ public class MainActivity extends Activity {
                 SelectedItem removed = selectedItems.remove(p);
                 if(!hasEditableSource()){backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;musicStartSeconds=0;musicLoop=true;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;}
                 thumbnailCache.remove(removed.uri.toString());
+                sourceParameterCache.remove(sourceParameterKey(removed));
                 notifyItemRemoved(p);
                 notifyItemRangeChanged(p, selectedItems.size() - p);
                 updateSelectionUi();
@@ -13895,24 +14012,33 @@ public class MainActivity extends Activity {
             });
 
             String key = item.uri.toString();
-            holder.thumbnail.setTag(key);
+            Object binding=new Object();holder.thumbnail.setTag(binding);
+            String parameterKey=sourceParameterKey(item);
+            String parameters=hasSourceParameters(item)?sourceParameterCache.get(parameterKey):"";
+            setParameters(holder,parameters);
             Bitmap cached = thumbnailCache.get(key);
-            if (cached != null) {
-                holder.thumbnail.setImageBitmap(cached);
-            } else {
-                holder.thumbnail.setImageResource(item.isVideo()
-                        ? android.R.drawable.ic_media_play
-                        : android.R.drawable.ic_menu_gallery);
-                thumbnailExecutor.execute(() -> {
-                    if (isDestroyed() || Thread.currentThread().isInterrupted()) return;
-                    Bitmap loaded = loadThumbnail(item);
-                    runOnUiThread(() -> {
-                        if (!isDestroyed() && key.equals(holder.thumbnail.getTag()) && loaded != null) {
-                            holder.thumbnail.setImageBitmap(loaded);
-                        }
-                    });
+            if (cached != null) holder.thumbnail.setImageBitmap(cached);
+            else holder.thumbnail.setImageResource(item.isVideo()?android.R.drawable.ic_media_play:android.R.drawable.ic_menu_gallery);
+            if(cached==null||parameters==null)thumbnailExecutor.execute(()->{
+                if(isDestroyed()||Thread.currentThread().isInterrupted())return;
+                String value=parameters;
+                if(value==null){value=sourceParameterCache.get(parameterKey);if(value==null){value=sourceParameters(item);if(Thread.currentThread().isInterrupted())return;sourceParameterCache.put(parameterKey,value);}}
+                final String result=value;
+                Bitmap loaded=cached==null?loadThumbnail(item):cached;
+                runOnUiThread(()->{
+                    if(!isDestroyed()&&holder.thumbnail.getTag()==binding){
+                        if(loaded!=null)holder.thumbnail.setImageBitmap(loaded);
+                        setParameters(holder,result);
+                    }
                 });
-            }
+            });
+        }
+        void setParameters(Holder holder,String value){
+            holder.parameters.setText(value==null?"":value);
+            holder.parameters.setVisibility(value==null||value.isEmpty()?View.GONE:View.VISIBLE);
+        }
+        @Override public void onViewRecycled(Holder holder){
+            holder.thumbnail.setTag(null);super.onViewRecycled(holder);
         }
 
         private void beginInlineRename(Holder holder) {
@@ -13980,11 +14106,12 @@ public class MainActivity extends Activity {
             final EditText renameEdit;
             final TextView renameSuffix;
             final TextView detail;
+            final TextView parameters;
             final TextView remove;
             boolean renaming;
             Holder(View itemView, ImageView thumbnail, TextView name,
                    LinearLayout renameRow, EditText renameEdit, TextView renameSuffix,
-                   TextView detail, TextView remove) {
+                   TextView detail, TextView parameters, TextView remove) {
                 super(itemView);
                 this.thumbnail = thumbnail;
                 this.name = name;
@@ -13992,6 +14119,7 @@ public class MainActivity extends Activity {
                 this.renameEdit = renameEdit;
                 this.renameSuffix = renameSuffix;
                 this.detail = detail;
+                this.parameters = parameters;
                 this.remove = remove;
             }
         }
@@ -20154,8 +20282,22 @@ final class YamlKit {
     <color name="launcher_background">#5757D9</color>
 </resources>
 ''',
+    'app/src/main/res/anim/edit_drawer_enter.xml': r'''<?xml version="1.0" encoding="utf-8"?>
+<translate xmlns:android="http://schemas.android.com/apk/res/android"
+    android:fromXDelta="100%" android:toXDelta="0%" android:duration="230"
+    android:interpolator="@android:anim/decelerate_interpolator" />
+''',
+    'app/src/main/res/anim/edit_drawer_exit.xml': r'''<?xml version="1.0" encoding="utf-8"?>
+<translate xmlns:android="http://schemas.android.com/apk/res/android"
+    android:fromXDelta="0%" android:toXDelta="100%" android:duration="180"
+    android:interpolator="@android:anim/accelerate_interpolator" />
+''',
     'app/src/main/res/values/styles.xml': r'''<?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <style name="EditDrawerWindowAnimation" parent="android:style/Animation">
+        <item name="android:windowEnterAnimation">@anim/edit_drawer_enter</item>
+        <item name="android:windowExitAnimation">@anim/edit_drawer_exit</item>
+    </style>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowLightStatusBar">true</item>
