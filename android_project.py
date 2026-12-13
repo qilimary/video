@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.6.9 — readable, self-contained Android project generator.
+"""Format Converter v8.7.0 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1240,12 +1240,17 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.6.9
+    'README.md': r'''# 格式转换器 Android v8.7.0
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.0 构建 68
+- 视频剪辑、图像编辑使用全屏工作区。未进入具体工具时，双指缩放预览，点还原恢复视图。
+- 图像编辑支持多图切换、缩略条缩放、裁切、旋转、镜像、曝光、亮度、对比度、饱和度、色温、锐化和局部模糊、马赛克。
+- 保存后使用独立 PNG 副本。Android 10 及以上写入相册的格式转换器目录，Android 9 选择保存位置。
 
 ## v8.6.9 构建 67
 - 标准分辨率档位显示等比例计算后的目标宽高；不同输出尺寸的批量素材仍按各自比例适配。
@@ -1542,8 +1547,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 67
-        versionName '8.6.9'
+        versionCode 68
+        versionName '8.7.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -6479,9 +6484,15 @@ public class MainActivity extends Activity {
         panel.addView(gifReplaySpinner, new LinearLayout.LayoutParams(-1,dp(44)));
         editButton = createButton("视频剪辑", false);
         LinearLayout editRow=horizontalRow();editRow.setPadding(0,0,0,0);
-        editRow.addView(editButton,new LinearLayout.LayoutParams(0,dp(48),1));
-        editButton.setMinHeight(0);editButton.setMinimumHeight(0);editButton.setStateListAnimator(null);editButton.setElevation(dp(1));editButton.setTranslationZ(0);
-        collageButton=createButton("图片拼接",false);collageButton.setMinHeight(0);collageButton.setMinimumHeight(0);collageButton.setStateListAnimator(null);collageButton.setElevation(dp(1));collageButton.setTranslationZ(0);LinearLayout.LayoutParams collageParams=new LinearLayout.LayoutParams(0,dp(48),1);editRow.addView(collageButton,collageParams);collageButton.setOnClickListener(v->showCollage());panel.addView(editRow,matchWrap());
+        photoButton=createButton("图像编辑",false);collageButton=createButton("图片拼接",false);
+        for(Button button:new Button[]{editButton,photoButton,collageButton}){
+            button.setMinHeight(0);button.setMinimumHeight(0);button.setMinWidth(0);button.setMinimumWidth(0);
+            button.setStateListAnimator(null);button.setElevation(dp(1));button.setTranslationZ(0);
+            button.setTextSize(14);button.setPadding(0,0,0,0);button.setSingleLine(true);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(44),1);
+            if(button!=editButton)p.setMarginStart(dp(5));editRow.addView(button,p);
+        }
+        photoButton.setOnClickListener(v->openPhotos());collageButton.setOnClickListener(v->showCollage());panel.addView(editRow,matchWrap());
         editButton.setOnClickListener(v -> {
             if (!hasEditableSource()) {
                 toast("请先添加视频、GIF 或图片");
@@ -6685,7 +6696,7 @@ public class MainActivity extends Activity {
                     videoLoopLabel, videoLoopSpinner, customVideoLoopEdit,
                     reverseLoopLabel, reverseLoopSpinner, customReverseLoopEdit, gifReplayLabel, gifReplaySpinner);
             boolean canManualEdit = hasEditableSource();
-            setViewsVisible(canManualEdit, editButton);
+            setViewsVisible(canManualEdit||selectedItems.isEmpty(), editButton);
             if (editButton != null) {
                 editButton.setEnabled(!busy && canManualEdit);
                 applyEditButtonStyle(editButton, !busy && canManualEdit);
@@ -6741,7 +6752,7 @@ public class MainActivity extends Activity {
         boolean canManualEdit = hasEditableSource();
         setViewsVisible(gif, gifReplayLabel, gifReplaySpinner);
         gifReplaySpinner.setEnabled(gif && !busy);
-        setViewsVisible(canManualEdit, editButton);
+        setViewsVisible(canManualEdit||selectedItems.isEmpty(), editButton);
 
         if (!busy) {
             boolean smartQuality = resolutionPosition == 0;
@@ -7116,6 +7127,8 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(requestCode==REQUEST_PHOTO_SAVE){if(photos!=null)photos.destination(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
+        if(requestCode==REQUEST_PHOTOS){if(photos!=null)photos.receive(resultCode==RESULT_OK?data:null);return;}
         if(requestCode==REQUEST_COLLAGE){if(collageEditor!=null&&resultCode==RESULT_OK&&data!=null){List<Uri> uris=new ArrayList<>();ClipData clips=data.getClipData();if(clips!=null){for(int i=0;i<clips.getItemCount();i++)uris.add(clips.getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());collageEditor.load(uris);}return;}
         if(requestCode==REQUEST_INSET){
             if(movieEditor!=null&&resultCode==RESULT_OK&&data!=null&&data.getData()!=null)movieEditor.loadInset(data.getData());
@@ -7241,6 +7254,397 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022;
+    private Button photoButton;
+    private PhotoEditor photos;
+    private void openPhotos(){
+        if(busy||photos!=null)return;
+        photos=new PhotoEditor();
+        if(photos.items.isEmpty())photos.pick();else photos.show();
+    }
+
+    private final class PhotoEditor {
+        final List<SelectedItem> items=new ArrayList<>();
+        final android.app.Dialog dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_NoActionBar);
+        final ExecutorService worker=Executors.newSingleThreadExecutor();
+        final android.util.LruCache<Uri,Bitmap> cache=new android.util.LruCache<>(3);
+        final FrameLayout deck=new FrameLayout(MainActivity.this);
+        final ImageView current=new ImageView(MainActivity.this),next=new ImageView(MainActivity.this);
+        final CropOverlay crop=new CropOverlay(MainActivity.this);
+        final LinearLayout base=new LinearLayout(MainActivity.this),controls=horizontalRow();
+        final TextView counter=text("",14,Color.WHITE,true),value=text("",14,Color.WHITE,false);
+        final SeekBar slider=new SeekBar(MainActivity.this);
+        final Strip strip=new Strip();
+        final int[] settings={0,0,100,100,0,0,0,0};
+        final String[] labels={"曝光","亮度","对比度","饱和度","色温","锐化","模糊","马赛克"};
+        final int[] low={-50,-50,50,0,-100,0,0,0},high={50,50,150,200,100,100,100,100};
+        ZoomPane zoom;
+        volatile int index;
+        int angle,tool=-1;
+        volatile int generation;
+        volatile boolean closed;
+        boolean flipX,flipY,saving,moving;
+        double sx=.5,sy=.5,mx=.5,my=.5;
+        CropBox box=CropBox.FULL;
+        Bitmap raw,shown;
+        float down;
+        Future<?> pending;
+        PhotoEditor(){for(SelectedItem i:selectedItems)if(i.still()&&i.parts==null)items.add(i);}
+        TextView action(String title,Runnable run){
+            TextView t=text(title,15,0xFFD7D4FF,true);t.setGravity(Gravity.CENTER);
+            t.setPadding(dp(12),0,dp(12),0);t.setBackground(ripple(roundRect(0xFF292934,10),0x45FFFFFF,10));
+            t.setOnClickListener(v->{if(!saving&&!moving)run.run();});return t;
+        }
+        void pick(){
+            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(intent,REQUEST_PHOTOS);
+        }
+        void receive(Intent data){
+            int before=items.size();
+            if(data!=null){
+                ClipData c=data.getClipData();
+                for(int k=0;k<(c==null?1:c.getItemCount());k++){
+                    Uri u=c==null?data.getData():c.getItemAt(k).getUri();
+                    if(!addSelectedUri(u,data.getFlags()))continue;
+                    int i=selectedItems.size()-1;SelectedItem item=selectedItems.get(i);
+                    if(item.still())items.add(item);
+                    else{selectedItems.remove(i);selectedAdapter.notifyItemRemoved(i);}
+                }
+                clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();updateControlStates();
+                if(items.size()==before)toast("请选择未添加的静态图片");
+            }
+            if(items.isEmpty()){close();return;}
+            if(!dialog.isShowing())show();
+            else if(items.size()>before){refresh();request(before);}
+        }
+        void close(){
+            if(closed)return;
+            closed=true;generation++;worker.shutdownNow();cache.evictAll();photos=null;
+            dialog.dismiss();
+        }
+        void show(){
+            base.setOrientation(LinearLayout.VERTICAL);base.setBackgroundColor(0xFF191A20);
+            base.setFitsSystemWindows(true);
+            LinearLayout top=horizontalRow();
+            top.addView(action("返回",()->confirm(this::close)),new LinearLayout.LayoutParams(-2,dp(44)));
+            counter.setGravity(Gravity.CENTER);top.addView(counter,new LinearLayout.LayoutParams(0,dp(44),1));
+            top.addView(action("＋",this::pick),new LinearLayout.LayoutParams(dp(52),dp(44)));
+            base.addView(top,matchWrap());
+            deck.setBackgroundColor(0xFF101114);deck.addView(next,-1,-1);deck.addView(current,-1,-1);deck.addView(crop,-1,-1);
+            TextView reset=action("还原",()->{});
+            zoom=new ZoomPane(deck,reset,()->tool==-1&&!moving&&!saving);
+            base.addView(zoom,new LinearLayout.LayoutParams(-1,0,1));
+            base.addView(reset,new LinearLayout.LayoutParams(-1,dp(38)));
+            base.addView(strip,new LinearLayout.LayoutParams(-1,dp(68)));
+            crop.changed=b->{box=b;layoutImage();};
+            deck.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->layoutImage());
+            deck.setOnTouchListener((v,e)->touch(e));
+            controls.addView(value,new LinearLayout.LayoutParams(dp(106),dp(44)));
+            controls.addView(slider,new LinearLayout.LayoutParams(0,dp(44),1));
+            controls.addView(action("完成",()->select(-1)),new LinearLayout.LayoutParams(-2,dp(44)));
+            base.addView(controls,matchWrap());
+            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onStartTrackingTouch(SeekBar bar){}
+                public void onStopTrackingTouch(SeekBar bar){}
+                public void onProgressChanged(SeekBar bar,int p,boolean user){
+                    if(!user||tool<0)return;settings[tool]=p+low[tool];updateValue();render();
+                }
+            });
+            android.widget.HorizontalScrollView scroller=new android.widget.HorizontalScrollView(MainActivity.this);
+            LinearLayout bar=horizontalRow();scroller.addView(bar);
+            bar.addView(action("裁切",()->select(tool==-2?-1:-2)));
+            bar.addView(action("旋转",()->{angle=(angle+90)%360;select(-1);}));
+            bar.addView(action("水平镜像",()->{flipX=!flipX;select(-1);}));
+            bar.addView(action("垂直镜像",()->{flipY=!flipY;select(-1);}));
+            for(int k=0;k<labels.length;k++){int n=k;bar.addView(action(labels[k],()->select(n)));}
+            for(int i=0;i<bar.getChildCount();i++){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,dp(46));p.setMarginEnd(dp(5));bar.getChildAt(i).setLayoutParams(p);}
+            base.addView(scroller,matchWrap());
+            LinearLayout footer=horizontalRow();
+            footer.addView(action("重置编辑",()->{defaults();select(-1);}),new LinearLayout.LayoutParams(-2,dp(48)));
+            footer.addView(action("保存更改",()->{if(dirty())save(()->load(index));else toast("尚无更改");}),new LinearLayout.LayoutParams(0,dp(48),1));
+            TextView done=action("完成",()->{if(dirty())save(this::close);else close();});
+            done.setBackground(roundRect(0xFF5554CC,12));done.setTextColor(Color.WHITE);
+            footer.addView(done,new LinearLayout.LayoutParams(0,dp(48),1));base.addView(footer,matchWrap());
+            dialog.setContentView(base);dialog.setCancelable(false);
+            dialog.setOnKeyListener((d,k,e)->{
+                if(k!=android.view.KeyEvent.KEYCODE_BACK)return false;
+                if(e.getAction()==1&&!moving&&!saving){if(tool!=-1)select(-1);else confirm(this::close);}return true;
+            });
+            dialog.show();dialog.getWindow().setLayout(-1,-1);
+            if(Build.VERSION.SDK_INT>=33){
+                android.window.OnBackInvokedCallback back=()->{
+                    if(!moving&&!saving){if(tool!=-1)select(-1);else confirm(this::close);}
+                };
+                android.window.OnBackInvokedDispatcher dispatcher=dialog.getOnBackInvokedDispatcher();
+                dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,back);
+                dialog.setOnDismissListener(d->dispatcher.unregisterOnBackInvokedCallback(back));
+            }
+            load(0);
+        }
+        void updateValue(){value.setText(tool<0?" 拖动裁切框":" "+labels[tool]+" "+settings[tool]);}
+        void select(int id){
+            move(0);zoom.clearZoom();tool=id;crop.resetViewport();crop.setVisibility(View.GONE);
+            controls.setVisibility(tool==-1?View.GONE:View.VISIBLE);
+            slider.setVisibility(tool<0?View.INVISIBLE:View.VISIBLE);
+            if(tool>=0){slider.setMax(high[tool]-low[tool]);slider.setProgress(settings[tool]-low[tool]);}
+            updateValue();render();
+        }
+        void defaults(){
+            box=CropBox.FULL;flipX=flipY=false;angle=0;sx=sy=mx=my=.5;
+            java.util.Arrays.fill(settings,0);settings[2]=settings[3]=100;
+        }
+        boolean dirty(){
+            return angle!=0||flipX||flipY||box.width()<.999999||box.height()<.999999||
+                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0});
+        }
+        void refresh(){
+            counter.setText(saving?"正在保存…":"图像编辑   "+(index+1)+" / "+items.size());
+            strip.setVisibility(items.size()>1?View.VISIBLE:View.GONE);strip.reveal();
+        }
+        void load(int i){
+            index=i;defaults();raw=shown=null;move(0);next.setImageDrawable(null);current.setImageDrawable(null);
+            select(-1);refresh();
+            Bitmap hit=cache.get(items.get(i).uri);
+            if(hit!=null){raw=shown=hit;current.setScaleType(ImageView.ScaleType.FIT_CENTER);current.setImageBitmap(hit);}
+            for(int k:new int[]{i,i+1,i-1}){
+                if(k==i&&hit!=null)continue;
+                if(k<0||k>=items.size())continue;Uri uri=items.get(k).uri;
+                worker.execute(()->{
+                    if(closed||index!=i)return;
+                    try{
+                        Bitmap b=cache.get(uri);
+                        if(b==null){b=TimedMedia.photo(MainActivity.this,uri,1440,1440,null);cache.put(uri,b);}
+                        Bitmap image=b;runOnUiThread(()->{
+                            if(closed||index!=i)return;
+                            if(k==i){
+                                raw=image;
+                                if(tool==-1&&!dirty()){shown=image;current.setScaleType(ImageView.ScaleType.FIT_CENTER);current.setImageBitmap(image);}
+                                else render();
+                            }
+                            else if(current.getTranslationX()!=0)move(current.getTranslationX());
+                        });
+                    }catch(Exception|OutOfMemoryError ex){runOnUiThread(()->{if(!closed&&i==index&&k==i)toast("图片读取失败");});}
+                });
+            }
+        }
+        AnimationEdits edit(boolean uncropped){
+            return new AnimationEdits(uncropped?0:6,angle,flipX,flipY,settings[1],settings[2],settings[3],box,settings[5],settings[4])
+                .withExposure(settings[0]).withBlur(new Spot(sx,sy,.17,settings[6]));
+        }
+        Bitmap paint(Bitmap source,AnimationEdits edits,Spot pixels){
+            int[] s=FrameEditor.editedSize(source.getWidth(),source.getHeight(),edits);
+            Bitmap out=Bitmap.createBitmap(s[0],s[1],Bitmap.Config.ARGB_8888);
+            FrameEditor.drawBitmap(new android.graphics.Canvas(out),source,Color.TRANSPARENT,edits,FrameEditor.createPaint(edits));
+            Spot.finish(out,source,edits);if(pixels.power>0)Spot.mosaic(out,pixels,2);return out;
+        }
+        void render(){
+            int ticket=++generation;
+            if(pending!=null)pending.cancel(false);
+            Bitmap source=raw;if(source==null)return;
+            if(!dirty()&&tool!=-2){shown=source;current.setImageBitmap(source);layoutImage();return;}
+            AnimationEdits edits=edit(tool==-2);Spot pixels=new Spot(mx,my,.14,settings[7]);
+            pending=worker.submit(()->{
+                if(ticket!=generation)return;
+                try{
+                    Bitmap result=paint(source,edits,pixels);
+                    runOnUiThread(()->{
+                        if(ticket!=generation){result.recycle();return;}
+                        shown=result;current.setImageBitmap(result);layoutImage();
+                    });
+                }catch(Exception|OutOfMemoryError e){runOnUiThread(()->{if(ticket==generation)toast("预览失败");});}
+            });
+        }
+        RectF bounds(){
+            float w=deck.getWidth(),h=deck.getHeight(),r=Math.min(w/shown.getWidth(),h/shown.getHeight());
+            float x=(w-r*shown.getWidth())/2,y=(h-r*shown.getHeight())/2;
+            return new RectF(x,y,w-x,h-y);
+        }
+        void layoutImage(){
+            if(shown==null||deck.getWidth()<1||deck.getHeight()<1)return;
+            if(tool!=-2){current.setScaleType(ImageView.ScaleType.FIT_CENTER);return;}
+            crop.setVisibility(View.VISIBLE);current.setScaleType(ImageView.ScaleType.MATRIX);
+            android.graphics.Matrix matrix=new android.graphics.Matrix();
+            matrix.setRectToRect(new RectF(0,0,current.getDrawable().getIntrinsicWidth(),current.getDrawable().getIntrinsicHeight()),
+                crop.bind(bounds(),edit(false)),android.graphics.Matrix.ScaleToFit.FILL);current.setImageMatrix(matrix);
+        }
+        boolean touch(android.view.MotionEvent e){
+            if(saving||moving)return true;
+            int a=e.getActionMasked();
+            if((tool==6||tool==7)&&shown!=null&&a<=2){
+                RectF b=bounds();double x=(e.getX()-b.left)/b.width(),y=(e.getY()-b.top)/b.height();
+                if(tool==6){sx=x;sy=y;}else{mx=x;my=y;}
+                if(settings[tool]==0){settings[tool]=55;slider.setProgress(55);updateValue();}
+                render();return true;
+            }
+            if(tool!=-1||items.size()<2)return true;
+            if(a==0)down=e.getX();
+            float dx=e.getX()-down;
+            int dest=index+(dx<0?1:-1);
+            boolean valid=dest>=0&&dest<items.size();
+            if(a==2)move(valid?dx:dx*.14f);
+            if(a==3)move(0);
+            if(a==1){
+                if(valid&&Math.abs(dx)>deck.getWidth()*.22f)request(dest);
+                else slide(index);
+            }
+            return true;
+        }
+        void move(float dx){
+            current.setTranslationX(dx);int k=index+(dx<0?1:-1);
+            if(dx==0||k<0||k>=items.size()){next.setVisibility(View.GONE);return;}
+            Uri u=items.get(k).uri;Bitmap b=cache.get(u);next.setImageBitmap(b==null?strip.thumbs.get(u):b);
+            next.setVisibility(View.VISIBLE);next.setTranslationX(dx+(dx<0?deck.getWidth():-deck.getWidth()));
+        }
+        void slide(int target){
+            if(closed)return;
+            moving=true;float from=current.getTranslationX(),to=Integer.signum(index-target)*deck.getWidth();
+            android.animation.ValueAnimator anim=android.animation.ValueAnimator.ofFloat(from,to);
+            anim.setDuration(190);anim.addUpdateListener(a->move((float)a.getAnimatedValue()));
+            anim.addListener(new android.animation.AnimatorListenerAdapter(){
+                public void onAnimationEnd(android.animation.Animator a){
+                    moving=false;if(closed)return;
+                    if(target!=index)load(target);else move(0);
+                }
+            });anim.start();
+        }
+        void request(int i){if(i==index||moving||saving)return;confirm(()->slide(i));}
+        void confirm(Runnable then){
+            if(!dirty()){then.run();return;}
+            new AlertDialog.Builder(dialog.getContext()).setMessage("要保存更改吗？")
+                .setPositiveButton("是",(d,k)->save(then)).setNegativeButton("否",(d,k)->then.run())
+                .setNeutralButton("取消",(d,k)->slide(index)).setOnCancelListener(d->slide(index)).show();
+        }
+        Bitmap original(Uri uri)throws IOException{
+            String kind=ExtraImageFormats.kind(MainActivity.this,uri);
+            long limit=Math.min(48000000L,Runtime.getRuntime().maxMemory()/14);
+            if(!kind.isEmpty()){
+                int[] size=new int[2];
+                Bitmap b=ExtraImageFormats.decode(MainActivity.this,uri,kind,65535,65535,limit,size);
+                if(size[0]>b.getWidth()||size[1]>b.getHeight()){b.recycle();throw new IOException("图片过大，无法按原尺寸保存");}
+                return b;
+            }
+            return android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(getContentResolver(),uri),(d,info,s)->{
+                if((long)info.getSize().getWidth()*info.getSize().getHeight()>limit)throw new IllegalArgumentException("图片过大，无法按原尺寸保存");
+                d.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);
+            });
+        }
+        Runnable waiting;
+        String savedName(){
+            String name=items.get(index).name;
+            int dot=name.lastIndexOf('.');
+            return (dot>0?name.substring(0,dot):name)+"_编辑.png";
+        }
+        void save(Runnable then){
+            if(saving)return;
+            if(Build.VERSION.SDK_INT<29){
+                waiting=then;
+                Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("image/png").putExtra(Intent.EXTRA_TITLE,savedName());
+                startActivityForResult(intent,REQUEST_PHOTO_SAVE);return;
+            }
+            writeImage(null,then);
+        }
+        void destination(Uri uri){
+            Runnable then=waiting;waiting=null;
+            if(then==null||uri==null){move(0);return;}
+            for(SelectedItem item:items)if(item.uri.equals(uri)){move(0);toast("请选择新文件，保留原图");return;}
+            writeImage(uri,then);
+        }
+        void writeImage(Uri destination,Runnable then){
+            SelectedItem source=items.get(index);String name=savedName();
+            saving=true;refresh();base.setEnabled(false);slider.setEnabled(false);crop.setEnabled(false);
+            AnimationEdits e=edit(false);Spot pixels=new Spot(mx,my,.14,settings[7]);
+            worker.execute(()->{
+                Uri output=destination;Bitmap full=null,result=null;
+                android.content.ContentResolver resolver=getContentResolver();
+                boolean published=false;
+                try{
+                    full=original(source.uri);result=paint(full,e,pixels);full.recycle();
+                    if(destination==null){
+                        android.content.ContentValues attrs=new android.content.ContentValues();
+                        attrs.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name);
+                        attrs.put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"image/png");
+                        attrs.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,"Pictures/格式转换器");
+                        attrs.put(android.provider.MediaStore.MediaColumns.IS_PENDING,1);
+                        output=resolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,attrs);
+                    }
+                    if(output==null)throw new IOException("没有可用的保存位置");
+                    OutputStream stream=resolver.openOutputStream(output,"w");
+                    if(stream==null)throw new IOException("无法写入图片");
+                    try(OutputStream out=new BufferedOutputStream(stream,65536)){
+                        if(!result.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("PNG 编码失败");
+                    }
+                    if(destination==null){
+                        android.content.ContentValues attrs=new android.content.ContentValues();
+                        attrs.put(android.provider.MediaStore.MediaColumns.IS_PENDING,0);
+                        if(resolver.update(output,attrs,null,null)<1)throw new IOException("相册未能保存图片");
+                    }
+                    published=true;
+                    SelectedItem changed=new SelectedItem(output,name,"image/png",queryFileSize(output),SourceFormat.PNG);
+                    runOnUiThread(()->{
+                        int row=selectedItems.indexOf(source);unblock();
+                        if(closed||row<0){if(!closed)close();return;}
+                        items.set(index,changed);selectedItems.set(row,changed);
+                        clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();
+                        if(!isOutputFormatCompatible(selectedOutputFormat()))setSelectedOutputFormat(1);
+                        updateControlStates();refresh();toast(destination==null?"已保存到相册「格式转换器」":"已保存图片");then.run();
+                    });
+                }catch(Exception|OutOfMemoryError ex){
+                    if(destination==null&&output!=null&&!published)try{resolver.delete(output,null,null);}catch(Exception ignored){}
+                    runOnUiThread(()->{if(!closed){unblock();refresh();move(0);toast("未保存："+safeMessage(ex));}});
+                }finally{if(full!=null&&!full.isRecycled())full.recycle();if(result!=null)result.recycle();}
+            });
+        }
+        void unblock(){
+            saving=false;base.setEnabled(true);slider.setEnabled(true);crop.setEnabled(true);
+        }
+        final class Strip extends View {
+            final android.util.LruCache<Uri,Bitmap> thumbs=new android.util.LruCache<>(Math.max(48,getResources().getDisplayMetrics().widthPixels/dp(12)+8));
+            final Set<Uri> queued=new HashSet<>();
+            final android.graphics.Paint pen=new android.graphics.Paint(3);
+            float stride=dp(62),offset,last,start,span;
+            boolean dragged;
+            Strip(){super(MainActivity.this);setContentDescription("图片列表，双指缩放，轻点切换");}
+            void clamp(){offset=Math.max(0,Math.min(offset,(items.size()-1)*stride+dp(62)-getWidth()));invalidate();}
+            void reveal(){
+                offset=Math.max(index*stride+dp(62)-getWidth(),Math.min(index*stride,offset));clamp();
+            }
+            @Override protected void onSizeChanged(int w,int h,int ow,int oh){reveal();}
+            @Override protected void onDraw(android.graphics.Canvas c){
+                if(closed)return;
+                float side=dp(56),y=dp(6);
+                for(int k=Math.max(0,(int)((offset-side)/stride));k<items.size()&&k*stride-offset<getWidth();k++){
+                    Uri u=items.get(k).uri;Bitmap b=thumbs.get(u);
+                    float x=k*stride-offset+dp(3);RectF r=new RectF(x,y,x+side,y+side);
+                    pen.setStyle(android.graphics.Paint.Style.FILL);pen.setColor(0xFF383842);c.drawRoundRect(r,6,6,pen);
+                    if(b!=null){
+                        int dx=Math.max(0,(b.getWidth()-b.getHeight())/2),dy=Math.max(0,(b.getHeight()-b.getWidth())/2);
+                        c.drawBitmap(b,new android.graphics.Rect(dx,dy,b.getWidth()-dx,b.getHeight()-dy),r,pen);
+                    }else if(queued.add(u))worker.execute(()->{
+                        Bitmap small=null;try{small=TimedMedia.photo(MainActivity.this,u,160,160,null);}catch(Exception|OutOfMemoryError ignored){}
+                        Bitmap image=small;runOnUiThread(()->{if(!closed&&image!=null){queued.remove(u);thumbs.put(u,image);invalidate();}});
+                    });
+                }
+                float x=index*stride-offset+dp(3);
+                pen.setStyle(android.graphics.Paint.Style.STROKE);pen.setStrokeWidth(dp(3));pen.setColor(0xFFC0B8FF);
+                c.drawRoundRect(x,y,x+(index==items.size()-1?side:Math.min(side,stride)),y+side,6,6,pen);
+            }
+            @Override public boolean onTouchEvent(android.view.MotionEvent e){
+                int a=e.getActionMasked();float x=e.getX();
+                if(a==0){start=last=x;dragged=false;span=0;}
+                if(e.getPointerCount()>1){
+                    dragged=true;float s=(float)Math.hypot(e.getX(1)-x,e.getY(1)-e.getY());
+                    float focus=(x+e.getX(1))/2;
+                    if(span>0&&a==2){float old=stride;stride=Math.min(dp(84),Math.max(dp(12),old*s/span));offset=(offset+focus)*stride/old-focus;clamp();}
+                    span=s;if(a==6){span=0;last=e.getX(e.getActionIndex()==0?1:0);}
+                }else if(a==2){if(Math.abs(x-start)>dp(5))dragged=true;if(dragged){offset+=last-x;clamp();}last=x;}
+                else if(a==1&&!dragged){int i=(int)((offset+x)/stride);if(i<items.size())request(i);}
+                return true;
+            }
+        }
+    }
+
     private static final int REQUEST_COLLAGE=1011;
     private Button collageButton;
     private CollageEditor collageEditor;
@@ -7248,9 +7652,10 @@ public class MainActivity extends Activity {
     private boolean collageFormat(int f){return isStaticOutputFormat(f)||f==3||f==12||(f==11||f==ORIGINAL)&&(selectedItems.isEmpty()||selectedItems.stream().anyMatch(i->i.still()||i.sourceFormat==SourceFormat.GIF));}
     private void collageControls(int f){
         if(collageButton==null)return;
-        boolean visible=collageFormat(f);collageButton.setVisibility(visible?View.VISIBLE:View.GONE);
-        collageButton.setEnabled(!busy&&visible);applyEditButtonStyle(collageButton,!busy&&visible);
-        LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)collageButton.getLayoutParams();int margin=hasEditableSource()?dp(6):0;if(lp.getMarginStart()!=margin){lp.setMarginStart(margin);collageButton.setLayoutParams(lp);}
+        boolean visible=collageFormat(f)||selectedItems.stream().anyMatch(i->i.still()&&i.parts==null);
+        for(Button b:new Button[]{photoButton,collageButton}){
+            b.setVisibility(visible?View.VISIBLE:View.GONE);b.setEnabled(!busy&&visible);applyEditButtonStyle(b,!busy&&visible);
+        }
     }
     private void showCollage(){
         if(busy||collageEditor!=null)return;
@@ -7970,6 +8375,7 @@ public class MainActivity extends Activity {
     private void showGuide(){
         new AlertDialog.Builder(this).setTitle("使用说明")
                 .setMessage("【操作】\n软件支持多个格式的互转。\n建议先添加文件（一个或多个），再选输出格式，随后设置参数，设置完毕后导出。如需要剪辑，可在设置参数前先进行剪辑。\n\n"
+                    +"【图像编辑】\n单图可用＋追加。双指缩放预览，点还原恢复显示。多图时，左右滑动切换，双指缩放下方缩略条。裁切时可拖动边角或双指缩放，模糊和马赛克可在图上点选位置。保存会生成 PNG 副本，不会改动源文件。\n\n"
                     +"【剪辑】\n软件提供基础剪辑功能，支持分割、变速、重叠、音视频分离、声音导入与调整、画面调整等多种功能，可以胜任大部分剪辑任务。\n\n"
                     +"【功能、格式与参数】\n输出格式：视频——MP4（AV1）支持大多数手机，压缩效率和质量均较高，如手机支持，推荐优先选择。\n图片——JPG、JPEG为常见的压缩效率较高的图片格式；WebP 兼顾体积和画质，很多场景都很好用；PDF 更适合分享和打印；TXT、DOCX 之类主要用于文本内容转换。文档转换会尽量保留正文，但不同来源文件的版式不一定完全一致。\n想保留透明背景，优先 PNG、WebP 或 GIF；想做动图就选 GIF。\n\n"
                     +"分辨率：主要影响图像的质量和清晰度。分辨率越高，图像越清晰。\n\n"
@@ -8276,7 +8682,9 @@ public class MainActivity extends Activity {
             showPanel(-1);
         }
         void clearVisualScope(){allSpots.setChecked(false);allGeometry.setChecked(false);allColor.setChecked(false);}
+        ZoomPane previewZoom;
         void showPanel(int wanted){
+            if(previewZoom!=null)previewZoom.clearZoom();
             clearVisualScope();
             panel=panel==wanted?-1:wanted;
             if(panel!=3){maskSession=false;maskBefore=null;legacyBlurBefore=null;}
@@ -8311,9 +8719,8 @@ public class MainActivity extends Activity {
             android.util.DisplayMetrics metrics=getResources().getDisplayMetrics();
             int w=frame.width()>0?frame.width():metrics.widthPixels;
             int h=frame.height()>0?frame.height():metrics.heightPixels;
-            int width=Math.min(dp(1100),w-Math.min(dp(12),w/25));
-            int height=h-Math.min(dp(16),h/30);
-            dialog.getWindow().setLayout(width,height);
+            int width=w,height=h;
+            dialog.getWindow().setLayout(-1,-1);
             // A second column keeps adjustment panels from covering landscape previews.
             boolean landscape=width>height*1.25f && height<dp(620);
             int space=landscape?Math.min(Math.max(dp(300),width/2),width*3/5):width;
@@ -8346,8 +8753,8 @@ public class MainActivity extends Activity {
             body.requestLayout();
         }
         void open(List<SelectedItem> inputs){
-            body.setBackground(roundRect(0xFF191A21,18));
-            body.setClipToOutline(true);
+            body.setBackgroundColor(0xFF191A21);
+            body.setFitsSystemWindows(true);
             body.addView(stage,new LinearLayout.LayoutParams(-1,0,1));
             body.addView(controls,matchWrap());
             player.setContentDescription("剪辑预览");bind(player,this::playPause);
@@ -8534,7 +8941,10 @@ public class MainActivity extends Activity {
             historyNoticeView.setBackground(roundRect(0xE631313B,9));historyNoticeView.setVisibility(View.GONE);
             FrameLayout.LayoutParams noticeParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
             noticeParams.bottomMargin=dp(12);preview.addView(historyNoticeView,noticeParams);
-            stage.addView(preview,new LinearLayout.LayoutParams(-1,0,1));
+            TextView resetZoom=text("还原",15,0xFFD2CFFF,true);resetZoom.setGravity(Gravity.CENTER);
+            previewZoom=new ZoomPane(preview,resetZoom,()->panel==-1&&selected==null&&!choosingCover&&!editingInset&&!loading);
+            stage.addView(previewZoom,new LinearLayout.LayoutParams(-1,0,1));
+            stage.addView(resetZoom,new LinearLayout.LayoutParams(-1,dp(38)));
             FrameLayout transport=new FrameLayout(MainActivity.this);
             transport.setBackgroundColor(0xFF111114);
             clock.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
@@ -8579,7 +8989,7 @@ public class MainActivity extends Activity {
             controls.addView(footer,matchWrap());
             setupCover();setupInsetBar();
 
-            dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Dialog_NoActionBar);
+            dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_NoActionBar);
             if(Build.VERSION.SDK_INT<33)dialog.setOnKeyListener((d,key,e)->{
                 if(key!=android.view.KeyEvent.KEYCODE_BACK)return false;
                 if(e.getAction()==android.view.KeyEvent.ACTION_UP&&!e.isCanceled())backOneLevel();
@@ -9070,6 +9480,7 @@ public class MainActivity extends Activity {
             if(panel==3)showPanel(-1);
         }
         void selectCue(CaptionTrack.Cue cue,long at,boolean edit){
+            if(previewZoom!=null)previewZoom.clearZoom();
             if(cue==null){clearCue();return;}
             pause();clearMusicSelection();
             if(panel>=0&&!(panel==3&&cue.mask()&&mosaic!=cue.blur()))showPanel(-1);
@@ -9586,6 +9997,7 @@ public class MainActivity extends Activity {
             });
         }
         void newInset(Uri uri,VideoFrameDecoder.Info info){
+            if(previewZoom!=null)previewZoom.clearZoom();
             long a=cursor()>=total()-10000?0:cursor();
             editInset(new Inset(uri,info,a,Math.min(total(),a+info.durationUs),0,.76f,.24f,.36f));
         }
@@ -9668,6 +10080,7 @@ public class MainActivity extends Activity {
             controls.addView(coverBar,matchWrap());
         }
         void beginCover(){
+            if(previewZoom!=null)previewZoom.clearZoom();
             if(loading||closed||index<0)return;
             pause();
             if(panel>=0)showPanel(-1);
@@ -12781,7 +13194,7 @@ public class MainActivity extends Activity {
 
     private void setBusy(boolean value) {
         busy = value;
-        if(collageButton!=null)collageButton.setEnabled(!value&&collageFormat(selectedOutputFormat()));
+        if(collageButton!=null){collageButton.setEnabled(!value);photoButton.setEnabled(!value);}
         batchBox.setEnabled(!value);archiveBox.setEnabled(!value);planButton.setEnabled(!value&&sourcePlan!=null);
 
         addButton.setEnabled(!value);
@@ -13131,7 +13544,7 @@ public class MainActivity extends Activity {
                 break;
             }
         }
-        if(allNoOp&&selectedItems.size()==1&&collageFiles.stream().anyMatch(f->Uri.fromFile(f).equals(selectedItems.get(0).uri)))return ActionState.enabled("导出拼接图", "直接保存生成的图片");
+        if(allNoOp&&!collageFiles.isEmpty()&&selectedItems.stream().anyMatch(i->"file".equals(i.uri.getScheme())&&collageFiles.contains(new File(i.uri.getPath()))))return ActionState.enabled("导出图片", "直接保存生成的图片");
         if (allNoOp && !archiveBox.isChecked()&&byteLimit==0) {
             String formatName = staticFormatName(format);
             return ActionState.disabled("所选图片已经是 " + formatName
@@ -13997,6 +14410,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if(photos!=null)photos.close();
         if(currentDrawer!=null)currentDrawer.dialog.dismiss();
         if(collageEditor!=null)collageEditor.dialog.dismiss();
         for(File file:collageFiles)file.delete();
@@ -24271,6 +24685,60 @@ public class EditStoreTest {
         assertEquals(4,FormatHabit.predict(returned));
         assertEquals(-1,FormatHabit.predict(FormatHabit.add(returned,8)));
         assertEquals(4,FormatHabit.predict(FormatHabit.add(stable,7)));
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/ZoomPane.java': r'''package com.qi.formatconverter;
+
+import android.view.*;
+import android.widget.FrameLayout;
+import java.util.function.BooleanSupplier;
+
+/** Preview-only transform. Leave the entire gesture to the active editing tool. */
+final class ZoomPane extends FrameLayout {
+    final View content,reset;
+    final BooleanSupplier idle;
+    private float scale=1,x,y,span;
+    private boolean taken;
+    ZoomPane(View child,View reset,BooleanSupplier idle){
+        super(child.getContext());content=child;this.idle=idle;this.reset=reset;
+        addView(child,new LayoutParams(-1,-1));reset.setVisibility(GONE);
+        reset.setOnClickListener(v->clearZoom());
+    }
+    void clearZoom(){scale=1;apply(0,0);}
+    private void apply(float dx,float dy){
+        float w=Math.max(0,scale-1)*getWidth()/2,h=Math.max(0,scale-1)*getHeight()/2;
+        content.setScaleX(scale);content.setScaleY(scale);
+        content.setTranslationX(Math.max(-w,Math.min(w,dx)));
+        content.setTranslationY(Math.max(-h,Math.min(h,dy)));
+        reset.setVisibility(scale==1?GONE:VISIBLE);
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent e){
+        int a=e.getActionMasked(),n=e.getPointerCount();
+        if(a==MotionEvent.ACTION_DOWN){taken=idle.getAsBoolean()&&scale!=1;span=0;}
+        if(!taken&&a==MotionEvent.ACTION_POINTER_DOWN&&idle.getAsBoolean()){
+            MotionEvent cancel=MotionEvent.obtain(e);cancel.setAction(MotionEvent.ACTION_CANCEL);
+            super.dispatchTouchEvent(cancel);cancel.recycle();taken=true;
+            getParent().requestDisallowInterceptTouchEvent(true);
+        }
+        if(!taken)return super.dispatchTouchEvent(e);
+        float cx=e.getX(),cy=e.getY(),s=0;
+        if(n>=2){
+            s=(float)Math.hypot(cx-e.getX(1),cy-e.getY(1));
+            cx=(cx+e.getX(1))/2;cy=(cy+e.getY(1))/2;
+        }
+        if(a==MotionEvent.ACTION_MOVE){
+            float old=scale;
+            if(s>0&&span>0)scale=Math.min(8,Math.max(.5f,old*s/span));
+            float dx=x-getWidth()/2f,dy=y-getHeight()/2f;
+            apply(cx-getWidth()/2f+(content.getTranslationX()-dx)*scale/old,
+                  cy-getHeight()/2f+(content.getTranslationY()-dy)*scale/old);
+        }else if(a==MotionEvent.ACTION_POINTER_UP){
+            int k=e.getActionIndex()==0?1:0;cx=e.getX(k);cy=e.getY(k);s=0;
+        }else if(a==MotionEvent.ACTION_CANCEL||a==MotionEvent.ACTION_UP){
+            taken=false;if(Math.abs(scale-1)<.025f)clearZoom();
+        }
+        x=cx;y=cy;span=s;return true;
     }
 }
 ''',
