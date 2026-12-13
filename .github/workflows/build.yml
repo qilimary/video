@@ -1,4 +1,4 @@
-name: Build Format Converter v8.5.3
+name: Build Format Converter v8.6.1
 
 on:
   push:
@@ -59,13 +59,13 @@ jobs:
       - name: Verify and package APK
         run: |
           set -euo pipefail
-          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.5.3.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.5.3.apk
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.5.3.apk
-          sha256sum FormatConverter-v8.5.3.apk
+          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.6.1.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.6.1.apk
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.6.1.apk
+          sha256sum FormatConverter-v8.6.1.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: FormatConverter-v8.5.3
-          path: FormatConverter-v8.5.3.apk
+          name: FormatConverter-v8.6.1
+          path: FormatConverter-v8.6.1.apk
           compression-level: 0
           if-no-files-found: error
