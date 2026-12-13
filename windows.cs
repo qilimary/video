@@ -26,7 +26,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.3.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.4.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {
@@ -1588,6 +1588,133 @@ static class Documents {
 
 // UI start
 #if !TEST
+// Layout units are independent of output DPI. The same rectangles drive the preview and export.
+sealed class CollagePlan {
+    internal sealed class Item {
+        internal string File;internal BitmapSource Thumb;internal int W,H,Rotation;internal bool? Fill;internal double X,Y,Scale=1,Trim,Left,Top,Right,Bottom;
+        internal bool Cropped{get{return Left+Top+Right+Bottom>0;}}
+        internal double SourceW{get{return W*(1-Left-Right);}}internal double SourceH{get{return H*(1-Top-Bottom);}}
+        internal double Ratio{get{return Rotation%180==0?SourceW/SourceH:SourceH/SourceW;}}
+    }
+    internal readonly List<Rect> Boxes=new List<Rect>();internal double Width=1,Height=1;
+    internal static double Limit(double v,double lo,double hi){return Math.Max(lo,Math.Min(hi,v));}
+    internal static CollagePlan Build(List<Item> a,int mode,int cols,double g,double e,int comic){
+        var p=new CollagePlan();int n=a.Count;if(n==0)return p;double b=1000,y=e;g=Limit(g,0,100);e=Limit(e,0,100);
+        if(mode==1){foreach(var i in a){double w=b*i.Ratio;p.Boxes.Add(new Rect(y,e,w,b));y+=w+g;}p.Width=y-g+e;p.Height=b+2*e;}
+        else if(mode==2){cols=Math.Max(1,Math.Min(Math.Min(6,n),cols));double c=(b-(cols-1)*g)/cols;for(int k=0;k<n;k++)p.Boxes.Add(new Rect(e+k%cols*(c+g),e+k/cols*(c+g),c,c));p.Width=b+2*e;p.Height=2*e+Math.Ceiling(n/(double)cols)*(c+g)-g;}
+        else if(mode==3){foreach(var i in a){double w=Limit(i.Scale,.05,3)*Math.Min(600,600*i.Ratio),h=w/i.Ratio;p.Boxes.Add(new Rect(e+i.X*b-w/2,e+i.Y*b-h/2,w,h));}p.Width=p.Height=b+2*e;}
+        else if(mode==4){for(int k=0,row=0;k<n;row++){int count=Math.Min(n-k,(comic==1?row%2==0:row%2==1)?1:2);double h=count==1?b*.59:b*.64;if(count==1)p.Boxes.Add(new Rect(e,y,b,h));else{double available=b-g,f=comic==2?.5:row%2==0?.62:.38;p.Boxes.Add(new Rect(e,y,available*f,h));p.Boxes.Add(new Rect(e+available*f+g,y,available*(1-f),h));}k+=count;y+=h+g;}p.Width=b+2*e;p.Height=y-g+e;}
+        else{foreach(var i in a){double h=b/i.Ratio*(1-Limit(i.Trim,0,.8));p.Boxes.Add(new Rect(e,y,b,h));y+=h+g;}p.Width=b+2*e;p.Height=y-g+e;}
+        return p;
+    }
+    internal int Hit(Point p){for(int i=Boxes.Count-1;i>=0;i--)if(Boxes[i].Contains(p))return i;return -1;}
+    internal int[] Pixels(double preferred,long budget,int maxSide){double s=Math.Min(Math.Max(.001,preferred),Math.Min(maxSide/Math.Max(Width,Height),Math.Sqrt(budget/(Width*Height))));return new[]{Math.Max(1,(int)Math.Floor(Width*s)),Math.Max(1,(int)Math.Floor(Height*s))};}
+    internal static int Diff(int a,int b){return Math.Abs((a>>16&255)-(b>>16&255))+Math.Abs((a>>8&255)-(b>>8&255))+Math.Abs((a&255)-(b&255));}
+    internal static int Overlap(int[] a,int ah,int[] b,int bh,int w){
+        if(w<16||ah<24||bh<24||a.Length!=w*ah||b.Length!=w*bh)return 0;
+        int max=(int)(Math.Min(ah,bh)*.75),min=Math.Max(12,(int)(Math.Min(ah,bh)*.08)),chosen=0;double best=1e9,second=1e9;var scores=Enumerable.Repeat(1e9,max+1).ToArray();
+        for(int n=min;n<=max;n++){long err=0,texture=0;int samples=0;for(int y=2;y<n-2;y+=2)for(int x=3;x<w-3;x+=3){int p=a[(ah-n+y)*w+x],q=b[y*w+x],r=b[y*w+x+2];err+=Diff(p,q);texture+=Diff(q,r);samples++;}if(samples==0||texture/(double)samples<12)continue;double score=err/(double)samples;scores[n]=score;if(score<best){best=score;chosen=n;}}
+        if(chosen==0||best>13)return 0;for(int n=min;n<=max;n++)if(Math.Abs(n-chosen)>3)second=Math.Min(second,scores[n]);return second-best>=5?chosen:0;
+    }
+}
+sealed class CollageWindow {
+    readonly Window win;readonly List<CollagePlan.Item> photos=new List<CollagePlan.Item>();readonly CancellationTokenSource stop=new CancellationTokenSource();
+    readonly Canvas preview=new Canvas{Background=new SolidColorBrush(Color.FromRgb(35,37,44)),ClipToBounds=true};readonly ListBox thumbs=new ListBox{Height=100};
+    readonly ComboBox modes=new ComboBox(),columns=new ComboBox(),comic=new ComboBox(),background=new ComboBox(),format=new ComboBox();
+    readonly Slider gap=new Slider{Minimum=0,Maximum=80,Width=120},edge=new Slider{Minimum=0,Maximum=80,Width=120};readonly TextBlock info=new TextBlock{Margin=new Thickness(8)};
+    readonly Button save=new Button{Content="导出拼接图"},match=new Button{Content="自动去除截图重叠"};
+    readonly List<Control> actions=new List<Control>();int selected=-1;bool busy,closed,updating,matched,dragging,moved;int previousMode=-1;Point last,down;int started=-1;double scale=1,ox,oy;CollagePlan layout;
+    int Mode{get{return Math.Max(0,modes.SelectedIndex);}}int Cols{get{return columns.SelectedIndex+1;}}int Comic{get{return Math.Max(0,comic.SelectedIndex);}}Brush Bg{get{return new[]{Brushes.White,Brushes.Black,Brushes.Transparent,Brushes.LightGray}[Math.Max(0,background.SelectedIndex)];}}
+    static bool IsImage(string p){return Regex.IsMatch(Path.GetExtension(p),@"^\.(png|jpe?g|bmp|tiff?|webp|avif|heic|tga|ico|ppm|pgm|jxl|jfif|gif)$",RegexOptions.IgnoreCase);}
+    internal CollageWindow(Window owner,IEnumerable<string> initial){
+        win=new Window{Owner=owner,Title="图片拼接",Width=1000,Height=740,MinWidth=680,MinHeight=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=new SolidColorBrush(Color.FromRgb(245,246,249)),FontFamily=new FontFamily("Microsoft YaHei UI")};
+        var root=new DockPanel{Margin=new Thickness(12)};win.Content=root;
+        var top=new WrapPanel();DockPanel.SetDock(top,Dock.Top);root.Children.Add(top);ButtonAt(top,"＋ 添加图片",Pick);ButtonAt(top,"删除",()=>{if(Valid()){photos.RemoveAt(selected);selected=Math.Min(selected,photos.Count-1);InvalidateMatch();Refresh(true);}});ButtonAt(top,"前移",()=>Move(-1));ButtonAt(top,"后移",()=>Move(1));ButtonAt(top,"旋转",()=>{if(Valid()){photos[selected].Rotation=(photos[selected].Rotation+90)%360;InvalidateMatch();Refresh(false);}});ButtonAt(top,"裁剪",Crop);ButtonAt(top,"填满 / 完整",()=>{if(Valid()){photos[selected].Fill=!(photos[selected].Fill??(Mode==4));Refresh(false);}});ButtonAt(top,"缩小",()=>Zoom(.9));ButtonAt(top,"放大",()=>Zoom(1.1));
+        var bottom=new StackPanel();DockPanel.SetDock(bottom,Dock.Bottom);root.Children.Add(bottom);
+        var row=new WrapPanel();bottom.Children.Add(row);Choice(row,"拼接",modes,new[]{"纵向长图","横向拼接","宫格拼接","自由拼接","漫画拼接"},0);Choice(row,"列数",columns,new[]{"1","2","3","4","5","6"},1);Choice(row,"漫画",comic,new[]{"双格优先","大格优先","均分漫画"},1);Choice(row,"背景",background,new[]{"白色","黑色","透明","灰色"},0);Label(row,"间距");row.Children.Add(gap);Label(row,"外边框");row.Children.Add(edge);actions.Add(gap);actions.Add(edge);
+        var footer=new WrapPanel();bottom.Children.Add(footer);match.Margin=new Thickness(3);footer.Children.Add(match);match.Click+=(s,e)=>Match();Choice(footer,"输出格式",format,new[]{"PNG","JPEG","WebP","BMP","TIFF","GIF"},0);save.Margin=new Thickness(8,3,3,3);save.Padding=new Thickness(15,5,15,5);footer.Children.Add(save);save.Click+=(s,e)=>Save();footer.Children.Add(info);
+        DockPanel.SetDock(thumbs,Dock.Bottom);root.Children.Add(thumbs);thumbs.SetValue(ScrollViewer.HorizontalScrollBarVisibilityProperty,ScrollBarVisibility.Auto);thumbs.SetValue(ScrollViewer.VerticalScrollBarVisibilityProperty,ScrollBarVisibility.Disabled);
+        var template=new ItemsPanelTemplate(new FrameworkElementFactory(typeof(StackPanel)));template.VisualTree.SetValue(StackPanel.OrientationProperty,Orientation.Horizontal);thumbs.ItemsPanel=template;thumbs.SelectionChanged+=(s,e)=>{if(!updating&&!busy){selected=thumbs.SelectedIndex;Refresh(false);}};
+        root.Children.Add(preview);preview.SizeChanged+=(s,e)=>Draw();preview.MouseLeftButtonDown+=Down;preview.MouseMove+=MovePointer;preview.MouseLeftButtonUp+=Up;preview.LostMouseCapture+=(s,e)=>dragging=false;preview.MouseWheel+=(s,e)=>{if(Mode==3&&Valid()){Zoom(e.Delta>0?1.1:.9);e.Handled=true;}};
+        foreach(var box in new[]{modes,columns,comic,background})box.SelectionChanged+=(s,e)=>{if(Mode!=previousMode){previousMode=Mode;InvalidateMatch();if(Mode==4&&gap.Value==0)gap.Value=10;}Refresh(false);};gap.ValueChanged+=(s,e)=>Refresh(false);edge.ValueChanged+=(s,e)=>Refresh(false);
+        win.Closed+=(s,e)=>{closed=true;stop.Cancel();};win.Loaded+=(s,e)=>{Refresh(true);var a=initial.Where(IsImage).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();if(a.Length>0)Load(a);else Pick();};
+    }
+    internal void Show(){win.ShowDialog();}
+    static void Label(Panel p,string s){p.Children.Add(new TextBlock{Text=s,Margin=new Thickness(6,5,3,3),VerticalAlignment=VerticalAlignment.Center});}
+    void Choice(Panel p,string title,ComboBox c,string[] items,int pos){Label(p,title);foreach(var x in items)c.Items.Add(x);c.SelectedIndex=pos;c.Margin=new Thickness(3);c.MinWidth=76;p.Children.Add(c);actions.Add(c);}
+    void ButtonAt(Panel p,string title,Action f){var b=new Button{Content=title,Padding=new Thickness(8,5,8,5),Margin=new Thickness(3)};p.Children.Add(b);actions.Add(b);b.Click+=(s,e)=>{if(!busy)f();};}
+    bool Valid(){return selected>=0&&selected<photos.Count;}
+    void Pick(){if(busy)return;var d=new OpenFileDialog{Title="选择拼接图片",Multiselect=true,Filter="图片|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.avif;*.tif;*.tiff;*.ico;*.tga;*.ppm;*.pgm;*.jxl;*.jfif|所有文件|*.*"};if(d.ShowDialog(win)==true)Load(d.FileNames);}
+    static BitmapSource Read(string file,int cap,CancellationToken ct){
+        ct.ThrowIfCancellationRequested();string tmp=null;
+        try{
+            // WPF handles common formats; FFmpeg handles unsupported codecs and normalizes orientation.
+            // Use FFmpeg for all inputs to keep orientation and the first frame consistent.
+            tmp=Path.Combine(Path.GetTempPath(),"fc-collage-"+Guid.NewGuid().ToString("N")+".png");
+            Engine.Run(Engine.Input(file)+"-frames:v 1 -an -vf "+Engine.Q("scale=w='min(iw,"+cap+")':h='min(ih,"+cap+")':force_original_aspect_ratio=decrease")+" -update 1 "+Engine.Q(tmp),ct);
+            using(var stream=File.OpenRead(tmp)){var b=new BitmapImage();b.BeginInit();b.CacheOption=BitmapCacheOption.OnLoad;b.StreamSource=stream;b.EndInit();b.Freeze();return b;}
+        }finally{if(tmp!=null&&File.Exists(tmp))File.Delete(tmp);}
+    }
+    async void Load(IEnumerable<string> paths){if(busy||closed)return;var input=paths.Where(IsImage).Distinct(StringComparer.OrdinalIgnoreCase).Where(x=>!photos.Any(p=>string.Equals(x,p.File,StringComparison.OrdinalIgnoreCase))).Take(60-photos.Count).ToArray();if(input.Length==0)return;busy=true;Refresh(false);
+        var got=new List<CollagePlan.Item>();var errors=new List<string>();try{await Task.Run(()=>{foreach(string file in input){stop.Token.ThrowIfCancellationRequested();try{var meta=Engine.Probe(file,stop.Token);var b=Read(file,256,stop.Token);got.Add(new CollagePlan.Item{File=file,Thumb=b,W=meta.W,H=meta.H});}catch(Exception ex){stop.Token.ThrowIfCancellationRequested();errors.Add(Path.GetFileName(file)+"："+ex.Message);}}},stop.Token);
+        if(!closed){foreach(var p in got){int k=photos.Count;p.X=.2+k%3*.3;p.Y=.2+k/3%3*.3;photos.Add(p);}if(selected<0&&photos.Count>0)selected=0;InvalidateMatch();if(errors.Count>0)MessageBox.Show(win,string.Join("\n",errors.Take(4)),"部分图片无法读取");}}
+        catch(OperationCanceledException){}finally{busy=false;if(!closed)Refresh(true);}}
+    void Crop(){if(!Valid())return;var p=photos[selected];var dialog=new Window{Owner=win,Title="裁剪原图四边",Width=360,Height=330,WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize};var panel=new StackPanel{Margin=new Thickness(15)};dialog.Content=panel;var values=new[]{p.Left,p.Top,p.Right,p.Bottom};var labels=new[]{"左侧","顶部","右侧","底部"};for(int k=0;k<4;k++){int n=k;var text=new TextBlock{Text=labels[k]+" "+Math.Round(values[k]*100)+"%"};panel.Children.Add(text);var bar=new Slider{Minimum=0,Maximum=45,Value=values[k]*100,Margin=new Thickness(0,0,0,7)};panel.Children.Add(bar);bar.ValueChanged+=(s,e)=>{values[n]=e.NewValue/100;text.Text=labels[n]+" "+Math.Round(e.NewValue)+"%";};}var row=new WrapPanel();panel.Children.Add(row);Button ok=new Button{Content="确定",Padding=new Thickness(10,4,10,4)},reset=new Button{Content="还原",Padding=new Thickness(10,4,10,4)},cancel=new Button{Content="取消",Padding=new Thickness(10,4,10,4)};row.Children.Add(ok);row.Children.Add(reset);row.Children.Add(cancel);ok.Click+=(s,e)=>{p.Left=values[0];p.Top=values[1];p.Right=values[2];p.Bottom=values[3];InvalidateMatch();Refresh(false);dialog.Close();};reset.Click+=(s,e)=>{p.Left=p.Top=p.Right=p.Bottom=0;InvalidateMatch();Refresh(false);dialog.Close();};cancel.Click+=(s,e)=>dialog.Close();dialog.ShowDialog();}
+    void InvalidateMatch(){matched=false;foreach(var p in photos)p.Trim=0;}
+    void Move(int d){if(!Valid()||selected+d<0||selected+d>=photos.Count)return;var p=photos[selected];photos.RemoveAt(selected);selected+=d;photos.Insert(selected,p);InvalidateMatch();Refresh(true);}
+    void Zoom(double by){if(Mode!=3||!Valid()||busy)return;photos[selected].Scale=CollagePlan.Limit(photos[selected].Scale*by,.05,3);Refresh(false);}
+    int[] Dimensions(){double p=.001;foreach(var i in photos){double w=i.Rotation%180==0?i.SourceW:i.SourceH,h=i.Rotation%180==0?i.SourceH:i.SourceW;p=Math.Max(p,(Mode==1?h:w)/1000.0);}if(Mode==2)p*=Math.Min(Cols,Math.Max(1,photos.Count));else if(Mode==4&&photos.Count>1)p*=1.8;else if(Mode==3)p*=1.6;return layout.Pixels(Math.Min(4.096,p),36_000_000,16384);}
+    void Refresh(bool rebuild){if(closed)return;layout=CollagePlan.Build(photos,Mode,Cols,gap.Value,edge.Value,Comic);var d=Dimensions();info.Text=busy?"正在处理…":photos.Count+" 张 · "+d[0]+" × "+d[1]+(matched?" · 已匹配重叠":"");
+        foreach(var c in actions)c.IsEnabled=!busy;columns.Visibility=Mode==2?Visibility.Visible:Visibility.Collapsed;comic.Visibility=Mode==4?Visibility.Visible:Visibility.Collapsed;match.Visibility=Mode==0?Visibility.Visible:Visibility.Collapsed;match.IsEnabled=!busy&&photos.Count>1;match.Content=matched?"恢复原始拼接":"自动去除截图重叠";save.IsEnabled=!busy&&photos.Count>0;thumbs.IsEnabled=!busy;
+        updating=true;if(rebuild){thumbs.Items.Clear();foreach(var p in photos){var t=new StackPanel{Width=82};t.Children.Add(new Image{Source=p.Thumb,Height=62,Stretch=Stretch.Uniform});t.Children.Add(new TextBlock{Text=Path.GetFileName(p.File),TextTrimming=TextTrimming.CharacterEllipsis,FontSize=10});thumbs.Items.Add(t);}}thumbs.SelectedIndex=selected;updating=false;Draw();}
+    static void Paint(DrawingContext dc,BitmapSource src,CollagePlan.Item p,Rect box,int mode){
+        dc.PushClip(new RectangleGeometry(box));double trim=mode==0?CollagePlan.Limit(p.Trim,0,.8):0;
+        if(trim>0&&p.Rotation==0){int cut=Math.Min(src.PixelHeight-1,(int)Math.Round(src.PixelHeight*trim));var crop=new CroppedBitmap(src,new Int32Rect(0,cut,src.PixelWidth,src.PixelHeight-cut));dc.DrawImage(crop,box);}
+        else{if(p.Cropped){int l=Math.Min(src.PixelWidth-1,(int)Math.Round(src.PixelWidth*p.Left)),t=Math.Min(src.PixelHeight-1,(int)Math.Round(src.PixelHeight*p.Top));int r=Math.Max(l+1,Math.Min(src.PixelWidth,(int)Math.Round(src.PixelWidth*(1-p.Right)))),b=Math.Max(t+1,Math.Min(src.PixelHeight,(int)Math.Round(src.PixelHeight*(1-p.Bottom))));src=new CroppedBitmap(src,new Int32Rect(l,t,r-l,b-t));}bool swapped=p.Rotation%180!=0;double sw=swapped?src.PixelHeight:src.PixelWidth,sh=swapped?src.PixelWidth:src.PixelHeight;double s=(p.Fill??(mode==4))?Math.Max(box.Width/sw,box.Height/sh):Math.Min(box.Width/sw,box.Height/sh);double w=src.PixelWidth*s,h=src.PixelHeight*s,cx=box.X+box.Width/2,cy=box.Y+box.Height/2;dc.PushTransform(new RotateTransform(p.Rotation,cx,cy));dc.DrawImage(src,new Rect(cx-w/2,cy-h/2,w,h));dc.Pop();}dc.Pop();
+    }
+    sealed class DrawingHost:FrameworkElement{readonly DrawingVisual visual;internal DrawingHost(DrawingVisual v){visual=v;AddVisualChild(v);}protected override int VisualChildrenCount{get{return 1;}}protected override Visual GetVisualChild(int i){return visual;}}
+    void Draw(){if(layout==null||preview.ActualWidth<16||preview.ActualHeight<16)return;preview.Children.Clear();if(photos.Count==0)return;scale=Math.Min((preview.ActualWidth-12)/layout.Width,(preview.ActualHeight-12)/layout.Height);ox=(preview.ActualWidth-layout.Width*scale)/2;oy=(preview.ActualHeight-layout.Height*scale)/2;var v=new DrawingVisual();using(var dc=v.RenderOpen()){dc.PushTransform(new TranslateTransform(ox,oy));dc.PushTransform(new ScaleTransform(scale,scale));var rect=new Rect(0,0,layout.Width,layout.Height);dc.PushClip(new RectangleGeometry(rect));dc.DrawRectangle(Bg==Brushes.Transparent?Brushes.LightGray:Bg,null,rect);for(int k=0;k<photos.Count;k++)Paint(dc,photos[k].Thumb,photos[k],layout.Boxes[k],Mode);if(Valid())dc.DrawRectangle(null,new Pen(Brushes.MediumPurple,2/scale),layout.Boxes[selected]);dc.Pop();dc.Pop();dc.Pop();}preview.Children.Add(new DrawingHost(v){IsHitTestVisible=false,Width=preview.ActualWidth,Height=preview.ActualHeight});}
+    int Hit(Point p){return layout==null||scale<=0?-1:layout.Hit(new Point((p.X-ox)/scale,(p.Y-oy)/scale));}
+    void Down(object sender,MouseButtonEventArgs e){if(busy)return;down=last=e.GetPosition(preview);started=Hit(down);moved=false;dragging=started>=0;if(dragging){selected=started;preview.CaptureMouse();Refresh(false);e.Handled=true;}}
+    void MovePointer(object sender,MouseEventArgs e){if(!dragging||busy||e.LeftButton!=MouseButtonState.Pressed)return;var p=e.GetPosition(preview);if((p-down).Length>4)moved=true;if(moved&&Mode==3&&Valid()){var i=photos[selected];i.X=CollagePlan.Limit(i.X+(p.X-last.X)/scale/1000,0,1);i.Y=CollagePlan.Limit(i.Y+(p.Y-last.Y)/scale/1000,0,1);Refresh(false);}last=p;}
+    void Up(object sender,MouseButtonEventArgs e){if(!dragging)return;dragging=false;preview.ReleaseMouseCapture();if(moved&&Mode!=3&&started>=0){int target=Hit(e.GetPosition(preview));if(target>=0&&target!=started){var p=photos[started];photos.RemoveAt(started);photos.Insert(target,p);selected=target;InvalidateMatch();Refresh(true);}}}
+    static int[] Sample(BitmapSource source,int w,int h){var b=new TransformedBitmap(source,new ScaleTransform(w/(double)source.PixelWidth,h/(double)source.PixelHeight));var c=new FormatConvertedBitmap(b,PixelFormats.Bgra32,null,0);if(c.PixelWidth!=w||c.PixelHeight!=h)return null;var arr=new int[w*h];c.CopyPixels(arr,w*4,0);return arr;}
+    async void Match(){if(busy||photos.Count<2)return;if(matched){InvalidateMatch();Refresh(false);return;}busy=true;Refresh(false);int found=0;var trims=new double[photos.Count];try{await Task.Run(()=>{for(int k=1;k<photos.Count;k++){stop.Token.ThrowIfCancellationRequested();var a=photos[k-1];var b=photos[k];if(a.Rotation!=0||b.Rotation!=0||a.Cropped||b.Cropped||Math.Abs(a.Ratio/b.Ratio-1)>.06)continue;int w=96,ah=(int)Math.Round(w/a.Ratio),bh=(int)Math.Round(w/b.Ratio);if(ah<24||bh<24||ah>=512||bh>=512)continue;var ap=Sample(a.Thumb,w,ah);var bp=Sample(b.Thumb,w,bh);if(ap==null||bp==null)continue;int n=CollagePlan.Overlap(ap,ah,bp,bh,w);if(n>0){trims[k]=n/(double)bh;found++;}}},stop.Token);if(!closed){for(int k=0;k<photos.Count;k++)photos[k].Trim=trims[k];matched=found>0;MessageBox.Show(win,found>0?"已匹配 "+found+" 处，请检查预览。":"没有可靠的重叠区域。");}}catch(OperationCanceledException){}catch(Exception ex){if(!closed)MessageBox.Show(win,ex.Message);}finally{busy=false;if(!closed)Refresh(false);}}
+    async void Save(){if(busy||photos.Count==0)return;int choice=Math.Max(0,format.SelectedIndex);string ext=new[]{".png",".jpg",".webp",".bmp",".tiff",".gif"}[choice];var d=new SaveFileDialog{Title="导出拼接图",Filter=ext.Substring(1).ToUpperInvariant()+"|*"+ext,FileName="拼接_"+DateTime.Now.ToString("yyyyMMdd_HHmmss"),DefaultExt=ext,AddExtension=true};if(d.ShowDialog(win)!=true)return;string target=Path.ChangeExtension(d.FileName,ext);if(photos.Any(p=>string.Equals(p.File,target,StringComparison.OrdinalIgnoreCase))){MessageBox.Show(win,"不能覆盖源图片");return;}if(!string.Equals(d.FileName,target,StringComparison.OrdinalIgnoreCase)&&File.Exists(target)&&MessageBox.Show(win,"替换已有文件？","导出",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;
+        busy=true;Refresh(false);var plan=layout;int[] dims=Dimensions();int mode=Mode;Brush bg=Bg;var token=stop.Token;
+        try{
+            // WPF rendering objects are thread-affine. Use a dedicated STA worker; only frozen sources cross threads.
+            await Sta(()=>{string tmp=Path.Combine(Path.GetTempPath(),"fc-collage-"+Guid.NewGuid().ToString("N")+".png");try{
+                var color=((SolidColorBrush)bg).Color;
+                using(var bitmap=new System.Drawing.Bitmap(dims[0],dims[1],System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using(var g=System.Drawing.Graphics.FromImage(bitmap)){
+                    g.Clear(choice==1&&color.A==0?System.Drawing.Color.White:System.Drawing.Color.FromArgb(color.A,color.R,color.G,color.B));
+                    g.InterpolationMode=System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;g.PixelOffsetMode=System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    g.ScaleTransform((float)(dims[0]/plan.Width),(float)(dims[1]/plan.Height));
+                    for(int k=0;k<photos.Count;k++){
+                        token.ThrowIfCancellationRequested();var box=plan.Boxes[k];var p=photos[k];int cap=Math.Min(8192,Math.Max(1,(int)Math.Ceiling(Math.Max(box.Width,box.Height)*Math.Max(dims[0]/plan.Width,dims[1]/plan.Height)*1.3/Math.Min(1-p.Left-p.Right,1-p.Top-p.Bottom))));
+                        var src=Read(p.File,cap,token);using(var memory=new MemoryStream()){
+                            var enc=new PngBitmapEncoder();enc.Frames.Add(BitmapFrame.Create(src));enc.Save(memory);memory.Position=0;
+                            using(var im=new System.Drawing.Bitmap(memory)){
+                                var state=g.Save();try{
+                                    var r=new System.Drawing.RectangleF((float)box.X,(float)box.Y,(float)box.Width,(float)box.Height);g.SetClip(r,System.Drawing.Drawing2D.CombineMode.Intersect);
+                                    double trim=mode==0?CollagePlan.Limit(p.Trim,0,.8):0;
+                                    if(trim>0&&p.Rotation==0){int cut=Math.Min(im.Height-1,(int)Math.Round(im.Height*trim));g.DrawImage(im,r,new System.Drawing.RectangleF(0,cut,im.Width,im.Height-cut),System.Drawing.GraphicsUnit.Pixel);}
+                                    else{int l=Math.Min(im.Width-1,(int)Math.Round(im.Width*p.Left)),t=Math.Min(im.Height-1,(int)Math.Round(im.Height*p.Top));int rgt=Math.Max(l+1,Math.Min(im.Width,(int)Math.Round(im.Width*(1-p.Right)))),btm=Math.Max(t+1,Math.Min(im.Height,(int)Math.Round(im.Height*(1-p.Bottom))));int cw=rgt-l,ch=btm-t;bool swapped=p.Rotation%180!=0;double sw=swapped?ch:cw,sh=swapped?cw:ch;double z=(p.Fill??(mode==4))?Math.Max(box.Width/sw,box.Height/sh):Math.Min(box.Width/sw,box.Height/sh);float w=(float)(cw*z),h=(float)(ch*z);g.TranslateTransform((float)(box.X+box.Width/2),(float)(box.Y+box.Height/2));g.RotateTransform(p.Rotation);g.DrawImage(im,new System.Drawing.RectangleF(-w/2,-h/2,w,h),new System.Drawing.RectangleF(l,t,cw,ch),System.Drawing.GraphicsUnit.Pixel);}
+                                }finally{g.Restore(state);}
+                            }
+                        }
+                    }
+                    bitmap.Save(tmp,System.Drawing.Imaging.ImageFormat.Png);
+                }
+                token.ThrowIfCancellationRequested();if(choice==0)Engine.Atomic(target,path=>File.Copy(tmp,path));else if(choice==5)Engine.Atomic(target,path=>Engine.Run(Engine.Input(tmp)+"-frames:v 1 -an "+Engine.Q(path),token));else Engine.ConvertOne(tmp,target,token);
+            }finally{if(File.Exists(tmp))File.Delete(tmp);}},token);
+            if(!closed)MessageBox.Show(win,"已保存：\n"+target,"拼接完成");
+        }catch(OperationCanceledException){}catch(Exception ex){if(!closed)MessageBox.Show(win,ex.Message,"拼接失败");}finally{busy=false;if(!closed)Refresh(false);}
+    }
+    static Task Sta(Action action,CancellationToken token){var done=new TaskCompletionSource<bool>();var thread=new Thread(()=>{try{token.ThrowIfCancellationRequested();action();done.SetResult(true);}catch(OperationCanceledException){done.SetCanceled();}catch(Exception e){done.SetException(e);}});thread.IsBackground=true;thread.SetApartmentState(ApartmentState.STA);thread.Start();return done.Task;}
+}
+
 sealed class Studio {
     const string Layout=@"
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
@@ -1640,7 +1767,7 @@ sealed class Studio {
    <Button x:Name='save' DockPanel.Dock='Right' FontWeight='Bold' Background='#594DB5' Padding='20,8' Margin='3,10'>保存剪辑</Button>
    <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
     <Button x:Name='open'>打开项目</Button><Button x:Name='fresh'>新建</Button>
-    <Button x:Name='batch' Margin='16,3,3,3'>批量转换</Button>
+    <Button x:Name='batch' Margin='16,3,3,3'>批量转换</Button><Button x:Name='collage'>图片拼接</Button>
    </StackPanel>
   </DockPanel>
   <Grid Grid.Row='1'>
@@ -1850,6 +1977,8 @@ sealed class Studio {
                 ui.win.ApplyTemplate();ui.win.Measure(new Size(1280,800));ui.win.Arrange(new Rect(0,0,1280,800));
                 ui.C("format").SelectedIndex=1;ui.C("format").SelectedIndex=0;
                 if(HitPadding(2,100)!=12||HitPadding(2,4)!=2||HitPadding(32,100)!=0||BandSide(1,4)!=0||BandSide(1,40)!=-1||BandSide(39,40)!=1)throw new IOException("时间条触摸测试失败");
+                var imgs=new List<CollagePlan.Item>{new CollagePlan.Item{W=100,H=200},new CollagePlan.Item{W=200,H=100},new CollagePlan.Item{W=100,H=100}};
+                for(int m=0;m<5;m++){var layout=CollagePlan.Build(imgs,m,2,5,5,1);if(layout.Boxes.Count!=3||layout.Width<=0||layout.Height<=0||layout.Pixels(2,1000000,16384).Aggregate(1L,(a,b)=>a*b)>1000000)throw new IOException("图片拼接布局自检失败");}
                 Engine.Smoke();return 0;
             }
             ui.win.Loaded+=(s,e)=>{if(args.Length>0)ui.Accept(args);};
@@ -1929,7 +2058,7 @@ sealed class Studio {
         Bind("help",()=>MessageBox.Show(win,"拖入素材或按 Ctrl + I 导入。双击素材可再次添加。选中时间轴后拖动定位，长按拖动或按住 Shift 拖动排序。\n\n空格播放，方向键逐帧，S 分割，Delete 删除，Ctrl + D 复制，Ctrl + Z / Y 撤销和重做。F11 切换大预览。\n\n时间轴可用双指或 Ctrl + 滚轮缩放。点 ＋ 添加封面、字幕或画中画。字幕和重叠按成片时间定位，可用鼠标拖动、滚轮调大小。音量为 0 时关闭该片段原声。\n\n自由裁剪时拖四边或四角，拖中央移动，滚轮缩放。视频片段通过分割与删除调整范围；图片可单独设置时长。\n\n项目保存编辑参数和本地路径。混剪按第一段确定画布。GIF 仅改循环时保留原始尺寸和自动帧率。\n\n批量转换可单独选择要转换的文件。","使用说明"));
         Bind("fresh",()=>{if(Confirm()){Reset(new Project(),null);}});
         Bind("open",Open);Bind("save",()=>Save());Bind("import",Import);Bind("add",AddMenu);
-        Bind("append",AppendSelected);Bind("batch",Batch);Bind("cancel",()=>job?.Cancel());
+        Bind("append",AppendSelected);Bind("batch",Batch);Bind("collage",()=>{if(job!=null)return;Pause();new CollageWindow(win,(items.SelectedItems.Count>1?items.SelectedItems.Cast<object>().Select(x=>library[items.Items.IndexOf(x)]):library).Where(c=>c.Photo||c.Gif).Select(c=>c.FileName)).Show();});Bind("cancel",()=>job?.Cancel());
         Bind("play",Toggle);Bind("prev",()=>Step(-1));Bind("next",()=>Step(1));
         Bind("undo",()=>Restore(undo,redo));Bind("redo",()=>Restore(redo,undo));
         Bind("split",Split);Bind("detach",Detach);
@@ -2795,7 +2924,7 @@ sealed class Studio {
         Pause();job=new CancellationTokenSource();var token=job.Token;
         var bar=Get<ProgressBar>("progress");bar.Visibility=B("cancel").Visibility=Visibility.Visible;
         bar.Value=0;T("status").Text=label;
-        foreach(string n in new[]{"open","fresh","batch","export","import","add","frame"})B(n).IsEnabled=false;
+        foreach(string n in new[]{"open","fresh","batch","collage","export","import","add","frame"})B(n).IsEnabled=false;
         var updates=new Progress<double>(x=>{if(!closing&&job!=null&&job.Token==token&&!token.IsCancellationRequested)bar.Value=x;});
         try{
             await Task.Run(()=>f(token,((IProgress<double>)updates).Report),token);
@@ -2804,7 +2933,7 @@ sealed class Studio {
         catch(Exception e){if(!closing){T("status").Text="未完成";Error(e);}}
         finally{
             job.Dispose();job=null;if(closing){allowClose=true;_ = win.Dispatcher.BeginInvoke(new Action(win.Close));}bar.Visibility=B("cancel").Visibility=Visibility.Collapsed;
-            foreach(string n in new[]{"open","fresh","batch","import","add"})B(n).IsEnabled=true;
+            foreach(string n in new[]{"open","fresh","batch","collage","import","add"})B(n).IsEnabled=true;
             Inspector();
         }
     }
