@@ -7481,37 +7481,103 @@ public class MainActivity extends Activity {
         LinearLayout column(){LinearLayout l=new LinearLayout(MainActivity.this);l.setOrientation(LinearLayout.VERTICAL);return l;}
         final android.app.Dialog dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Light_NoActionBar);
         final LinearLayout rows=column();
-        final TextView used=text("",12,SECONDARY_TEXT,false);
-        final TextView custom=text("",14,0xff514bc5,true),clear=text("清空",14,0xffcf3647,true);
+        final TextView custom=text("",13,0xff514bc5,true),clear=text("清空",13,0xffcf3647,true);
         final Set<EditStore.Entry> selection=new HashSet<>();
         List<EditStore.Entry> records=Collections.emptyList();
+        LinearLayout body;
         void show(){
-            LinearLayout body=column();body.setPadding(dp(14),dp(16),dp(14),0);body.setBackgroundColor(0xfff6f7fb);
+            body=column();body.setPadding(dp(14),dp(8),dp(14),0);body.setBackgroundColor(0xfff6f7fb);
             LinearLayout title=horizontalRow();
-            title.addView(text("剪辑记录（近15条）",19,PRIMARY_TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
-            TextView close=text("×",24,SECONDARY_TEXT,false);close.setGravity(Gravity.CENTER);close.setContentDescription("关闭");
-            close.setOnClickListener(v->dialog.dismiss());title.addView(close,dp(40),dp(44));body.addView(title);
+            title.setGravity(Gravity.CENTER_VERTICAL);
+            title.addView(text("剪辑记录（近15条）",18,PRIMARY_TEXT,true),new LinearLayout.LayoutParams(0,-2,1));
+            TextView close=text("×",23,SECONDARY_TEXT,false);close.setGravity(Gravity.CENTER);close.setContentDescription("关闭");
+            close.setOnClickListener(v->dismissAnimated());title.addView(close,dp(38),dp(40));body.addView(title);
             LinearLayout options=horizontalRow();
             for(TextView b:new TextView[]{custom,clear}){
-                b.setGravity(Gravity.CENTER);b.setPadding(dp(10),0,dp(10),0);
+                b.setGravity(Gravity.CENTER);b.setPadding(dp(9),0,dp(9),0);
+                b.setTextSize(13);
                 b.setBackground(roundRect(b==clear?0xffffe6e9:0xffeae9ff,10));
             }
-            options.addView(custom,-2,dp(38));options.addView(new View(MainActivity.this),new LinearLayout.LayoutParams(0,1,1));options.addView(clear,-2,dp(38));
-            options.setPadding(0,dp(8),0,dp(14));body.addView(options);
+            options.addView(custom,-2,dp(34));options.addView(new View(MainActivity.this),new LinearLayout.LayoutParams(0,1,1));options.addView(clear,-2,dp(34));
+            options.setPadding(0,dp(4),0,dp(12));body.addView(options);
             ScrollView scroll=new ScrollView(MainActivity.this);scroll.addView(rows);body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
             custom.setOnClickListener(v->chooseDays());clear.setOnClickListener(v->confirm(records,true));
-            used.setPadding(dp(4),dp(10),0,dp(14));body.addView(used);
             FrameLayout safe=new FrameLayout(MainActivity.this);safe.setFitsSystemWindows(true);
             safe.addView(body,new FrameLayout.LayoutParams(-1,-1));
             dialog.setContentView(safe);dialog.setCanceledOnTouchOutside(true);
             android.view.Window window=dialog.getWindow();window.setGravity(Gravity.END|Gravity.TOP);
             window.setBackgroundDrawable(new ColorDrawable(0xfff6f7fb));window.setDimAmount(.34f);
+            WindowManager.LayoutParams attrs=window.getAttributes();attrs.y=dp(4);window.setAttributes(attrs);
             currentDrawer=this;dialog.setOnDismissListener(d->{if(currentDrawer==this)currentDrawer=null;});
-            dialog.show();resize();
+            dialog.show();resize();animateIn();
 
             reload(null);
         }
         void resize(){dialog.getWindow().setLayout(Math.round(getWindow().getDecorView().getWidth()*.8f),-1);}
+        void animateIn(){if(body==null)return;body.post(()->{body.setTranslationX(dp(28));body.setAlpha(.96f);body.animate().translationX(0).alpha(1f).setDuration(220).setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f)).start();});}
+        void dismissAnimated(){if(body==null||!dialog.isShowing()){dialog.dismiss();return;}body.animate().translationX(dp(26)).alpha(.94f).setDuration(170).setInterpolator(new android.view.animation.AccelerateInterpolator(1.2f)).withEndAction(()->{if(dialog.isShowing())dialog.dismiss();}).start();}
+        String compactTitle(EditStore.Entry entry){
+            String raw=entry.title==null?"未命名":entry.title.trim();
+            java.util.regex.Matcher m=java.util.regex.Pattern.compile("^(.*?)(?:\\s*[·•]\\s*)(\\d+)\\s*段$").matcher(raw);
+            if(m.matches())raw=m.group(1).trim();
+            raw=new File(raw).getName();
+            int dot=raw.lastIndexOf('.');
+            String ext=dot>=0?raw.substring(dot):"";
+            String stem=dot>=0?raw.substring(0,dot):raw;
+            if(stem.length()>12)raw="…"+stem.substring(Math.max(0,stem.length()-10))+ext;
+            return raw;
+        }
+        Bitmap fallbackPreview(EditStore.Entry entry,int size){
+            String raw=compactTitle(entry);
+            int dot=raw.lastIndexOf('.');
+            String ext=dot>=0?raw.substring(dot+1).toUpperCase(Locale.ROOT):"素材";
+            Bitmap bitmap=Bitmap.createBitmap(size,size,Bitmap.Config.ARGB_8888);
+            Canvas canvas=new Canvas(bitmap);
+            Paint bg=new Paint(Paint.ANTI_ALIAS_FLAG);bg.setColor(0xFFE7E9F2);canvas.drawRoundRect(new RectF(0,0,size,size),dp(10),dp(10),bg);
+            Paint fg=new Paint(Paint.ANTI_ALIAS_FLAG);fg.setColor(0xFF59608F);fg.setTextAlign(Paint.Align.CENTER);fg.setTextSize(size*0.24f);
+            Paint.FontMetrics fm=fg.getFontMetrics();float base=size/2f-(fm.ascent+fm.descent)/2f;
+            String label=ext.length()>5?ext.substring(ext.length()-5):ext;
+            canvas.drawText(label,size/2f,base,fg);
+            return bitmap;
+        }
+        Bitmap decodeImagePreview(File file,int size)throws Exception{
+            if(Build.VERSION.SDK_INT>=28){
+                ImageDecoder.Source source=ImageDecoder.createSource(file);
+                return ImageDecoder.decodeBitmap(source,(decoder,info,src)->decoder.setTargetSize(size,size));
+            }
+            android.graphics.BitmapFactory.Options opts=new android.graphics.BitmapFactory.Options();
+            opts.inJustDecodeBounds=true;android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(),opts);
+            int sample=1;int max=Math.max(opts.outWidth,opts.outHeight);
+            while(max/sample>size*2)sample<<=1;
+            opts.inJustDecodeBounds=false;opts.inSampleSize=Math.max(1,sample);
+            Bitmap bitmap=android.graphics.BitmapFactory.decodeFile(file.getAbsolutePath(),opts);
+            if(bitmap==null)return null;
+            if(bitmap.getWidth()!=size||bitmap.getHeight()!=size)bitmap=Bitmap.createScaledBitmap(bitmap,size,size,true);
+            return bitmap;
+        }
+        Bitmap loadRecordPreview(EditStore.Entry entry,int size){
+            String key="record:"+entry.file.getName();
+            Bitmap cached=thumbnailCache.get(key);if(cached!=null)return cached;
+            File source=null;for(String ref:entry.refs){File f=editStore.asset(ref);if(f.isFile()){source=f;break;}}
+            Bitmap bitmap=null;
+            if(source!=null){
+                String name=source.getName().toLowerCase(Locale.ROOT);
+                try{
+                    if(name.endsWith(".png")||name.endsWith(".jpg")||name.endsWith(".jpeg")||name.endsWith(".webp")||name.endsWith(".bmp")||name.endsWith(".gif"))bitmap=decodeImagePreview(source,size);
+                    else{
+                        MediaMetadataRetriever retriever=new MediaMetadataRetriever();
+                        try{
+                            retriever.setDataSource(source.getAbsolutePath());
+                            if(Build.VERSION.SDK_INT>=27)bitmap=retriever.getScaledFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC,size,size);
+                            if(bitmap==null)bitmap=retriever.getFrameAtTime(0,MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            if(bitmap!=null&&(bitmap.getWidth()!=size||bitmap.getHeight()!=size))bitmap=Bitmap.createScaledBitmap(bitmap,size,size,true);
+                        }finally{try{retriever.release();}catch(Exception ignored){}}
+                    }
+                }catch(Exception ignored){}
+            }
+            if(bitmap==null)bitmap=fallbackPreview(entry,size);
+            thumbnailCache.put(key,bitmap);return bitmap;
+        }
         void chooseDays(){
             LinearLayout box=horizontalRow();box.setPadding(dp(20),dp(14),dp(20),dp(8));
             box.addView(text("最长保存天数：",16,PRIMARY_TEXT,false));EditText number=new EditText(MainActivity.this);
@@ -7538,13 +7604,8 @@ public class MainActivity extends Activity {
             executor.execute(()->{
                 try{
                     List<EditStore.Entry> result=remove==null?editStore.prune(ttl,active):editStore.remove(remove,ttl,active);
-                    Set<String> referenced=new HashSet<>();
-                    for(EditStore.Entry item:result)referenced.addAll(item.refs);
-                    long bytes=0;for(String id:referenced)bytes+=editStore.asset(id).length();
-                    String summary="记录素材占用 "+android.text.format.Formatter.formatFileSize(MainActivity.this,bytes);
                     runOnUiThread(()->{
                         if(!dialog.isShowing()||isDestroyed())return;
-                        used.setText(result.isEmpty()?"":summary);
                         clear.setEnabled(!result.isEmpty());custom.setEnabled(true);records=result;
                         if(result.isEmpty())rows.addView(text("暂无记录，点“保存剪辑”后可在这里继续编辑。",14,SECONDARY_TEXT,false));
                         for(EditStore.Entry entry:result)add(entry);
@@ -7553,22 +7614,30 @@ public class MainActivity extends Activity {
             });
         }
         void add(EditStore.Entry entry){
-            LinearLayout row=horizontalRow();row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(4),dp(9),dp(8),dp(9));
+            LinearLayout row=horizontalRow();row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(6),dp(9),dp(8),dp(9));
             row.setBackground(roundRect(0xffffffff,13));CheckBox mark=new CheckBox(MainActivity.this);
-            mark.setContentDescription("选择 "+entry.title);row.addView(mark,dp(36),dp(44));
-            TextView x=text("×",18,0xffcc354c,true);x.setContentDescription("删除");x.setGravity(Gravity.CENTER);x.setBackground(roundRect(0xffffe7ea,14));
-            row.addView(x,dp(26),dp(26));
-            LinearLayout desc=column();desc.setPadding(dp(10),0,0,0);
-            TextView label=text(entry.title,14,PRIMARY_TEXT,true);label.setMaxLines(2);label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            String compact=compactTitle(entry);
+            mark.setContentDescription("选择 "+compact);row.addView(mark,dp(36),dp(44));
+            ImageView preview=new ImageView(MainActivity.this);preview.setScaleType(ImageView.ScaleType.CENTER_CROP);preview.setBackground(new ColorDrawable(0xFFE7E9F2));
+            row.addView(preview,new LinearLayout.LayoutParams(dp(46),dp(46)));
+            LinearLayout desc=column();desc.setPadding(dp(10),0,dp(8),0);
+            TextView label=text(compact,14,PRIMARY_TEXT,true);label.setMaxLines(2);label.setEllipsize(android.text.TextUtils.TruncateAt.END);
             desc.addView(label);desc.addView(text(android.text.format.DateFormat.format("yyyy-MM-dd  HH:mm:ss",entry.saved).toString(),12,SECONDARY_TEXT,false));
             row.addView(desc,new LinearLayout.LayoutParams(0,-2,1));
+            FrameLayout removeWrap=new FrameLayout(MainActivity.this);removeWrap.setBackground(roundRect(0xffffe7ea,14));
+            TextView x=text("×",16,0xffcc354c,true);x.setContentDescription("删除");x.setGravity(Gravity.CENTER);
+            removeWrap.addView(x,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+            row.addView(removeWrap,dp(24),dp(24));
+            String previewKey="record:"+entry.file.getName();preview.setTag(previewKey);
+            Bitmap cached=thumbnailCache.get(previewKey);
+            if(cached!=null)preview.setImageBitmap(cached);else{preview.setImageBitmap(fallbackPreview(entry,dp(46)));thumbnailExecutor.execute(()->{Bitmap loaded=loadRecordPreview(entry,dp(46));runOnUiThread(()->{if(!isDestroyed()&&previewKey.equals(preview.getTag())&&loaded!=null)preview.setImageBitmap(loaded);});});}
             mark.setOnCheckedChangeListener((b,on)->{
                 if(on)selection.add(entry);else selection.remove(entry);
                 row.setBackground(roundRect(on?0xffe6e6ff:0xffffffff,13));
             });
             row.setOnLongClickListener(v->{mark.toggle();return true;});
-            row.setOnClickListener(v->{if(!selection.isEmpty())mark.toggle();else{dialog.dismiss();transferDraft(null,entry,null);}});
-            x.setOnClickListener(v->confirm(selection.size()>1||selection.contains(entry)?selection:Collections.singleton(entry),false));
+            row.setOnClickListener(v->{if(!selection.isEmpty())mark.toggle();else{dismissAnimated();transferDraft(null,entry,null);}});
+            removeWrap.setOnClickListener(v->confirm(selection.size()>1||selection.contains(entry)?selection:Collections.singleton(entry),false));
             LinearLayout.LayoutParams lp=matchWrap();lp.bottomMargin=dp(9);rows.addView(row,lp);
         }
     }
@@ -7600,10 +7669,14 @@ public class MainActivity extends Activity {
 
     private void showGuide(){
         new AlertDialog.Builder(this).setTitle("使用说明")
-                .setMessage("转换文件\n添加文件后选择输出格式。长按拖动可排序，点文件名可重命名。转换完成后选择保存位置。\n\n"
-                    +"剪辑与拼接\n进入剪辑，点 ＋ 在播放头最近的片段边界插入视频、GIF 或图片。每张图片默认 3 秒，可点“时长”修改。拖动时间轴定位，字幕可设置显示时间、字号和颜色，在预览中拖动或双指缩放。字幕时间以成片为准，建议先剪辑再加字幕。双指开合可放大或缩小时间轴，长按片段可拖动排序。点 ＋ → 封面，可用当前画面或相册图片作为 MP4 封面。底部工具栏提供“重叠”快捷入口，无需再点加号。左右滑动底部工具栏选择功能。变速默认作用于当前片段。自定义裁剪可拖边角、双指缩放，双击复位。\n\n"
-                    +"导出\nMP4 可保留原声或配乐。在声音中将原声音量设为 0% 可关闭原声，选择/导入音乐可从视频提取音轨。倒放片段预览时静音。GIF 无声。帧率与原 GIF 一致且未改画面时，可复用原帧。\n\n"
-                    +"所有转换在本机完成。文档转换主要保留正文。")
+                .setMessage("这是什么？\n这是一个本地离线的格式转换器，同时也带了一套日常够用的基础剪辑功能。图片、音频、视频、GIF 和常见文档都可以在这里处理。\n\n"
+                    +"怎么用最省事？\n先添加文件，再选输出格式；如果只是普通转换，直接看输出格式、分辨率和质量这几项就够了。想剪视频的话，进入剪辑页以后按时间轴顺着做：先裁片段，再加字幕、音乐、马赛克这些，最后导出会更顺手。\n\n"
+                    +"剪辑记录有什么用？\n右上角的剪辑记录相当于一个临时草稿箱。你点“保存剪辑”后，当前工程和所需素材会一起保存在本机，下次可以接着改。默认保留 45 天，最多 15 条，也可以自己改保存天数。\n\n"
+                    +"各个参数大概怎么选？\n输出格式：想兼容性高，一般选 MP4；想保留透明背景，优先 PNG、WebP 或 GIF；想做动图就选 GIF。\n分辨率：默认智能通常就够用；想清楚一点可以提高清晰度，想省体积就往下调。\n智能推荐：会根据你最近的转换习惯自动帮你选常用格式。\n按文件大小自适应：适合你只关心体积、不想一点点试参数的时候用。\n帧率：30 FPS 适合大多数普通视频，60 FPS 更流畅，但体积通常也更大。\n视频码率：码率越高，一般越清晰，文件也越大；不确定时用自动即可。\n质量：主要影响图片和部分视频导出，数值越高越接近原图，但体积也更大。\n\n"
+                    +"剪辑区能做什么？\n点 ＋ 可以插入视频、图片或 GIF；每张图片默认 3 秒，可以自己改。长按片段可以换顺序，双指可以缩放时间轴。字幕能设置显示时间、字号、颜色和位置；马赛克、模糊、画中画、音乐、变速、裁剪、旋转这些都可以直接在底部工具栏里调。变速默认作用于当前片段；自定义裁剪支持拖边角、拖选框和双指缩放。\n\n"
+                    +"封面和声音怎么处理？\nMP4 可以保留原声，也可以另外加配乐；把原声音量调到 0% 就等于静音。点“封面”可以用当前画面，或者从相册选一张图做封面。GIF 本身不带声音。\n\n"
+                    +"文档和图片格式怎么选？\nJPG 体积通常更小，适合照片；PNG 更适合截图、透明背景和需要无损保存的图片；WebP 兼顾体积和画质，很多场景都很好用；PDF 更适合分享和打印；TXT、DOCX 之类主要用于文本内容转换。文档转换会尽量保留正文，但不同来源文件的版式不一定完全一致。\n\n"
+                    +"最后提醒\n所有处理默认都在本机完成，不走云端。要是你只是想快速出结果，先用默认参数试一次，通常就已经够用了。")
                 .setPositiveButton("知道了",null).show();
     }
 
