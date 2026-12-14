@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.10 — readable, self-contained Android project generator.
+"""Format Converter v8.7.11 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1125,7 +1125,7 @@ final class SpotOverlay extends View {
     private RectF sizeArea;private float sizeRadius,sizeX,sizeY;
     void sizeHint(RectF rect,float radius){sizeHint(rect,radius,rect==null?0:rect.centerX(),rect==null?0:rect.centerY());}
     void sizeHint(RectF rect,float radius,float x,float y){sizeArea=rect;sizeRadius=radius;sizeX=x;sizeY=y;visibility();invalidate();}
-    private void drawSize(Canvas c){if(sizeArea==null||sizeArea.isEmpty()||sizeRadius<=0)return;int save=c.save();c.clipRect(sizeArea);for(int i=0;i<2;i++){pen.setColor(i==0?0xDD000000:Color.WHITE);pen.setStrokeWidth((i==0?3:1.5f)*density);c.drawCircle(sizeX,sizeY,sizeRadius,pen);}c.restoreToCount(save);}
+    private void drawSize(Canvas c){if(sizeArea==null||sizeArea.isEmpty()||sizeRadius<=0)return;int save=c.save();c.clipRect(sizeArea);for(int i=0;i<(photoMode?1:2);i++){pen.setColor(photoMode?0xFF8278DC:i==0?0xDD000000:Color.WHITE);pen.setStrokeWidth((photoMode?1.5f:i==0?3:1.5f)*density);c.drawCircle(sizeX,sizeY,sizeRadius,pen);}c.restoreToCount(save);}
     boolean photoMode,pendingOutline;
     private long pendingUntil;
     void flashPending(){pendingUntil=android.os.SystemClock.uptimeMillis()+960;invalidate();}
@@ -1168,8 +1168,8 @@ final class SpotOverlay extends View {
         RectF outline=shape==5?value.brushBounds(area):new RectF(cx-r,cy-(shape==3?r*.4f:r),cx+r,cy+(shape==3?r*.4f:r));
         if(outline.isEmpty())return;
         closeMark.clear();int save=c.save();c.clipRect(area);
-        for(int i=0;i<2;i++){
-            pen.setColor(i==0?0xA0000000:Color.WHITE);pen.setStrokeWidth((i==0?3:1.5f)*density);
+        for(int i=0;i<(photoMode?1:2);i++){
+            pen.setColor(photoMode?0xFF8278DC:i==0?0xA0000000:Color.WHITE);pen.setStrokeWidth((photoMode?1.5f:i==0?3:1.5f)*density);
             if(shape==5)c.drawRect(outline,pen);else if(shape<=1)c.drawCircle(cx,cy,r,pen);else{float ry=shape==3?r*.4f:r;c.drawRect(cx-r,cy-ry,cx+r,cy+ry,pen);}
         }
         c.restoreToCount(save);
@@ -1308,12 +1308,15 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.10
+    'README.md': r'''# 格式转换器 Android v8.7.11
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.11 构建 79
+- 图片还原确认文案、设置入口名称、单层范围虚线及紧凑马赛克面板。
 
 ## v8.7.10 构建 78
 - 主界面编辑工具行上方及转换按钮上方各增加 4dp 间距；无体积估算时不显示占位横杠。
@@ -1636,8 +1639,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 78
-        versionName '8.7.10'
+        versionCode 79
+        versionName '8.7.11'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -7740,7 +7743,7 @@ public class MainActivity extends Activity {
             select(inFrame()?frameTool():tool);
         }
         void restoreOriginal(){
-            new AlertDialog.Builder(MainActivity.this).setMessage("确认还原吗？")
+            new AlertDialog.Builder(MainActivity.this).setMessage("确认还原初始状态吗？")
                 .setNegativeButton("否",null).setPositiveButton("是",(d,k)->{
                     SelectedItem original=originals.get(index),currentItem=items.get(index);
                     if(original==currentItem){load(index);return;}
@@ -7815,7 +7818,7 @@ public class MainActivity extends Activity {
                 bars[n]=new SeekBar(dark);
                 slideControl(n<6?colors:effects,bars[n],n==7?"强度":labels[n],n==7?1:low[n],high[n],n==7?50:settings[n],v->settings[n]=v);
             }
-            ((View)bars[7].getParent()).setPadding(0,dp(11),0,0);bars[7].getLayoutParams().height=dp(30);
+            ((View)bars[7].getParent()).setPadding(0,dp(5),0,0);bars[7].getLayoutParams().height=dp(30);
             effects.addView(brushControl(radius,4,100,17,n->{if(syncing||saving||moving)return;if(tool==6){if(!blurRangeMarked){remember();blurRangeMarked=true;}blurRadius=n;}else{photoRangePref=n;pixelRadius=n;}render();},n->{if(n==0)blurRangeMarked=false;photoSizeHint(n,false);}),matchWrap());
             photoBrushRow=brushControl(photoBrushSize,1,25,photoBrushRadius,n->{photoBrushRadius=n;},n->photoSizeHint(n,true));effects.addView(photoBrushRow,matchWrap());
             mosaicChoices=shapeChoices(shapes,id->{if(tool!=7)return;if(pixelShape==id&&photoModeKind==id)return;parkPixel();photoModeKind=pixelShape=id;photoBrush=id==5;pixelRadius=photoRangePref;guide.flashPending();select(7);});
@@ -7830,9 +7833,13 @@ public class MainActivity extends Activity {
             controls.addView(resetColor,new LinearLayout.LayoutParams(dp(60),dp(34)));
             controls.addView(addWord,new LinearLayout.LayoutParams(dp(92),dp(34)));
             controls.addView(changeWord,new LinearLayout.LayoutParams(dp(92),dp(34)));
-            controls.addView(pixelUndo,new LinearLayout.LayoutParams(dp(34),dp(32)));controls.addView(pixelRedo,new LinearLayout.LayoutParams(dp(34),dp(32)));
+            pixelUndo.setImageDrawable(new EditorIcon(Kind.UNDO,ink,dp(21)));
+            pixelRedo.setImageDrawable(new EditorIcon(Kind.REDO,ink,dp(21)));
+            controls.addView(pixelUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
+            LinearLayout.LayoutParams redoParams=new LinearLayout.LayoutParams(dp(34),dp(30));redoParams.setMarginStart(dp(5));controls.addView(pixelRedo,redoParams);
             controls.addView(actionSpace,new LinearLayout.LayoutParams(0,1,1));
 
+            photoDone.setImageDrawable(new EditorIcon(Kind.DONE,ink,dp(21)));
             controls.addView(photoDone,new LinearLayout.LayoutParams(dp(44),dp(34)));
             inspector.addView(controls,new LinearLayout.LayoutParams(-1,dp(34)));
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
@@ -7855,7 +7862,7 @@ public class MainActivity extends Activity {
                 bottomPanel.setLayoutParams(landscape?new LinearLayout.LayoutParams(side,-1):matchWrap());
             }
             int bar=resizeRail(tools,landscape?side:w,h);
-            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==7?151:126;
+            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==7?142:126;
             int height=h>0?Math.min(dp(desired),Math.max(dp(80),h-bar-dp(landscape?58:items.size()>1?242:182))):dp(desired);
             if(inspector.getLayoutParams().height!=height){inspector.getLayoutParams().height=height;inspector.requestLayout();}
         }
@@ -7887,6 +7894,8 @@ public class MainActivity extends Activity {
             geometry.setVisibility(inFrame()?View.VISIBLE:View.GONE);
             colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);
             controls.setVisibility(inFrame()?View.GONE:View.VISIBLE);
+            controls.getLayoutParams().height=dp(id==7?30:34);
+            photoDone.getLayoutParams().height=dp(id==7?30:34);
             inspector.setVisibility(id==-1?View.GONE:View.VISIBLE);
             icon(frame,Kind.FRAME,inFrame());icon(adjust,Kind.COLOR,id==0);
             icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);
@@ -8914,7 +8923,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams lp=matchWrap();if(option==auto)lp.topMargin=dp(6);panel.addView(option,lp);
             }
             ScrollView settingsScroll=new ScrollView(MainActivity.this);settingsScroll.setFillViewport(true);settingsScroll.addView(panel);
-            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("功能").setView(settingsScroll)
+            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("设置").setView(settingsScroll)
                 .setNegativeButton("取消",null).setPositiveButton("确定",null).show();
             d.getButton(-1).setOnClickListener(v->{
                 int value=parseInt(number.getText().toString(),0);
@@ -8932,7 +8941,7 @@ public class MainActivity extends Activity {
         }
         void reload(List<EditStore.Entry> remove){
             clear.setEnabled(false);custom.setEnabled(false);rows.removeAllViews();selection.clear();
-            int ttl=days();custom.setText("功能");Set<String> active=pins();
+            int ttl=days();custom.setText("设置");Set<String> active=pins();
             executor.execute(()->{
                 try{
                     List<EditStore.Entry> result=remove==null?editStore.prune(ttl,active):editStore.remove(remove,ttl,active);
