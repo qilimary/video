@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.12 — readable, self-contained Android project generator.
+"""Format Converter v8.7.15 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -109,6 +109,42 @@ public class ResolutionPolicyTest {
    assertEquals(Arrays.asList(0,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{320,480}),8));
    assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{720,1280}),8));
  }
+ @Test public void actualFittedTiersAndNearSquare(){
+   for(int[] d:new int[][]{{1254,1254},{1254,1380},{1380,1254}}){
+     List<int[]> sizes=Collections.singletonList(d);
+     assertEquals(Arrays.asList(0,2,3,4,1,7),ResolutionPolicy.menu(sizes,8));
+   }
+   for(int[] d:new int[][]{{1254,1140},{1140,1254}})assertEquals(Arrays.asList(0,2,3,1,7),ResolutionPolicy.menu(Collections.singletonList(d),8));
+   assertArrayEquals(new int[]{720,720},ResolutionPolicy.presetSize(3,1254,1254));
+   assertArrayEquals(new int[]{1080,1080},ResolutionPolicy.presetSize(4,1254,1254));
+   assertEquals(Arrays.asList(0,2,3,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{1254,940}),8));
+   assertEquals(Arrays.asList(0,2,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{1254,705}),8));
+   assertEquals(Arrays.asList(0,2,3,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{5,1920}),8));
+   assertEquals(Arrays.asList(0,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{1,1}),8));
+   assertEquals(Arrays.asList(0,2,3,4,1,7),ResolutionPolicy.menu(Arrays.asList(new int[]{320,480},new int[]{1254,1254}),8));
+ }
+ @Test public void randomizedNoUpscaleAndNoRedundantTiers(){
+   Random rng=new Random(20261214);
+   for(int n=0;n<10000;n++){
+     List<int[]> sizes=new ArrayList<>();
+     for(int j=0;j<1+n%4;j++)sizes.add(new int[]{1+rng.nextInt(20000),1+rng.nextInt(20000)});
+     List<Integer> ids=ResolutionPolicy.menu(sizes,9);
+     assertEquals(Integer.valueOf(0),ids.get(0));assertEquals(Integer.valueOf(1),ids.get(ids.size()-3));
+     assertEquals(ids.size(),new HashSet<>(ids).size());
+     for(int i=1;i<ids.size()-3;i++){
+       boolean useful=false;int pos=ids.get(i),next=ids.get(i+1);
+       for(int[] src:sizes){
+         int[] a=ResolutionPolicy.presetSize(pos,src[0],src[1]);
+         int[] b=next==1?src:ResolutionPolicy.presetSize(next,src[0],src[1]);
+         assertTrue(a[0]>=1&&a[1]>=1&&a[0]<=b[0]&&a[1]<=b[1]&&b[0]<=src[0]&&b[1]<=src[1]);
+         double scale=Math.min(1,Math.min(ResolutionPolicy.presetBounds(pos,src[0],src[1])[0]/(double)src[0],ResolutionPolicy.presetBounds(pos,src[0],src[1])[1]/(double)src[1]));
+         assertTrue(Math.abs(a[0]-src[0]*scale)<=1&&Math.abs(a[1]-src[1]*scale)<=1);
+         if((long)b[0]*b[1]/((double)a[0]*a[1])>=1.25)useful=true;
+       }
+       assertTrue(useful);
+     }
+   }
+ }
 }
 ''',
     'app/src/main/java/com/qi/formatconverter/ResolutionPolicy.java': r'''package com.qi.formatconverter;
@@ -143,16 +179,30 @@ final class ResolutionPolicy {
     static boolean exceeded(int sw,int sh,int w,int h){return sw>0&&sh>0&&(w>sw||h>sh);}
     static boolean anyExceeded(List<int[]> sizes,int w,int h){for(int[] s:sizes)if(exceeded(s[0],s[1],w,h))return true;return false;}
     static List<Integer> menu(List<int[]> sizes,int count){
+        return menu(sizes,count,(position,w,h)->position==1?new int[]{w,h}:presetSize(position,w,h));
+    }
+    interface Target { int[] size(int position,int w,int h); }
+    // Filter real fitted pixel sizes, not the nominal bounding boxes. Work downwards
+    // from maximum so a nearly identical smaller preset can be omitted. In a batch,
+    // retain a preset when it provides a meaningful reduction for at least one item.
+    static List<Integer> menu(List<int[]> sizes,int count,Target target){
         List<Integer> ids=new ArrayList<>();ids.add(0);
         if(sizes.isEmpty()){for(int i=1;i<count;i++)ids.add(i);return ids;}
-        for(int i=0;i<PRESETS.length;i++){
-            boolean valid=true,smaller=false;
-            for(int[] s:sizes){int[] p=presetBounds(i+2,s[0],s[1]);
-                if(p[0]>s[0]||p[1]>s[1]){valid=false;break;}
-                if(p[0]<s[0]||p[1]<s[1])smaller=true;}
-            if(valid&&smaller)ids.add(i+2);
+        List<int[]> higher=new ArrayList<>();
+        for(int[] src:sizes)higher.add(target.size(1,src[0],src[1]));
+        for(int position=Math.min(6,count-1);position>=2;position--){
+            List<int[]> next=new ArrayList<>();boolean useful=false;
+            for(int i=0;i<sizes.size();i++){
+                int[] src=sizes.get(i),a=target.size(position,src[0],src[1]),b=higher.get(i);
+                next.add(a);
+                long low=(long)a[0]*a[1],high=(long)b[0]*b[1];
+                // Keep a distinct tier if the higher tier has at least 25% more pixels.
+                if(low>0&&high/(double)low>=1.25)useful=true;
+            }
+            if(useful){ids.add(1,position);higher=next;}
         }
-        ids.add(1);for(int i=7;i<count;i++)ids.add(i);return ids;
+        if(count>1)ids.add(1);for(int i=7;i<count;i++)ids.add(i);
+        return ids;
     }
     static String maximumLabel(List<int[]> sizes){
         int[] a=sizes.get(0);for(int[] s:sizes)if(s[0]!=a[0]||s[1]!=a[1])return "保持原始（各文件最大）";
@@ -1329,12 +1379,22 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.12
+    'README.md': r'''# 格式转换器 Android v8.7.15
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.15 构建 83
+- 更新智能推荐展开选项为“按原素材自动优化”，算法不变。
+
+## v8.7.14 构建 82
+- 更新智能推荐展开选项文案，保留分辨率档位算法。
+
+## v8.7.13 构建 81
+- 分辨率档位按实际适配尺寸筛选，隐藏过于接近的档位，支持任意宽高比与混合批量。
+- 简化智能推荐选中态文案，统一图片拼接临时保存提示。
 
 ## v8.7.12 构建 80
 - 新增图片涂鸦，支持双指缩放、颜色和画笔设置、独立撤销重做；保留 GIF、模糊和图像编码优化。
@@ -1659,8 +1719,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 80
-        versionName '8.7.12'
+        versionCode 83
+        versionName '8.7.15'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -6226,7 +6286,7 @@ public class MainActivity extends Activity {
             "原格式（逐个导出）"
     };
     private static final String[] RESOLUTION_OPTIONS = {
-            "智能推荐（按画质、尺寸与时长）",
+            "智能推荐（按原素材自动优化）",
             "保持原始",
             "640×480 以内",
             "1280×720 以内",
@@ -7162,7 +7222,7 @@ public class MainActivity extends Activity {
                     resolutionSourceSplit=items.size()>1&&(separate()||isStaticOutputFormat(format)||format==12);
                     resolutionSizes=dimensions;refreshResolutionWarning();
                     int currentResolution=resolutionSpinner.getSelectedItemPosition();
-                    if(!dimensions.isEmpty()&&currentResolution>=2&&currentResolution<=6&&!ResolutionPolicy.menu(dimensions,resolutionSpinner.getCount()).contains(currentResolution)){
+                    if(!dimensions.isEmpty()&&currentResolution>=2&&currentResolution<=6&&!((PlanChoiceSpinner)resolutionSpinner).resolutionMenu(dimensions).contains(currentResolution)){
                         resolutionSpinner.setSelection(1);scheduleRecommendation();return;
                     }
                     planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;planControls(format);
@@ -8551,7 +8611,7 @@ public class MainActivity extends Activity {
                 final File result=file;final String why=error;runOnUiThread(()->{loading=false;if(closed){if(result!=null)result.delete();dispose();return;}if(result==null){refresh();toast("拼接失败："+why);return;}
                     collageFiles.add(result);selectedItems.clear();selectedItems.add(new SelectedItem(Uri.fromFile(result),"拼接_"+System.currentTimeMillis()+".png","image/png",result.length(),SourceFormat.PNG));
                     animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;backgroundMusic=null;musicClips=Collections.emptyList();musicDurationUs=0;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;musicLoop=true;musicStartSeconds=0;
-                    clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();if(bg==Color.TRANSPARENT&&format!=7&&format!=8&&format!=29&&format!=30&&format!=34||!isOutputFormatCompatible(format))setSelectedOutputFormat(1);else setSelectedOutputFormat(format);resolutionSpinner.setSelection(1);dialog.dismiss();toast("拼接已保存到转换列表，可继续设置格式和导出");});});
+                    clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();if(bg==Color.TRANSPARENT&&format!=7&&format!=8&&format!=29&&format!=30&&format!=34||!isOutputFormatCompatible(format))setSelectedOutputFormat(1);else setSelectedOutputFormat(format);resolutionSpinner.setSelection(1);dialog.dismiss();toast("图片已临时保存");});});
         }
         final class ThumbStrip extends LinearLayout {
             int slot=-1;final Paint marker=new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -14984,14 +15044,16 @@ public class MainActivity extends Activity {
         java.util.function.Supplier<List<int[]>> resolutionSources;
         java.util.function.IntSupplier resolutionFormat=()->selectedOutputFormat();
         java.util.function.BooleanSupplier resolutionPending=()->false;
+        int[] resolutionTarget(int position,int w,int h){
+            int[] b=position==1?new int[]{w,h}:ResolutionPolicy.presetBounds(position,w,h);
+            if(resolutionFormat.getAsInt()==3)b=gifMemorySafeBounds(b[0],b[1]);
+            return ResolutionPolicy.fit(w,h,b[0],b[1],true);
+        }
+        List<Integer> resolutionMenu(List<int[]> sizes){return ResolutionPolicy.menu(sizes,getCount(),this::resolutionTarget);}
         CharSequence resolutionLabel(int position){
             List<int[]> sizes=resolutionSources.get();
             if(sizes.isEmpty())return (CharSequence)getAdapter().getItem(position);
-            if(position>=2&&position<=6)return ResolutionPolicy.presetLabel(position,sizes,(w,h)->{
-                int[] b=ResolutionPolicy.presetBounds(position,w,h);
-                if(resolutionFormat.getAsInt()==3)b=gifMemorySafeBounds(b[0],b[1]);
-                return ResolutionPolicy.fit(w,h,b[0],b[1],true);
-            });
+            if(position>=2&&position<=6)return ResolutionPolicy.presetLabel(position,sizes,(w,h)->resolutionTarget(position,w,h));
             if(position!=1)return (CharSequence)getAdapter().getItem(position);
             String label=ResolutionPolicy.maximumLabel(sizes);
             android.text.SpannableString colored=new android.text.SpannableString(label);
@@ -15000,7 +15062,7 @@ public class MainActivity extends Activity {
         }
         void refreshResolutionLabel(){
             if(resolutionSources!=null&&getSelectedItemPosition()>=0&&getSelectedView() instanceof TextView){
-                TextView label=(TextView)getSelectedView();CharSequence value=resolutionLabel(getSelectedItemPosition());
+                TextView label=(TextView)getSelectedView();CharSequence value=getSelectedItemPosition()==0?"智能推荐":resolutionLabel(getSelectedItemPosition());
                 if(!android.text.TextUtils.equals(label.getText(),value))label.setText(value);
             }
         }
@@ -15016,7 +15078,7 @@ public class MainActivity extends Activity {
             final List<Integer> positions=new ArrayList<>();
             if(resolutionSources!=null){
                 if(resolutionPending.getAsBoolean()){positions.add(0);positions.add(1);for(int i=7;i<getCount();i++)positions.add(i);}
-                else positions.addAll(ResolutionPolicy.menu(resolutionSources.get(),getCount()));
+                else positions.addAll(resolutionMenu(resolutionSources.get()));
                 List<CharSequence> labels=new ArrayList<>();for(int pos:positions)labels.add(resolutionLabel(pos));
                 popup.setAdapter(new ArrayAdapter<CharSequence>(getContext(),android.R.layout.simple_spinner_dropdown_item,labels));
             }else{
