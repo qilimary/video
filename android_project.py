@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.8 — readable, self-contained Android project generator.
+"""Format Converter v8.7.10 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1308,12 +1308,18 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.8
+    'README.md': r'''# 格式转换器 Android v8.7.10
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.10 构建 78
+- 主界面编辑工具行上方及转换按钮上方各增加 4dp 间距；无体积估算时不显示占位横杠。
+
+## v8.7.9 构建 77
+- 功能设置新增图片自动跳转编辑（默认关闭）、图片与视频保存后回到主界面（默认开启）。保存失败不退出；关闭跳转时保留当前编辑器。
 
 ## v8.7.8 构建 76
 - 图片文字、模糊、马赛克支持直接点选、空白取消选中与右上角删除；保留双指定中心缩放，统一命中逻辑。
@@ -1359,7 +1365,7 @@ public class ManualParameterPolicyTest {
 
 ## v8.6.3 构建 61
 
-- 功能设置：剪辑记录保留天数、视频自动跳转编辑（默认开启）。
+- 功能设置：剪辑记录保留天数、视频自动跳转编辑（默认开启）、图片自动跳转编辑（默认关闭）、图片与视频保存后回到主界面（默认开启）。
 - 分辨率选项按素材实际尺寸过滤，自定义超出尺寸时提示并按原尺寸处理（编码器和内存限制仍适用）。
 - 更新使用说明；剪辑记录标题单独上移，按钮和列表位置不变。
 - 预览优先使用记录内保存的封面，未设置时使用首个片段的起始画面；删除图标对称绘制。
@@ -1630,8 +1636,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 76
-        versionName '8.7.8'
+        versionCode 78
+        versionName '8.7.10'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -5964,7 +5970,8 @@ public class MainActivity extends Activity {
         }
     }
     private void showEstimate(long bytes){
-        String label=bytes<0?"—":(SizePlan.mb(bytes));
+        if(bytes<0){sizeEstimate.setText("");return;}
+        String label=SizePlan.mb(bytes);
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(label);
         if(ManualParameterPolicy.warn(planTier,byteLimit,bytes)){
             value.append("（已超过 "+SizePlan.mb(byteLimit)+"）");
@@ -6575,7 +6582,10 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(44),1);
             if(button!=editButton)p.setMarginStart(dp(5));editRow.addView(button,p);
         }
-        photoButton.setOnClickListener(v->openPhotos());collageButton.setOnClickListener(v->showCollage());panel.addView(editRow,matchWrap());
+        photoButton.setOnClickListener(v->openPhotos());collageButton.setOnClickListener(v->showCollage());
+        LinearLayout.LayoutParams editRowParams=matchWrap();
+        editRowParams.topMargin=dp(4);
+        panel.addView(editRow,editRowParams);
         editButton.setOnClickListener(v -> {
             if (!hasEditableSource()) {
                 toast("请先添加视频、GIF 或图片");
@@ -6598,7 +6608,7 @@ public class MainActivity extends Activity {
         convertButton.setMinHeight(dp(48));convertButton.setMinimumHeight(dp(48));
         LinearLayout.LayoutParams convertParams = matchWrap();
         convertParams.height = dp(48);
-        convertParams.topMargin = dp(8);
+        convertParams.topMargin = dp(12);
         panel.addView(convertButton, convertParams);
         convertButton.setOnClickListener(v -> beginConversion());
 
@@ -7183,10 +7193,7 @@ public class MainActivity extends Activity {
         }
         if(previousCount==0)suggestOutput();
         toast(added == 1 ? "已从相册接收文件" : "已从相册接收 " + added + " 个文件");
-        if(autoVideoEdit() && selectedOutputFormat()>=3 && selectedOutputFormat()<=6 &&
-                selectedItems.subList(previousCount,selectedItems.size()).stream().anyMatch(SelectedItem::isVideo)){
-            selectedRecycler.post(()->{if(autoVideoEdit()&&!busy&&!isFinishing()&&!isDestroyed()&&activeEditorDialog==null){try{showAnimationEditor(this::updateActionState);}catch(RuntimeException error){Log.e("FormatConverter","Unable to open imported video",error);toast("无法自动打开剪辑，请手动进入");}}});
-        }
+        autoOpenImportedEditor(previousCount);
     }
 
     private void openFilePicker() {
@@ -7272,6 +7279,24 @@ public class MainActivity extends Activity {
     }
 
     private boolean autoVideoEdit(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getBoolean("autoVideoEdit",true);}
+    private boolean autoPhotoEdit(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getBoolean("autoPhotoEdit",false);}
+    private boolean returnAfterPhotoSave(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getBoolean("returnAfterPhotoSave",true);}
+    private boolean returnAfterVideoSave(){return getSharedPreferences("editPrefs",MODE_PRIVATE).getBoolean("returnAfterVideoSave",true);}
+    private void autoOpenImportedEditor(int first){
+        if(first<0||first>=selectedItems.size())return;
+        List<SelectedItem> added=new ArrayList<>(selectedItems.subList(first,selectedItems.size()));
+        boolean video=added.stream().anyMatch(SelectedItem::isVideo);
+        boolean photo=added.stream().anyMatch(i->i.still()&&i.parts==null);
+        if(!video&&!photo)return;
+        selectedRecycler.post(()->{
+            if(busy||isFinishing()||isDestroyed()||activeEditorDialog!=null||photos!=null)return;
+            if(autoVideoEdit()&&video&&selectedOutputFormat()>=3&&selectedOutputFormat()<=6&&added.stream().anyMatch(i->i.isVideo()&&selectedItems.contains(i))){
+                try{showAnimationEditor(this::updateActionState);}catch(RuntimeException error){Log.e("FormatConverter","Unable to open imported video",error);toast("无法自动打开剪辑，请手动进入");}
+            }else if(autoPhotoEdit()&&photo&&added.stream().anyMatch(i->i.still()&&i.parts==null&&selectedItems.contains(i))){
+                try{openPhotos();}catch(RuntimeException error){if(photos!=null)photos.close();Log.e("FormatConverter","Unable to open imported image",error);toast("无法自动打开图片编辑，请手动进入");}
+            }
+        });
+    }
 
     private void receivePickedFiles(Intent data) {
         int firstNewIndex = selectedItems.size();
@@ -7294,21 +7319,7 @@ public class MainActivity extends Activity {
             else if(allTimed(selectedItems)&&!(firstNewIndex>0&&previousFormat>=4&&previousFormat<=6&&isOutputFormatCompatible(previousFormat)))setSelectedOutputFormat(selectedItems.stream().anyMatch(SelectedItem::isVideo)?preferredVideoFormat():3);
             if(firstNewIndex==0)suggestOutput();
             toast("已新增 " + added + " 个文件" + (duplicates > 0 ? "，跳过重复 " + duplicates + " 个" : ""));
-            boolean importedVideo = false;
-            for (int i = firstNewIndex; i < selectedItems.size(); i++) {
-                if (selectedItems.get(i).isVideo()) { importedVideo = true; break; }
-            }
-            if (autoVideoEdit() && importedVideo && selectedOutputFormat()>=3 && selectedOutputFormat()<=6) {
-                // Wait for the picker to return and the Activity window to be attached.
-                selectedRecycler.post(() -> {
-                    if (!autoVideoEdit() || isFinishing() || isDestroyed() || busy || activeEditorDialog != null) return;
-                    try { showAnimationEditor(this::updateActionState); }
-                    catch (RuntimeException error) {
-                        Log.e("FormatConverter", "Unable to open imported video", error);
-                        toast("剪辑窗口暂时无法打开，请点视频剪辑重试");
-                    }
-                });
-            }
+            autoOpenImportedEditor(firstNewIndex);
         } else if (duplicates > 0) {
             toast("这些文件已经在列表中");
         } else {
@@ -7827,7 +7838,7 @@ public class MainActivity extends Activity {
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
             bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
             addRule(bottomPanel);
-            Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->load(index));else toast("尚无更改");});
+            Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->{if(returnAfterPhotoSave())close();else load(index);});else toast("尚无更改");});
             Button reset=actionButton("重置",false,this::resetGroup);
             reset.setTooltipText("重置当前工具，未选工具时重置本次编辑");
             Button restore=actionButton("还原",false,this::restoreOriginal);
@@ -8192,7 +8203,7 @@ public class MainActivity extends Activity {
                     SelectedItem changed=new SelectedItem(Uri.fromFile(output),name,"image/png",output.length(),SourceFormat.PNG);
                     runOnUiThread(()->{int row=selectedItems.indexOf(source);unblock();if(closed||row<0){if(!closed)close();return;}
                         items.set(index,changed);selectedItems.set(row,changed);clearSizePlan();selectedAdapter.notifyDataSetChanged();updateSelectionUi();
-                        if(!isOutputFormatCompatible(selectedOutputFormat()))setSelectedOutputFormat(1);updateControlStates();refresh();toast("已保存编辑至转换列表，尚未导出");then.run();});
+                        if(!isOutputFormatCompatible(selectedOutputFormat()))setSelectedOutputFormat(1);updateControlStates();refresh();toast("图片已临时保存");then.run();});
                 }catch(Exception|OutOfMemoryError ex){if(output!=null)output.delete();runOnUiThread(()->{if(!closed){unblock();refresh();move(0);toast("未保存："+safeMessage(ex));}});}
                 finally{if(full!=null&&!full.isRecycled())full.recycle();if(result!=null&&!result.isRecycled())result.recycle();}
             });
@@ -8606,15 +8617,15 @@ public class MainActivity extends Activity {
         Inset inset;CaptionTrack captions;byte[] cover;
         int ref(Uri uri){if(uri==null)return -1;return refs.computeIfAbsent(uri,u->refs.size());}
         int id(Object key){if(key==null)return -1;return ids.computeIfAbsent(key,u->ids.size());}
-        Draft capture(List<SelectedItem> clips,long cursor){
+        Draft capture(List<SelectedItem> clips,long cursor,Inset currentInset,CaptionTrack currentTitles,byte[] currentCover){
             this.cursor=cursor;this.format=selectedOutputFormat();
             for(SelectedItem clip:clips){this.clips.add(clip.duplicate());ref(clip.uri);}
             music=backgroundMusic;ref(music);title=musicTitle;duration=musicDurationUs;
             tracks.addAll(musicClips);for(AudioPipeline.MusicClip t:tracks)ref(t.source);
             originalGain=originalVolume;musicGain=musicVolume;loop=musicLoop;
             start=musicStartSeconds;fadeIn=audioFadeInSeconds;fadeOut=audioFadeOutSeconds;
-            inset=projectInset;if(inset!=null)ref(inset.uri);
-            captions=projectTitles;cover=projectCover;return this;
+            inset=currentInset;if(inset!=null)ref(inset.uri);
+            captions=currentTitles;cover=currentCover;return this;
         }
         void encode(DataOutputStream o)throws Exception{
             o.writeLong(cursor);o.writeInt(format);o.writeInt(clips.size());
@@ -8741,6 +8752,9 @@ public class MainActivity extends Activity {
         }
     }
     private void transferDraft(Draft snapshot,EditStore.Entry entry,Runnable after){
+        transferDraft(snapshot,entry,after,null,null);
+    }
+    private void transferDraft(Draft snapshot,EditStore.Entry entry,Runnable after,java.util.function.Consumer<Draft> saved,Runnable failed){
         if(busy)return;
         Set<String> active=pins();int ttl=days();boolean saving=snapshot!=null;
         setBusy(true);cancelRequested=false;updateProgress(0,saving?"正在保存剪辑和原始素材…":"正在打开剪辑…");
@@ -8752,15 +8766,16 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{
                     if(isFinishing()||isDestroyed())return;
                     if(!saving){selectedItems.clear();clearSizePlan();}
-                    setBusy(false);restored.apply(!saving);
-                    if(saving){toast("已保存到剪辑记录");if(after!=null)after.run();}
+                    setBusy(false);
+                    if(saving&&saved!=null){toast("已保存到剪辑记录");saved.accept(restored);}
+                    else{restored.apply(!saving);if(saving){toast("已保存到剪辑记录");if(after!=null)after.run();}}
                 });
             }catch(Exception e){
                 runOnUiThread(()->{
                     if(isDestroyed())return;
                     boolean cancelled=cancelRequested;setBusy(false);
                     String reason=cancelled?"已取消":(saving?"剪辑记录未保存，请检查可用空间和素材权限。":"无法打开剪辑。")+e.getMessage();
-                    showStatus(reason);toast(reason);
+                    showStatus(reason);toast(reason);if(failed!=null)failed.run();
                 });
             }finally{taskRunning=false;currentTask=null;}
         });
@@ -8890,15 +8905,22 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams unitLp=new LinearLayout.LayoutParams(-2,dp(44));unitLp.setMarginStart(dp(5));box.addView(unit,unitLp);panel.addView(box,matchWrap());
             TextView expiry=text("从保存时算起，超期记录会自动清理。",12,SECONDARY_TEXT,false);panel.addView(expiry,matchWrap());
             CheckBox auto=new CheckBox(MainActivity.this);auto.setText("视频自动跳转编辑");auto.setChecked(autoVideoEdit());
-            auto.setTextColor(PRIMARY_TEXT);auto.setTextSize(15);auto.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-            auto.setPadding(0,0,0,0);auto.setIncludeFontPadding(false);auto.setMinHeight(dp(48));
-            LinearLayout.LayoutParams autoLp=matchWrap();autoLp.topMargin=dp(6);panel.addView(auto,autoLp);
-            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("功能").setView(panel)
+            CheckBox photoAuto=new CheckBox(MainActivity.this);photoAuto.setText("图片自动跳转编辑");photoAuto.setChecked(autoPhotoEdit());
+            CheckBox photoReturn=new CheckBox(MainActivity.this);photoReturn.setText("图片保存编辑后回到主界面");photoReturn.setChecked(returnAfterPhotoSave());
+            CheckBox videoReturn=new CheckBox(MainActivity.this);videoReturn.setText("视频保存剪辑后回到主界面");videoReturn.setChecked(returnAfterVideoSave());
+            for(CheckBox option:new CheckBox[]{auto,photoAuto,photoReturn,videoReturn}){
+                option.setTextColor(PRIMARY_TEXT);option.setTextSize(15);option.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+                option.setPadding(0,0,0,0);option.setIncludeFontPadding(false);option.setMinHeight(dp(48));
+                LinearLayout.LayoutParams lp=matchWrap();if(option==auto)lp.topMargin=dp(6);panel.addView(option,lp);
+            }
+            ScrollView settingsScroll=new ScrollView(MainActivity.this);settingsScroll.setFillViewport(true);settingsScroll.addView(panel);
+            AlertDialog d=new AlertDialog.Builder(MainActivity.this).setTitle("功能").setView(settingsScroll)
                 .setNegativeButton("取消",null).setPositiveButton("确定",null).show();
             d.getButton(-1).setOnClickListener(v->{
                 int value=parseInt(number.getText().toString(),0);
                 if(value<1||value>999){number.setError("请输入 1 至 999 天");return;}
-                getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).putBoolean("autoVideoEdit",auto.isChecked()).apply();
+                getSharedPreferences("editPrefs",MODE_PRIVATE).edit().putInt("days",value).putBoolean("autoVideoEdit",auto.isChecked()).putBoolean("autoPhotoEdit",photoAuto.isChecked())
+                    .putBoolean("returnAfterPhotoSave",photoReturn.isChecked()).putBoolean("returnAfterVideoSave",videoReturn.isChecked()).apply();
                 d.dismiss();reload(null);
             });
         }
@@ -9098,6 +9120,8 @@ public class MainActivity extends Activity {
         long[] starts={0};
         int index=-1;
         boolean committed,loading,closed;
+        Draft lastSavedDraft;
+        AlertDialog draftProgress;
         boolean wholeSpeed,updating,expanded,visualGesture;
         AnimationEdits lastVisual=initial;
         CropBox manualCrop=initial.customCrop;
@@ -9590,7 +9614,10 @@ public class MainActivity extends Activity {
             if(probeJob!=null)probeJob.cancel(true);
             if(activeAudioDialog!=null)activeAudioDialog.dismiss();
             activeEditorDialog=null;movieEditor=null;pauseEditorPreview=null;refreshEditorAudio=null;
-            if(!committed){
+            if(draftProgress!=null){draftProgress.dismiss();draftProgress=null;}
+            if(!committed&&lastSavedDraft!=null&&!isFinishing()&&!isDestroyed()){
+                lastSavedDraft.apply(false);if(afterSave!=null)afterSave.run();
+            }else if(!committed){
                 backgroundMusic=oldMusic;musicClips=oldMusicClips;musicDurationUs=oldMusicDuration;musicTitle=oldMusicTitle;originalVolume=oldOriginal;musicVolume=oldVolume;
                 musicLoop=oldLoop;musicStartSeconds=oldStart;audioFadeInSeconds=oldFadeIn;audioFadeOutSeconds=oldFadeOut;
             }
@@ -11432,9 +11459,22 @@ public class MainActivity extends Activity {
                 archiveBox.setChecked(zip.isChecked());batchBox.setChecked(batch.isChecked());export.dismiss();commit(out);
             });
         }
+        void finishDraftProgress(){if(draftProgress!=null){draftProgress.dismiss();draftProgress=null;}}
+        void saveDraft(){
+            Draft snapshot=new Draft().capture(clips,cursor(),inset,titles,cover);
+            if(snapshot.format<3||snapshot.format>6)snapshot.format=clips.stream().anyMatch(c->c.isVideo()||c.still())?preferredVideoFormat():3;
+            final boolean leave=returnAfterVideoSave();
+            draftProgress=new AlertDialog.Builder(MainActivity.this).setMessage("正在保存剪辑和原始素材…").setCancelable(false).show();
+            transferDraft(snapshot,null,null,restored->{
+                finishDraftProgress();if(closed)return;
+                lastSavedDraft=restored;
+                if(leave){committed=true;dialog.dismiss();restored.apply(false);if(afterSave!=null)afterSave.run();}
+            },this::finishDraftProgress);
+        }
         void commit(int format){
             if(index<0||loading||closed||busy)return;
-            pause();long savedPosition=cursor();animationEdits=AnimationEdits.NONE;projectCover=cover;projectTitles=titles;projectInset=inset;
+            pause();if(format<0){saveDraft();return;}
+            animationEdits=AnimationEdits.NONE;projectCover=cover;projectTitles=titles;projectInset=inset;
             List<SelectedItem> output=grouped(clips);
             int n=0;
             for(int i=0;i<selectedItems.size();){
@@ -11448,11 +11488,6 @@ public class MainActivity extends Activity {
             selectedAdapter.notifyDataSetChanged();
             committingExportParameters=format>=0;
             try{updateSelectionUi();}finally{committingExportParameters=false;}
-            if(format<0){
-                if(selectedOutputFormat()<3 || selectedOutputFormat()>6)setSelectedOutputFormat(
-                        clips.stream().anyMatch(c->c.isVideo() || c.still())?preferredVideoFormat():3);
-                transferDraft(new Draft().capture(clips,savedPosition),null,afterSave);return;
-            }
             selectedRecycler.post(()->{
                 if(isDestroyed()||isFinishing()||busy)return;
                 setSelectedOutputFormat(format);updateControlStates();
