@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.11 — readable, self-contained Android project generator.
+"""Format Converter v8.7.12 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1029,7 +1029,9 @@ final class Spot {
         final Bitmap[] levels=new Bitmap[2];
         final Paint sample=new Paint(Paint.FILTER_BITMAP_FLAG),paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         final Matrix matrix=new Matrix();
-        final Canvas down=new Canvas();
+        final Canvas down=new Canvas(),outCanvas=new Canvas();
+        final Rect fineRect=new Rect();
+        final RectF srcRectF=new RectF(),boxRectF=new RectF();
         Buffers(){sample.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC));}
         void draw(Bitmap src,Rect box,Spot spot,int shape){
             boolean mosaic=shape>=1&&shape<=3||shape==5;
@@ -1050,9 +1052,12 @@ final class Spot {
                 from=to;source=dst;i^=1;
             }while(source.width()>tw||source.height()>th);
             float cx=box.left+(float)spot.x*w,cy=box.top+(float)spot.y*h,r=(float)spot.radius*shortSide;
-            Canvas c=new Canvas(src);
+            outCanvas.setBitmap(src);
+            int save=outCanvas.save();
+            Canvas c=outCanvas;
             if(mosaic){
-                if(shape==5)c.clipPath(spot.brushClip(new RectF(box)));
+                boxRectF.set(box);
+                if(shape==5)c.clipPath(spot.brushClip(boxRectF));
                 else if(shape==1){Path p=new Path();p.addCircle(cx,cy,r,Path.Direction.CW);c.clipPath(p);}
                 else{float ry=shape==3?r*.4f:r;c.clipRect(cx-r,cy-ry,cx+r,cy+ry);}
                 paint.setFilterBitmap(false);c.drawBitmap(from,source,box,paint);
@@ -1066,13 +1071,24 @@ final class Spot {
                 if(rgba==null||rgba.length<tw*th){rgba=new int[tw*th];temp=new int[tw*th];}
                 from.getPixels(rgba,0,tw,0,0,tw,th);
                 for(int pass=0;pass<3;pass++){
-                    for(int y=0;y<th;y++)for(int x=0;x<tw;x++){
-                        int n=y*tw+x;
-                        temp[n]=mix(rgba[x==0?n:n-1],rgba[n],rgba[x+1==tw?n:n+1]);
+                    for(int y=0;y<th;y++){
+                        int row=y*tw;
+                        if(tw==1){temp[row]=rgba[row];}
+                        else{
+                            temp[row]=mix(rgba[row],rgba[row],rgba[row+1]);
+                            for(int x=1;x<tw-1;x++){int n=row+x;temp[n]=mix(rgba[n-1],rgba[n],rgba[n+1]);}
+                            int last=row+tw-1;temp[last]=mix(rgba[last-1],rgba[last],rgba[last]);
+                        }
                     }
-                    for(int y=0;y<th;y++)for(int x=0;x<tw;x++){
-                        int n=y*tw+x;
-                        rgba[n]=mix(temp[y==0?n:n-tw],temp[n],temp[y+1==th?n:n+tw]);
+                    if(th==1){System.arraycopy(temp,0,rgba,0,tw);}
+                    else{
+                        for(int x=0;x<tw;x++)rgba[x]=mix(temp[x],temp[x],temp[x+tw]);
+                        for(int y=1;y<th-1;y++){
+                            int row=y*tw;
+                            for(int x=0;x<tw;x++){int n=row+x;rgba[n]=mix(temp[n-tw],temp[n],temp[n+tw]);}
+                        }
+                        int lastRow=(th-1)*tw;
+                        for(int x=0;x<tw;x++){int n=lastRow+x;rgba[n]=mix(temp[n-tw],temp[n],temp[n]);}
                     }
                 }
                 tile.setPixels(rgba,0,tw,0,0,tw,th);
@@ -1083,10 +1099,12 @@ final class Spot {
                     if(fine!=null)fine.recycle();
                     fine=Bitmap.createBitmap(fw,fh,Bitmap.Config.ARGB_8888);
                 }
-                down.setBitmap(fine);down.drawBitmap(tile,null,new Rect(0,0,fw,fh),sample);down.setBitmap(null);
+                fineRect.set(0,0,fw,fh);
+                down.setBitmap(fine);down.drawBitmap(tile,null,fineRect,sample);down.setBitmap(null);
                 BitmapShader pixels=new BitmapShader(fine,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP);
                 if(android.os.Build.VERSION.SDK_INT>=33)pixels.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
-                matrix.setRectToRect(new RectF(0,0,fw,fh),new RectF(box),Matrix.ScaleToFit.FILL);pixels.setLocalMatrix(matrix);
+                srcRectF.set(0,0,fw,fh);boxRectF.set(box);
+                matrix.setRectToRect(srcRectF,boxRectF,Matrix.ScaleToFit.FILL);pixels.setLocalMatrix(matrix);
                 Shader mask;
                 if(shape==4){
                     float edge=r*1.12f,fade=1/1.12f;
@@ -1099,6 +1117,8 @@ final class Spot {
                 paint.setFilterBitmap(true);paint.setShader(new ComposeShader(pixels,mask,PorterDuff.Mode.DST_IN));
                 c.drawRect(box,paint);paint.setShader(null);
             }
+            outCanvas.restoreToCount(save);
+            outCanvas.setBitmap(null);
         }
         private static int mix(int a,int b,int c){
             int rb=(a&0xff00ff)+2*(b&0xff00ff)+(c&0xff00ff)+0x20002;
@@ -1146,6 +1166,7 @@ final class SpotOverlay extends View {
         return null;
     }
     private final Paint pen=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF outlineRect=new RectF();
     private final float density;
     private Spot value=Spot.BLUR,down,base;
     private CaptionTrack.Cue pending;
@@ -1165,7 +1186,7 @@ final class SpotOverlay extends View {
         closeMark.clear();if(!blocked)drawSize(c);if(value.power<=0||blocked||area==null||area.isEmpty()||pendingOutline&&!pendingVisible())return;
         float cx=area.left+(float)value.x*area.width(),cy=area.top+(float)value.y*area.height();
         float r=(float)value.radius*Math.min(area.width(),area.height());
-        RectF outline=shape==5?value.brushBounds(area):new RectF(cx-r,cy-(shape==3?r*.4f:r),cx+r,cy+(shape==3?r*.4f:r));
+        RectF outline;if(shape==5)outline=value.brushBounds(area);else{float ry=shape==3?r*.4f:r;outlineRect.set(cx-r,cy-ry,cx+r,cy+ry);outline=outlineRect;}
         if(outline.isEmpty())return;
         closeMark.clear();int save=c.save();c.clipRect(area);
         for(int i=0;i<(photoMode?1:2);i++){
@@ -1308,12 +1329,16 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.11
+    'README.md': r'''# 格式转换器 Android v8.7.12
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v8.7.12 构建 80
+- 新增图片涂鸦，支持双指缩放、颜色和画笔设置、独立撤销重做；保留 GIF、模糊和图像编码优化。
+- 修复锐化分块边界；涂鸦采样缓冲区按需扩容，完成后保存独立快照。
 
 ## v8.7.11 构建 79
 - 图片还原确认文案、设置入口名称、单层范围虚线及紧凑马赛克面板。
@@ -1372,11 +1397,6 @@ public class ManualParameterPolicyTest {
 - 分辨率选项按素材实际尺寸过滤，自定义超出尺寸时提示并按原尺寸处理（编码器和内存限制仍适用）。
 - 更新使用说明；剪辑记录标题单独上移，按钮和列表位置不变。
 - 预览优先使用记录内保存的封面，未设置时使用首个片段的起始画面；删除图标对称绘制。
-
-## v8.6.1 构建 59
-
-- 右上角打开剪辑记录。保存剪辑会在应用内存储所用素材，默认保留 45 天，最多 15 条。过期检查在应用启动、打开记录及保存时进行。
-- 仅使用本机成功保存的转换记录学习常用格式，每个同类批次只计算一次。已达到推荐门槛的偏好允许一次不同格式的成功保存；在偏好重新达到确认门槛前累计两次不同格式的成功保存，停止旧推荐。
 
 ## v8.6.1 构建 59
 
@@ -1639,8 +1659,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 79
-        versionName '8.7.11'
+        versionCode 80
+        versionName '8.7.12'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -4913,22 +4933,27 @@ final class ExtraImageFormats {
         }catch(IOException e){throw e;}catch(Exception e){throw new IOException("SVG 无法解析："+e.getMessage(),e);}
     }
     static void write(Bitmap bitmap,int format,OutputStream out)throws IOException {
-        int w=bitmap.getWidth(),h=bitmap.getHeight();int[] row=new int[w];byte[] bytes=new byte[Math.max(w*4,(w+7)/8)];
+        int w=bitmap.getWidth(),h=bitmap.getHeight();int stripH=Math.min(64,h);int[] stripBuf=new int[w*stripH];byte[] bytes=new byte[Math.max(w*4,(w+7)/8)];
         if(format==29){int entries=12,strips=(h+63)/64,bitsOffset=8+2+entries*12+4,offsets=bitsOffset+8,sizes=offsets+strips*4,dataOffset=strips==1?offsets:sizes+strips*4;
             out.write('I');out.write('I');le16(out,42);le32(out,8);le16(out,entries);entry(out,256,4,1,w);entry(out,257,4,1,h);entry(out,258,3,4,bitsOffset);entry(out,259,3,1,1);entry(out,262,3,1,2);entry(out,273,4,strips,strips==1?dataOffset:offsets);entry(out,274,3,1,1);entry(out,277,3,1,4);entry(out,278,4,1,64);entry(out,279,4,strips,strips==1?(long)w*h*4:sizes);entry(out,284,3,1,1);entry(out,338,3,1,2);le32(out,0);for(int i=0;i<4;i++)le16(out,8);
             if(strips>1){for(int i=0;i<strips;i++)le32(out,dataOffset+(long)i*64*w*4);for(int i=0;i<strips;i++)le32(out,(long)Math.min(64,h-i*64)*w*4);}
         }
         else if(format==30){if(w>65535||h>65535)throw new IOException("TGA 尺寸过大");byte[] header=new byte[18];header[2]=2;header[12]=(byte)w;header[13]=(byte)(w>>8);header[14]=(byte)h;header[15]=(byte)(h>>8);header[16]=32;header[17]=40;out.write(header);}
         else{String header=format==31?"P6\n"+w+" "+h+"\n255\n":format==32?"P5\n"+w+" "+h+"\n255\n":format==33?"P4\n"+w+" "+h+"\n":"P7\nWIDTH "+w+"\nHEIGHT "+h+"\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";out.write(header.getBytes(StandardCharsets.US_ASCII));}
-        for(int y=0;y<h;y++){check();bitmap.getPixels(row,0,w,0,y,w,1);int p=0;Arrays.fill(bytes,(byte)0);
-            for(int x=0;x<w;x++){int c=row[x],a=c>>>24,r=(c>>16)&255,g=(c>>8)&255,b=c&255;
-                if(format==29||format==34){bytes[p++]=(byte)r;bytes[p++]=(byte)g;bytes[p++]=(byte)b;bytes[p++]=(byte)a;}
-                else if(format==30){bytes[p++]=(byte)b;bytes[p++]=(byte)g;bytes[p++]=(byte)r;bytes[p++]=(byte)a;}
-                else{r=(r*a+255*(255-a)+127)/255;g=(g*a+255*(255-a)+127)/255;b=(b*a+255*(255-a)+127)/255;
-                    if(format==31){bytes[p++]=(byte)r;bytes[p++]=(byte)g;bytes[p++]=(byte)b;}
-                    else{int gray=(77*r+150*g+29*b)>>8;if(format==32)bytes[p++]=(byte)gray;else if(gray<128)bytes[x/8]|=(byte)(128>>(x%8));}
-                }
-            }if(format==33)p=(w+7)/8;out.write(bytes,0,p);
+        for(int y0=0;y0<h;y0+=stripH){
+            check();int rows=Math.min(stripH,h-y0);bitmap.getPixels(stripBuf,0,w,0,y0,w,rows);
+            for(int rIdx=0;rIdx<rows;rIdx++){
+                int rowBase=rIdx*w,p=0;
+                if(format==33)Arrays.fill(bytes,0,(w+7)/8,(byte)0);
+                for(int x=0;x<w;x++){int c=stripBuf[rowBase+x],a=c>>>24,r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+                    if(format==29||format==34){bytes[p++]=(byte)r;bytes[p++]=(byte)g;bytes[p++]=(byte)b;bytes[p++]=(byte)a;}
+                    else if(format==30){bytes[p++]=(byte)b;bytes[p++]=(byte)g;bytes[p++]=(byte)r;bytes[p++]=(byte)a;}
+                    else{r=(r*a+255*(255-a)+127)/255;g=(g*a+255*(255-a)+127)/255;b=(b*a+255*(255-a)+127)/255;
+                        if(format==31){bytes[p++]=(byte)r;bytes[p++]=(byte)g;bytes[p++]=(byte)b;}
+                        else{int gray=(77*r+150*g+29*b)>>8;if(format==32)bytes[p++]=(byte)gray;else if(gray<128)bytes[x>>3]|=(byte)(128>>(x&7));}
+                    }
+                }if(format==33)p=(w+7)/8;out.write(bytes,0,p);
+            }
         }
     }
     private static void entry(OutputStream o,int tag,int type,int count,long value)throws IOException{le16(o,tag);le16(o,type);le32(o,count);le32(o,value);}
@@ -5217,6 +5242,7 @@ final class FastGifEncoder implements AutoCloseable {
         private int codeSize;
         private int nextCode;
         private int codeLimit;
+        private int epoch;
 
         LzwWriter(OutputStream output, CancelCheck cancelCheck) {
             this.output = output;
@@ -5236,15 +5262,21 @@ final class FastGifEncoder implements AutoCloseable {
                 if ((i & 0x3FFF) == 0) checkCancelled();
                 int suffix = pixels[i] & 0xFF;
                 int key = (prefix << 8) | suffix;
-                int slot = findSlot(key);
-                if (keys[slot] != 0) {
+                int tag = epoch << 20;
+                int storedKey = tag | key;
+                int slot = (key * 0x9E3779B9) & HASH_MASK;
+                int cur;
+                while (((cur = keys[slot]) & 0xFFF00000) == tag && cur != storedKey) {
+                    slot = (slot + 1) & HASH_MASK;
+                }
+                if (cur == storedKey) {
                     prefix = values[slot] & 0xFFFF;
                     continue;
                 }
 
                 writeCode(prefix);
                 if (nextCode <= MAX_CODE) {
-                    keys[slot] = key + 1;
+                    keys[slot] = storedKey;
                     values[slot] = (short) nextCode++;
                     // Grow only after the first code that needs the wider size has been added.
                     // GIF decoders add the same dictionary entry one code later than encoders;
@@ -5268,17 +5300,11 @@ final class FastGifEncoder implements AutoCloseable {
             output.write(0);
         }
 
-        private int findSlot(int key) {
-            int slot = (key * 0x9E3779B9) & HASH_MASK;
-            int storedKey = key + 1;
-            while (keys[slot] != 0 && keys[slot] != storedKey) {
-                slot = (slot + 1) & HASH_MASK;
-            }
-            return slot;
-        }
-
         private void resetDictionary() {
-            Arrays.fill(keys, 0);
+            if (++epoch > 4095) {
+                Arrays.fill(keys, 0);
+                epoch = 1;
+            }
             codeSize = MIN_CODE_SIZE + 1;
             nextCode = FIRST_CODE;
             codeLimit = 1 << codeSize;
@@ -5476,26 +5502,41 @@ final class FrameEditor {
     static void sharpen(Bitmap bitmap,int amount){
         if(amount<=0||bitmap.getWidth()<3||bitmap.getHeight()<3)return;
         int w=bitmap.getWidth(),h=bitmap.getHeight(),factor=amount*128/100;
+        int stripH=Math.min(64,h-2);
+        int inNeed=w*(stripH+2),outNeed=w*stripH;
         DrawScratch sc=DRAW_SCRATCH.get();
-        if(sc.rows==null||sc.rows[0].length<w)sc.rows=new int[4][w];
-        int[] prev=sc.rows[0],cur=sc.rows[1],next=sc.rows[2],out=sc.rows[3];
-        bitmap.getPixels(prev,0,w,0,0,w,1);bitmap.getPixels(cur,0,w,0,1,w,1);
-        for(int y=1;y<h-1;y++){
-            bitmap.getPixels(next,0,w,0,y+1,w,1);out[0]=cur[0];out[w-1]=cur[w-1];
-            for(int x=1;x<w-1;x++){
-                int c=cur[x],l=cur[x-1],r=cur[x+1],t=prev[x],b=next[x];
-                if((c>>>24)!=255||(l>>>24)!=255||(r>>>24)!=255||(t>>>24)!=255||(b>>>24)!=255){out[x]=c;continue;}
-                int v=0xff000000;
-                for(int shift=0;shift<=16;shift+=8){int z=(c>>>shift)&255;
-                    int d=4*z-((l>>>shift)&255)-((r>>>shift)&255)-((t>>>shift)&255)-((b>>>shift)&255);
-                    v|=Math.max(0,Math.min(255,z+(d*factor)/512))<<shift;}
-                out[x]=v;
+        if(sc.inStrip==null||sc.inStrip.length<inNeed)sc.inStrip=new int[inNeed];
+        if(sc.outStrip==null||sc.outStrip.length<outNeed)sc.outStrip=new int[outNeed];
+        int[] in=sc.inStrip,out=sc.outStrip;
+        for(int y0=1;y0<h-1;y0+=stripH){
+            int rows=Math.min(stripH,h-1-y0);
+            if(y0==1)bitmap.getPixels(in,0,w,0,y0-1,w,rows+2);
+            else bitmap.getPixels(in,w,w,0,y0,w,rows+1);
+            for(int row=0;row<rows;row++){
+                int prevBase=row*w,curBase=prevBase+w,nextBase=curBase+w,outBase=row*w;
+                out[outBase]=in[curBase];
+                out[outBase+w-1]=in[curBase+w-1];
+                for(int x=1;x<w-1;x++){
+                    int idx=curBase+x;
+                    int c=in[idx],l=in[idx-1],r=in[idx+1],t=in[prevBase+x],b=in[nextBase+x];
+                    if(((c&l&r&t&b)>>>24)!=255){out[outBase+x]=c;continue;}
+                    int cr=(c>>>16)&255,cg=(c>>>8)&255,cb=c&255;
+                    int dr=4*cr-((l>>>16)&255)-((r>>>16)&255)-((t>>>16)&255)-((b>>>16)&255);
+                    int dg=4*cg-((l>>>8)&255)-((r>>>8)&255)-((t>>>8)&255)-((b>>>8)&255);
+                    int db=4*cb-(l&255)-(r&255)-(t&255)-(b&255);
+                    int nr=cr+(dr*factor)/512;if(nr<0)nr=0;else if(nr>255)nr=255;
+                    int ng=cg+(dg*factor)/512;if(ng<0)ng=0;else if(ng>255)ng=255;
+                    int nb=cb+(db*factor)/512;if(nb<0)nb=0;else if(nb>255)nb=255;
+                    out[outBase+x]=0xff000000|(nr<<16)|(ng<<8)|nb;
+                }
             }
-            bitmap.setPixels(out,0,w,0,y,w,1);int[] swap=prev;prev=cur;cur=next;next=swap;
+            // Preserve the final unmodified input row for the next block's upper halo.
+            if(y0+rows<h-1)System.arraycopy(in,rows*w,in,0,w);
+            bitmap.setPixels(out,0,w,0,y0,w,rows);
         }
     }
     private static final class DrawScratch {
-        int[][] rows;
+        int[] inStrip,outStrip;
         final Rect source = new Rect();
         final RectF destination = new RectF();
     }
@@ -7579,7 +7620,7 @@ public class MainActivity extends Activity {
             base.addView(workspace,new LinearLayout.LayoutParams(-1,0,1));
             workspace.addView(imageArea,new LinearLayout.LayoutParams(-1,0,1));
             workspace.addView(bottomPanel,matchWrap());bottomPanel.setGravity(Gravity.CENTER_VERTICAL);
-            deck.setMotionEventSplittingEnabled(false);deck.setBackgroundColor(0xFF101114);deck.addView(next,-1,-1);deck.addView(current,-1,-1);deck.addView(crop,-1,-1);deck.addView(guide,-1,-1);
+            deck.setMotionEventSplittingEnabled(false);deck.setBackgroundColor(0xFF101114);deck.addView(next,-1,-1);deck.addView(current,-1,-1);deck.addView(doodleLayer,-1,-1);deck.addView(crop,-1,-1);deck.addView(guide,-1,-1);
             guide.photoMode=true;
             guide.closeMark.remove=()->{if(!moving&&!saving&&spotSelected&&(tool==6||tool==7))removePhotoSpot();};
             lettering.photoMode=true;
@@ -7590,7 +7631,7 @@ public class MainActivity extends Activity {
             lettering.closeMark.remove=()->{if(chosenWord!=null)deleteWord(chosenWord);};
             lettering.setVisibility(View.GONE);deck.addView(lettering,-1,-1);
             TextView reset=zoomReset();
-            zoom=new ZoomPane(deck,reset,()->(tool==-1||tool==0||tool==8&&chosenWord==null||(tool==6||tool==7)&&!spotSelected&&!photoBrush)&&!moving&&!saving,()->tool==7&&photoBrush&&!moving&&!saving);
+            zoom=new ZoomPane(deck,reset,()->(tool==-1||tool==0||tool==8&&chosenWord==null||(tool==6||tool==7)&&!spotSelected&&!photoBrush)&&!moving&&!saving,()->(tool==7&&photoBrush||tool==9)&&!moving&&!saving);
             imageArea.addView(zoom,new LinearLayout.LayoutParams(-1,0,1));
             
             imageArea.addView(strip,new LinearLayout.LayoutParams(-1,dp(68)));
@@ -7633,6 +7674,87 @@ public class MainActivity extends Activity {
         final Button frame=option("画面",Kind.FRAME,()->toggle(-3)),adjust=option("调整",Kind.COLOR,()->toggle(0));
         final Button focus=option("模糊",Kind.FOCUS,()->toggle(6)),pixelate=option("马赛克",Kind.PIXELS,()->toggle(7));
         final Button textTool=option("文字",Kind.LETTER,()->{if(tool==8)select(-1);else{if(!words.empty())chosenWord=words.cues.get(words.cues.size()-1);select(8);if(words.empty())editWord(null);}});
+        final Button doodleTool=option("涂鸦",Kind.DOODLE,()->toggle(9));
+        final DoodleStroke.Layer doodleLayer=new DoodleStroke.Layer(MainActivity.this);
+        final ArrayList<DoodleStroke> doodles=new ArrayList<>();
+        final java.util.ArrayDeque<ArrayList<DoodleStroke>> doodlePast=new java.util.ArrayDeque<>(),doodleFuture=new java.util.ArrayDeque<>();
+        DoodleStroke.Builder activeDoodle;
+        boolean doodleGesture,doodleStarted;
+        int doodleColorIndex=0,doodleShade=50,doodleBrushRadius=5;
+        final LinearLayout doodlePanel=column();
+        final View[] doodleSwatches=new View[DoodleStroke.BASE_COLORS.length];
+        final View doodleShadeTrack=new View(dark),doodlePreviewDot=new View(dark);
+        final SeekBar doodleShadeBar=new SeekBar(dark),doodleSizeBar=new SeekBar(dark);
+        final android.widget.ImageButton doodleUndo=transportButton("撤销涂鸦",Kind.UNDO,()->doodleStep(false)),doodleRedo=transportButton("重做涂鸦",Kind.REDO,()->doodleStep(true));
+        final Button clearDoodle=tool("清空",this::resetGroup);
+        final int touchSlop=ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+        int activeDoodleColor(){return DoodleStroke.shadeColor(doodleColorIndex,doodleShade);}
+        void updateDoodlePaletteUi(){
+            int curColor=activeDoodleColor();
+            for(int i=0;i<doodleSwatches.length;i++){
+                android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
+                bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+                bg.setColor(i==doodleColorIndex?curColor:DoodleStroke.shadeColor(i,50));
+                bg.setStroke(dp(i==doodleColorIndex?3:1),i==doodleColorIndex?Color.WHITE:0x55FFFFFF);
+                doodleSwatches[i].setBackground(bg);
+            }
+            android.graphics.drawable.GradientDrawable grad=new android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                    new int[]{DoodleStroke.shadeColor(doodleColorIndex,0),DoodleStroke.shadeColor(doodleColorIndex,50),DoodleStroke.shadeColor(doodleColorIndex,100)});
+            grad.setCornerRadius(dp(6));
+            grad.setStroke(dp(1),0x44FFFFFF);
+            doodleShadeTrack.setBackground(grad);
+            android.graphics.drawable.GradientDrawable dotBg=new android.graphics.drawable.GradientDrawable();
+            dotBg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            dotBg.setColor(curColor);
+            dotBg.setStroke(dp(2),0xCCFFFFFF);
+            doodlePreviewDot.setBackground(dotBg);
+            available(clearDoodle,!doodles.isEmpty());
+        }
+        void syncDoodles(){
+            boolean visible=!inFrame()&&shown!=null&&(!doodles.isEmpty()||(activeDoodle!=null&&activeDoodle.hasPoints()));
+            if(!visible){doodleLayer.display(Collections.emptyList(),null,1f);return;}
+            doodleLayer.display(doodles,activeDoodle,shown.getWidth()/(float)shown.getHeight());
+        }
+        boolean drawPhotoDoodle(MotionEvent e){
+            int a=e.getActionMasked();RectF b=bounds();
+            if(a==MotionEvent.ACTION_DOWN){
+                doodleGesture=b.contains(e.getX(),e.getY());doodleStarted=false;activeDoodle=null;
+                brushX=e.getX();brushY=e.getY();return true;
+            }
+            if(a==MotionEvent.ACTION_POINTER_DOWN||a==MotionEvent.ACTION_CANCEL){
+                doodleGesture=false;doodleStarted=false;activeDoodle=null;syncDoodles();return true;
+            }
+            if(!doodleGesture||e.getPointerCount()!=1)return true;
+            if(a==MotionEvent.ACTION_MOVE||a==MotionEvent.ACTION_UP){
+                if(!doodleStarted&&a==MotionEvent.ACTION_MOVE&&Math.hypot(e.getX()-brushX,e.getY()-brushY)*zoom.zoomScale()<touchSlop)return true;
+                if(!doodleStarted){
+                    float strokeW=(float)Math.max(0.003,doodleBrushRadius*0.004/zoom.zoomScale());
+                    activeDoodle=new DoodleStroke.Builder(activeDoodleColor(),strokeW);
+                    activeDoodle.append((brushX-b.left)/b.width(),(brushY-b.top)/b.height(),b.width(),b.height());
+                    doodleStarted=true;
+                }
+                DoodleStroke.Builder s=activeDoodle;
+                for(int j=0;j<e.getHistorySize();j++)s.append((e.getHistoricalX(j)-b.left)/b.width(),(e.getHistoricalY(j)-b.top)/b.height(),b.width(),b.height());
+                s.append((e.getX()-b.left)/b.width(),(e.getY()-b.top)/b.height(),b.width(),b.height());
+                if(a==MotionEvent.ACTION_UP){
+                    if(activeDoodle!=null&&activeDoodle.hasPoints()){remember();doodles.add(activeDoodle.finish());}
+                    activeDoodle=null;doodleGesture=false;doodleStarted=false;
+                    available(clearDoodle,!doodles.isEmpty());
+                }
+                syncDoodles();
+            }
+            return true;
+        }
+        void doodleStep(boolean forward){
+            java.util.ArrayDeque<ArrayList<DoodleStroke>> src=forward?doodleFuture:doodlePast,dst=forward?doodlePast:doodleFuture;
+            if(src.isEmpty())return;
+            if(past.size()>=50)past.removeFirst();past.addLast(new Snapshot());future.clear();
+            dst.addLast(new ArrayList<>(doodles));
+            ArrayList<DoodleStroke> restored=src.removeLast();
+            doodles.clear();doodles.addAll(restored);activeDoodle=null;doodleGesture=false;doodleStarted=false;
+            historyButtons();available(clearDoodle,!doodles.isEmpty());syncDoodles();
+        }
         final Button resetColor=tool("还原",this::resetGroup);
         final Button addWord=tool("添加文字",()->editWord(null)),changeWord=tool("编辑文字",()->{if(chosenWord!=null)editWord(chosenWord);else if(!words.empty())wordMenu();});
         final View actionSpace=new View(MainActivity.this);
@@ -7658,7 +7780,7 @@ public class MainActivity extends Activity {
             if(a==MotionEvent.ACTION_POINTER_DOWN||a==MotionEvent.ACTION_CANCEL){brushGesture=false;if(brushStarted){available(photoDone,true);available(clearSpot,true);render();}return true;}
             if(!brushGesture||e.getPointerCount()!=1)return true;
             if(a==MotionEvent.ACTION_MOVE||a==MotionEvent.ACTION_UP){
-                if(!brushStarted&&a==MotionEvent.ACTION_MOVE&&Math.hypot(e.getX()-brushX,e.getY()-brushY)*zoom.zoomScale()<ViewConfiguration.get(MainActivity.this).getScaledTouchSlop())return true;
+                if(!brushStarted&&a==MotionEvent.ACTION_MOVE&&Math.hypot(e.getX()-brushX,e.getY()-brushY)*zoom.zoomScale()<touchSlop)return true;
                 if(!brushStarted){remember();parkPixel();pixelShape=5;pixelRadius=photoBrushRadius;photoFreeRadius=Math.max(.005,photoBrushRadius/100.0/zoom.zoomScale());settings[7]=photoPower;Spot p=pixels().brush().append((brushX-b.left)/b.width(),(brushY-b.top)/b.height(),b.width(),b.height());mx=p.x;my=p.y;photoPath=p.path;brushStarted=true;}
                 Spot p=pixels();for(int j=0;j<e.getHistorySize();j++)p=p.append((e.getHistoricalX(j)-b.left)/b.width(),(e.getHistoricalY(j)-b.top)/b.height(),b.width(),b.height());
                 p=p.append((e.getX()-b.left)/b.width(),(e.getY()-b.top)/b.height(),b.width(),b.height());photoPath=p.path;spotSelected=false;if(a==MotionEvent.ACTION_UP){brushGesture=false;available(photoDone,true);available(clearSpot,true);render();}else if(pending==null||pending.isDone())render();
@@ -7689,6 +7811,7 @@ public class MainActivity extends Activity {
             final Spot mosaic=pixels();
             final ArrayList<CaptionTrack.Cue> regions=new ArrayList<>(storedPixels);final int slot=pixelSlot;
             final CaptionTrack letteringState=words;
+            final ArrayList<DoodleStroke> doodleState=new ArrayList<>(doodles);
             final CaptionTrack.Cue selectedWord=chosenWord;
             final int cropMode=cropId,rotateMode=rotateId,blurKind=blurShape,pixelKind=pixelShape;
             void apply(){
@@ -7699,17 +7822,18 @@ public class MainActivity extends Activity {
                 System.arraycopy(values,0,settings,0,values.length);
                 sx=look.blur.x;sy=look.blur.y;mx=mosaic.x;my=mosaic.y;
                 blurRadius=(int)Math.round(look.blur.radius*100);pixelRadius=(int)Math.round(mosaic.radius*100);photoFreeRadius=mosaic.radius;
-                blurShape=blurKind;pixelShape=pixelKind;photoPath=mosaic.path;storedPixels.clear();storedPixels.addAll(regions);pixelSlot=slot;words=letteringState;chosenWord=words.cues.contains(selectedWord)?selectedWord:null;
+                blurShape=blurKind;pixelShape=pixelKind;photoPath=mosaic.path;storedPixels.clear();storedPixels.addAll(regions);pixelSlot=slot;words=letteringState;chosenWord=words.cues.contains(selectedWord)?selectedWord:null;doodles.clear();doodles.addAll(doodleState);activeDoodle=null;
             }
         }
         void remember(){
             if(syncing||saving||moving)return;
             if(tool==7){if(pixelPast.size()>=50)pixelPast.removeFirst();pixelPast.addLast(new Snapshot());pixelFuture.clear();}
+            if(tool==9){if(doodlePast.size()>=50)doodlePast.removeFirst();doodlePast.addLast(new ArrayList<>(doodles));doodleFuture.clear();}
             if(past.size()>=50)past.removeFirst();
             past.addLast(new Snapshot());future.clear();historyButtons();
         }
         void historyButtons(){
-            available(undo,!past.isEmpty());available(redo,!future.isEmpty());available(pixelUndo,!pixelPast.isEmpty());available(pixelRedo,!pixelFuture.isEmpty());
+            available(undo,!past.isEmpty());available(redo,!future.isEmpty());available(pixelUndo,!pixelPast.isEmpty());available(pixelRedo,!pixelFuture.isEmpty());available(doodleUndo,!doodlePast.isEmpty());available(doodleRedo,!doodleFuture.isEmpty());
         }
         void pixelStep(boolean forward){
             java.util.ArrayDeque<Snapshot> src=forward?pixelFuture:pixelPast,dst=forward?pixelPast:pixelFuture;if(src.isEmpty())return;
@@ -7719,8 +7843,10 @@ public class MainActivity extends Activity {
         }
         void step(boolean forward){
             if(tool==7){pixelStep(forward);return;}
-            pixelPast.clear();pixelFuture.clear();java.util.ArrayDeque<Snapshot> src=forward?future:past,dst=forward?past:future;
+            if(tool==9){doodleStep(forward);return;}
+            java.util.ArrayDeque<Snapshot> src=forward?future:past,dst=forward?past:future;
             if(src.isEmpty())return;
+            pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();
             dst.addLast(new Snapshot());src.removeLast().apply();historyButtons();
             select(inFrame()?frameTool():tool);
         }
@@ -7737,8 +7863,9 @@ public class MainActivity extends Activity {
             if(inFrame()){cropId=rotateId=angle=0;flipX=flipY=false;box=CropBox.FULL;}
             else if(tool==0){for(int k=0;k<6;k++)settings[k]=(k==2||k==3)?100:0;}
             else if(tool==6){settings[6]=0;sx=sy=.5;blurShape=0;blurRadius=17;}
-            else if(tool==7){settings[7]=0;mx=my=.5;pixelShape=2;pixelRadius=14;photoPath=null;pixelSlot=-1;photoBrush=photoModeKind==5;pixelShape=photoModeKind;storedPixels.clear();}
+            else if(tool==7){settings[7]=0;mx=my=.5;pixelRadius=14;photoPath=null;pixelSlot=-1;photoBrush=photoModeKind==5;pixelShape=photoModeKind;storedPixels.clear();}
             else if(tool==8){words=CaptionTrack.EMPTY;chosenWord=null;}
+            else if(tool==9){doodles.clear();activeDoodle=null;}
             else defaults();
             select(inFrame()?frameTool():tool);
         }
@@ -7823,7 +7950,44 @@ public class MainActivity extends Activity {
             photoBrushRow=brushControl(photoBrushSize,1,25,photoBrushRadius,n->{photoBrushRadius=n;},n->photoSizeHint(n,true));effects.addView(photoBrushRow,matchWrap());
             mosaicChoices=shapeChoices(shapes,id->{if(tool!=7)return;if(pixelShape==id&&photoModeKind==id)return;parkPixel();photoModeKind=pixelShape=id;photoBrush=id==5;pixelRadius=photoRangePref;guide.flashPending();select(7);});
             blurChoices=shapeChoices(blurs,id->{if(tool==6&&blurShape!=id){remember();blurShape=id;highlightShapes(blurs,id);render();}});
-            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects})inner.addView(v,matchWrap());
+            LinearLayout swatchRow=horizontalRow();swatchRow.setGravity(Gravity.CENTER_VERTICAL);swatchRow.setPadding(0,dp(4),0,dp(4));
+            for(int i=0;i<DoodleStroke.BASE_COLORS.length;i++){
+                final int idx=i;
+                FrameLayout cell=new FrameLayout(dark);
+                View swatch=new View(dark);
+                swatch.setContentDescription(DoodleStroke.COLOR_NAMES[i]);
+                swatch.setOnClickListener(v->{if(!saving&&!moving){doodleColorIndex=idx;updateDoodlePaletteUi();}});
+                doodleSwatches[i]=swatch;
+                cell.addView(swatch,new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.CENTER));
+                swatchRow.addView(cell,new LinearLayout.LayoutParams(0,dp(34),1));
+            }
+            doodlePanel.addView(swatchRow,matchWrap());
+            LinearLayout shadeRow=horizontalRow();shadeRow.setGravity(Gravity.CENTER_VERTICAL);shadeRow.setPadding(0,dp(2),0,dp(2));
+            TextView shadeLabel=text("深浅",12,ink,false);
+            shadeRow.addView(shadeLabel,new LinearLayout.LayoutParams(dp(38),-2));
+            FrameLayout shadeSliderWrap=new FrameLayout(dark);
+            FrameLayout.LayoutParams trackLp=new FrameLayout.LayoutParams(-1,dp(12),Gravity.CENTER_VERTICAL);
+            trackLp.setMargins(dp(12),0,dp(12),0);
+            shadeSliderWrap.addView(doodleShadeTrack,trackLp);
+            doodleShadeBar.setMax(100);doodleShadeBar.setProgress(doodleShade);doodleShadeBar.setContentDescription("颜色深浅");
+            doodleShadeBar.setBackground(null);doodleShadeBar.setSplitTrack(false);doodleShadeBar.setPadding(dp(12),0,dp(12),0);
+            doodleShadeBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Color.TRANSPARENT));
+            doodleShadeBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Color.TRANSPARENT));
+            doodleShadeBar.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+            doodleShadeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onStartTrackingTouch(SeekBar b){}
+                public void onStopTrackingTouch(SeekBar b){}
+                public void onProgressChanged(SeekBar b,int p,boolean user){if(user&&!syncing&&!saving&&!moving){doodleShade=p;updateDoodlePaletteUi();}}
+            });
+            shadeSliderWrap.addView(doodleShadeBar,new FrameLayout.LayoutParams(-1,dp(34),Gravity.CENTER_VERTICAL));
+            shadeRow.addView(shadeSliderWrap,new LinearLayout.LayoutParams(0,dp(34),1));
+            FrameLayout dotWrap=new FrameLayout(dark);
+            dotWrap.addView(doodlePreviewDot,new FrameLayout.LayoutParams(dp(22),dp(22),Gravity.CENTER));
+            shadeRow.addView(dotWrap,new LinearLayout.LayoutParams(dp(34),dp(34)));
+            doodlePanel.addView(shadeRow,matchWrap());
+            doodlePanel.addView(brushControl(doodleSizeBar,1,25,doodleBrushRadius,n->{doodleBrushRadius=n;},n->{if(shown==null)return;RectF b=bounds();guide.sizeHint(n==0?null:b,(float)(Math.max(0.0015,n*0.002/zoom.zoomScale())*Math.min(b.width(),b.height())),Math.max(b.left,Math.min(b.right,zoom.centerX())),Math.max(b.top,Math.min(b.bottom,zoom.centerY())));if(n==0)syncGuide();}),matchWrap());
+            updateDoodlePaletteUi();
+            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel})inner.addView(v,matchWrap());
             drawer.addView(inner);inspector.setPadding(dp(9),dp(3),dp(9),dp(6));inspector.setBackgroundColor(0xFF24252E);
             inspector.addView(drawer,new LinearLayout.LayoutParams(-1,0,1));
             controls.setPadding(0,0,0,0);controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -7837,13 +8001,18 @@ public class MainActivity extends Activity {
             pixelRedo.setImageDrawable(new EditorIcon(Kind.REDO,ink,dp(21)));
             controls.addView(pixelUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
             LinearLayout.LayoutParams redoParams=new LinearLayout.LayoutParams(dp(34),dp(30));redoParams.setMarginStart(dp(5));controls.addView(pixelRedo,redoParams);
+            doodleUndo.setImageDrawable(new EditorIcon(Kind.UNDO,ink,dp(21)));
+            doodleRedo.setImageDrawable(new EditorIcon(Kind.REDO,ink,dp(21)));
+            controls.addView(doodleUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
+            LinearLayout.LayoutParams dRedoParams=new LinearLayout.LayoutParams(dp(34),dp(30));dRedoParams.setMarginStart(dp(5));controls.addView(doodleRedo,dRedoParams);
+            LinearLayout.LayoutParams dClearParams=new LinearLayout.LayoutParams(dp(56),dp(30));dClearParams.setMarginStart(dp(8));controls.addView(clearDoodle,dClearParams);
             controls.addView(actionSpace,new LinearLayout.LayoutParams(0,1,1));
 
             photoDone.setImageDrawable(new EditorIcon(Kind.DONE,ink,dp(21)));
             controls.addView(photoDone,new LinearLayout.LayoutParams(dp(44),dp(34)));
             inspector.addView(controls,new LinearLayout.LayoutParams(-1,dp(34)));
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
-            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
+            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,doodleTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
             addRule(bottomPanel);
             Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->{if(returnAfterPhotoSave())close();else load(index);});else toast("尚无更改");});
             Button reset=actionButton("重置",false,this::resetGroup);
@@ -7862,12 +8031,12 @@ public class MainActivity extends Activity {
                 bottomPanel.setLayoutParams(landscape?new LinearLayout.LayoutParams(side,-1):matchWrap());
             }
             int bar=resizeRail(tools,landscape?side:w,h);
-            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==7?142:126;
+            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?162:tool==7?142:126;
             int height=h>0?Math.min(dp(desired),Math.max(dp(80),h-bar-dp(landscape?58:items.size()>1?242:182))):dp(desired);
             if(inspector.getLayoutParams().height!=height){inspector.getLayoutParams().height=height;inspector.requestLayout();}
         }
         void select(int id){
-            guide.sizeHint(null,0);spotGesture=false;brushGesture=false;move(0);if(id!=tool){if(tool==7)parkPixel();if(inFrame()||id==-2||id==-3)zoom.clearZoom();}tool=id;if(id==7){if(settings[7]==0)pixelShape=photoModeKind;photoBrush=pixelShape==5;}spotSelected=(id==6||id==7)&&settings[id]>0;
+            guide.sizeHint(null,0);spotGesture=false;brushGesture=false;doodleGesture=false;doodleStarted=false;activeDoodle=null;move(0);if(id!=tool){if(tool==7)parkPixel();if(inFrame()||id==-2||id==-3)zoom.clearZoom();}tool=id;if(id==7){if(settings[7]==0)pixelShape=photoModeKind;photoBrush=pixelShape==5;}spotSelected=(id==6||id==7)&&settings[id]>0;
             if(id!=8)chosenWord=null;
             crop.resetViewport();crop.setVisibility(View.GONE);
             syncing=true;
@@ -7884,22 +8053,25 @@ public class MainActivity extends Activity {
             clearSpot.setVisibility(id==6?View.VISIBLE:View.GONE);addPixel.setVisibility(View.GONE);available(clearSpot,id!=7||settings[7]>0);available(photoDone,id!=7||settings[7]>0);
             photoBrushRow.setVisibility(id==7&&photoBrush?View.VISIBLE:View.GONE);((View)radius.getParent()).setVisibility(id==7&&!photoBrush&&pixelShape!=5||id==6?View.VISIBLE:View.GONE);
             pixelUndo.setVisibility(id==7?View.VISIBLE:View.GONE);pixelRedo.setVisibility(id==7?View.VISIBLE:View.GONE);
+            doodleUndo.setVisibility(id==9?View.VISIBLE:View.GONE);doodleRedo.setVisibility(id==9?View.VISIBLE:View.GONE);
+            clearDoodle.setVisibility(id==9?View.VISIBLE:View.GONE);
             resetColor.setVisibility(id==0?View.VISIBLE:View.GONE);
             addWord.setVisibility(id==8?View.VISIBLE:View.GONE);changeWord.setVisibility(id==8?View.VISIBLE:View.GONE);
-            actionSpace.setVisibility(id==0||id==8||id==7?View.VISIBLE:View.GONE);
+            actionSpace.setVisibility(id==0||id==8||id==7||id==9?View.VISIBLE:View.GONE);
             drawer.setVisibility(id==8?View.GONE:View.VISIBLE);
             radius.setProgress(id==6?blurRadius:pixelRadius);
             ((View)bars[6].getParent()).setVisibility(id==6?View.VISIBLE:View.GONE);
             ((View)bars[7].getParent()).setVisibility(id==7?View.VISIBLE:View.GONE);
             geometry.setVisibility(inFrame()?View.VISIBLE:View.GONE);
-            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);
+            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);doodlePanel.setVisibility(id==9?View.VISIBLE:View.GONE);
             controls.setVisibility(inFrame()?View.GONE:View.VISIBLE);
             controls.getLayoutParams().height=dp(id==7?30:34);
             photoDone.getLayoutParams().height=dp(id==7?30:34);
             inspector.setVisibility(id==-1?View.GONE:View.VISIBLE);
             icon(frame,Kind.FRAME,inFrame());icon(adjust,Kind.COLOR,id==0);
-            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);
-            syncWords();
+            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);icon(doodleTool,Kind.DOODLE,id==9);
+            doodleShadeBar.setProgress(doodleShade);doodleSizeBar.setProgress(doodleBrushRadius);updateDoodlePaletteUi();
+            syncWords();syncDoodles();
             syncing=false;drawer.scrollTo(0,0);workspace.requestLayout();render();
         }
         void syncWords(){
@@ -7961,18 +8133,18 @@ public class MainActivity extends Activity {
         void defaults(){
             cropId=rotateId=blurShape=0;pixelShape=2;blurRadius=17;pixelRadius=14;storedPixels.clear();photoPath=null;pixelSlot=-1;photoBrush=false;photoModeKind=2;photoPower=50;
             box=CropBox.FULL;flipX=flipY=false;angle=0;sx=sy=mx=my=.5;
-            java.util.Arrays.fill(settings,0);settings[2]=settings[3]=100;words=CaptionTrack.EMPTY;chosenWord=null;
+            java.util.Arrays.fill(settings,0);settings[2]=settings[3]=100;words=CaptionTrack.EMPTY;chosenWord=null;doodles.clear();activeDoodle=null;syncDoodles();
         }
         boolean dirty(){
             return angle!=0||flipX||flipY||cropId>0&&cropId<6||!box.full()||
-                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty();
+                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty();
         }
         void refresh(){
             counter.setText(saving?"正在保存…":"图像编辑   "+(index+1)+" / "+items.size());
             strip.setVisibility(items.size()>1?View.VISIBLE:View.GONE);strip.reveal();
         }
         void load(int i){
-            past.clear();future.clear();pixelPast.clear();pixelFuture.clear();historyButtons();
+            past.clear();future.clear();pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();historyButtons();
             index=i;defaults();zoom.clearZoom();raw=shown=null;move(0);next.setImageDrawable(null);current.setImageDrawable(null);
             select(-1);refresh();
             Bitmap hit=cache.get(items.get(i).uri);
@@ -8002,14 +8174,16 @@ public class MainActivity extends Activity {
             return new AnimationEdits(uncropped?0:!box.full()?6:cropId,angle,flipX,flipY,settings[1],settings[2],settings[3],box,settings[5],settings[4])
                 .withExposure(settings[0]).withBlur(new Spot(sx,sy,blurRadius/100.0,settings[6]));
         }
-        Bitmap paint(Bitmap source,AnimationEdits edits,ArrayList<CaptionTrack.Cue> pixels,int blurKind,CaptionTrack text){
+        Bitmap paint(Bitmap source,AnimationEdits edits,ArrayList<CaptionTrack.Cue> pixels,int blurKind,CaptionTrack text,List<DoodleStroke> strokes){
             int[] s=FrameEditor.editedSize(source.getWidth(),source.getHeight(),edits);
             Bitmap out=Bitmap.createBitmap(s[0],s[1],Bitmap.Config.ARGB_8888);
-            FrameEditor.drawBitmap(new android.graphics.Canvas(out),source,Color.TRANSPARENT,edits,FrameEditor.createPaint(edits));
+            android.graphics.Canvas canvas=new android.graphics.Canvas(out);
+            FrameEditor.drawBitmap(canvas,source,Color.TRANSPARENT,edits,FrameEditor.createPaint(edits));
             Spot.finish(out,source,blurKind==0?edits:edits.withBlur(Spot.BLUR));
             if(blurKind!=0&&edits.blur.power>0)Spot.mosaic(out,edits.blur,blurKind);
             for(CaptionTrack.Cue region:pixels)Spot.mosaic(out,region.region,region.shape);
-            if(!text.empty())new CaptionPainter().draw(new android.graphics.Canvas(out),text,0,out.getWidth(),out.getHeight());
+            if(strokes!=null&&!strokes.isEmpty())DoodleStroke.drawAll(canvas,strokes,out.getWidth(),out.getHeight());
+            if(!text.empty())new CaptionPainter().draw(canvas,text,0,out.getWidth(),out.getHeight());
             return out;
         }
         void photoSizeHint(int n,boolean free){if(shown==null)return;RectF b=bounds();guide.sizeHint(n==0?null:b,(float)(free?Math.max(.005,n/100.0/zoom.zoomScale()):n/100.0)*Math.min(b.width(),b.height()),Math.max(b.left,Math.min(b.right,zoom.centerX())),Math.max(b.top,Math.min(b.bottom,zoom.centerY())));if(n==0)syncGuide();}
@@ -8023,11 +8197,11 @@ public class MainActivity extends Activity {
             if(pending!=null)pending.cancel(false);
             Bitmap source=raw;if(source==null)return;
             if(!dirty()&&tool!=-2){shown=source;current.setImageBitmap(source);layoutImage();return;}
-            AnimationEdits edits=edit(tool==-2);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=inFrame()?words:CaptionTrack.EMPTY;
+            AnimationEdits edits=edit(tool==-2);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=inFrame()?words:CaptionTrack.EMPTY;ArrayList<DoodleStroke> strokes=inFrame()?new ArrayList<>(doodles):null;
             pending=worker.submit(()->{
                 if(ticket!=generation)return;
                 try{
-                    Bitmap result=paint(source,edits,pixels,blurKind,text);
+                    Bitmap result=paint(source,edits,pixels,blurKind,text,strokes);
                     runOnUiThread(()->{
                         if(ticket!=generation){result.recycle();return;}
                         shown=result;current.setImageBitmap(result);layoutImage();
@@ -8043,7 +8217,7 @@ public class MainActivity extends Activity {
         void layoutImage(){
             syncGuide();
             if(shown==null||deck.getWidth()<1||deck.getHeight()<1)return;
-            syncWords();
+            syncWords();syncDoodles();
             if(tool!=-2){current.setScaleType(ImageView.ScaleType.FIT_CENTER);return;}
             crop.setVisibility(View.VISIBLE);current.setScaleType(ImageView.ScaleType.MATRIX);
             android.graphics.Matrix matrix=new android.graphics.Matrix();
@@ -8071,8 +8245,9 @@ public class MainActivity extends Activity {
         }
         boolean touch(android.view.MotionEvent e){
             if(saving||moving)return true;
-            int a=e.getActionMasked(),slop=Math.max(1,Math.round(ViewConfiguration.get(MainActivity.this).getScaledTouchSlop()/zoom.zoomScale()));
+            int a=e.getActionMasked(),slop=Math.max(1,Math.round(touchSlop/zoom.zoomScale()));
             if(tool==7&&photoBrush&&shown!=null)return drawPhotoBrush(e);
+            if(tool==9&&shown!=null)return drawPhotoDoodle(e);
             if(a==MotionEvent.ACTION_DOWN){
                 down=e.getX();spotDownX=down;spotDownY=e.getY();validPick=false;
                 photoTap.begin(e.getPointerId(0),down,spotDownY,e.getEventTime());
@@ -8153,7 +8328,7 @@ public class MainActivity extends Activity {
             return true;
         }
         void move(float dx){
-            current.setTranslationX(dx);lettering.setTranslationX(dx);int k=index+(dx<0?1:-1);
+            current.setTranslationX(dx);doodleLayer.setTranslationX(dx);lettering.setTranslationX(dx);int k=index+(dx<0?1:-1);
             if(dx==0||k<0||k>=items.size()){next.setVisibility(View.GONE);return;}
             Uri u=items.get(k).uri;Bitmap b=cache.get(u);next.setImageBitmap(b==null?strip.thumbs.get(u):b);
             next.setVisibility(View.VISIBLE);next.setTranslationX(dx+(dx<0?deck.getWidth():-deck.getWidth()));
@@ -8202,10 +8377,10 @@ public class MainActivity extends Activity {
         void writeImage(Uri destination,Runnable then){
             SelectedItem source=items.get(index);String name=savedName();
             saving=true;refresh();lockPhotoControls(base,false);
-            AnimationEdits e=edit(false);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=words;
+            AnimationEdits e=edit(false);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=words;ArrayList<DoodleStroke> strokes=new ArrayList<>(doodles);
             worker.execute(()->{File output=null;Bitmap full=null,result=null;
                 try{
-                    full=original(source.uri);result=paint(full,e,pixels,blurKind,text);
+                    full=original(source.uri);result=paint(full,e,pixels,blurKind,text,strokes);
                     File dir=new File(getCacheDir(),"photo-edits");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("无法创建编辑缓存");
                     output=File.createTempFile("photo-",".png",dir);
                     try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)){if(!result.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("PNG 编码失败");}
@@ -8228,6 +8403,8 @@ public class MainActivity extends Activity {
             final android.util.LruCache<Uri,Bitmap> thumbs=new android.util.LruCache<>(Math.max(48,getResources().getDisplayMetrics().widthPixels/dp(12)+8));
             final Set<Uri> queued=new HashSet<>();
             final android.graphics.Paint pen=new android.graphics.Paint(3);
+            final android.graphics.Rect srcRect=new android.graphics.Rect();
+            final RectF dstRect=new RectF();
             float stride=dp(62),offset,last,start,span;
             boolean dragged;
             Strip(){super(MainActivity.this);setContentDescription("图片列表，双指缩放，轻点切换");}
@@ -8241,14 +8418,15 @@ public class MainActivity extends Activity {
                 float side=dp(56),y=dp(6);
                 for(int k=Math.max(0,(int)((offset-side)/stride));k<items.size()&&k*stride-offset<getWidth();k++){
                     Uri u=items.get(k).uri;Bitmap b=thumbs.get(u);
-                    float x=k*stride-offset+dp(3);RectF r=new RectF(x,y,x+side,y+side);
-                    pen.setStyle(android.graphics.Paint.Style.FILL);pen.setColor(0xFF383842);c.drawRoundRect(r,6,6,pen);
+                    float x=k*stride-offset+dp(3);dstRect.set(x,y,x+side,y+side);
+                    pen.setStyle(android.graphics.Paint.Style.FILL);pen.setColor(0xFF383842);c.drawRoundRect(dstRect,6,6,pen);
                     if(b!=null){
                         int dx=Math.max(0,(b.getWidth()-b.getHeight())/2),dy=Math.max(0,(b.getHeight()-b.getWidth())/2);
-                        c.drawBitmap(b,new android.graphics.Rect(dx,dy,b.getWidth()-dx,b.getHeight()-dy),r,pen);
+                        srcRect.set(dx,dy,b.getWidth()-dx,b.getHeight()-dy);
+                        c.drawBitmap(b,srcRect,dstRect,pen);
                     }else if(queued.add(u))worker.execute(()->{
                         Bitmap small=null;try{small=TimedMedia.photo(MainActivity.this,u,160,160,null);}catch(Exception|OutOfMemoryError ignored){}
-                        Bitmap image=small;runOnUiThread(()->{if(!closed&&image!=null){queued.remove(u);thumbs.put(u,image);invalidate();}});
+                        Bitmap image=small;runOnUiThread(()->{if(!closed){queued.remove(u);if(image!=null){thumbs.put(u,image);invalidate();}}});
                     });
                 }
                 float x=index*stride-offset+dp(3);
@@ -8264,7 +8442,7 @@ public class MainActivity extends Activity {
                     if(span>0&&a==2){float old=stride;stride=Math.min(dp(84),Math.max(dp(12),old*s/span));offset=(offset+focus)*stride/old-focus;clamp();}
                     span=s;if(a==6){span=0;last=e.getX(e.getActionIndex()==0?1:0);}
                 }else if(a==2){if(Math.abs(x-start)>dp(5))dragged=true;if(dragged){offset+=last-x;clamp();}last=x;}
-                else if(a==1&&!dragged){int i=(int)((offset+x)/stride);if(i<items.size())request(i);}
+                else if(a==1&&!dragged){int i=(int)((offset+x)/stride);if(i>=0&&i<items.size())request(i);}
                 return true;
             }
         }
@@ -8292,7 +8470,7 @@ public class MainActivity extends Activity {
         final ExecutorService worker=Executors.newSingleThreadExecutor();
         LinearLayout root,buttons; ThumbStrip thumbRow; TextView info; final List<CollagePhoto> shownThumbs=new ArrayList<>(); final Button[] modeButtons=new Button[5]; Spinner colsChoice,comicChoice,bgChoice; SeekBar gapBar,edgeBar;
         Button add,remove,rotate,save; CollageView preview;
-        int mode,cols=2,comic=1,bg=Color.WHITE,selected=-1; double gap,edge; boolean loading; volatile boolean closed;
+        int mode,lastMode=-1,cols=2,comic=1,bg=Color.WHITE,selected=-1; double gap,edge; boolean loading,lastModeLoading; volatile boolean closed;
         CollageLayout layout;
         void show(){
             root=new LinearLayout(MainActivity.this);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(10),dp(8),dp(10),dp(8));
@@ -8344,8 +8522,11 @@ public class MainActivity extends Activity {
             colsChoice.setVisibility(mode==CollageLayout.GRID?View.VISIBLE:View.GONE);comicChoice.setVisibility(mode==CollageLayout.COMIC?View.VISIBLE:View.GONE);
             save.setEnabled(!loading&&!photos.isEmpty());applyButtonStyle(save,save.isEnabled(),true);
             for(Button b:new Button[]{add,remove,rotate}){boolean enabled=!loading&&(b==add||valid());b.setEnabled(enabled);applyEditButtonStyle(b,enabled);}
-            EditorIcon.Kind[] icons={EditorIcon.Kind.COLLAGE_VERTICAL,EditorIcon.Kind.COLLAGE_HORIZONTAL,EditorIcon.Kind.COLLAGE_GRID,EditorIcon.Kind.COLLAGE_FREE,EditorIcon.Kind.COLLAGE_COMIC};
-            for(int k=0;k<5;k++){Button v=modeButtons[k];v.setEnabled(!loading);int color=k==mode?PRIMARY:SECONDARY_TEXT;v.setTextColor(color);v.setBackground(ripple(roundRect(k==mode?0xffeeecff:0xfff6f6f9,9),0x275757d9,9));v.setCompoundDrawables(null,new EditorIcon(icons[k],color,dp(21)),null,null);}
+            if(lastMode!=mode||lastModeLoading!=loading){
+                lastMode=mode;lastModeLoading=loading;
+                EditorIcon.Kind[] icons={EditorIcon.Kind.COLLAGE_VERTICAL,EditorIcon.Kind.COLLAGE_HORIZONTAL,EditorIcon.Kind.COLLAGE_GRID,EditorIcon.Kind.COLLAGE_FREE,EditorIcon.Kind.COLLAGE_COMIC};
+                for(int k=0;k<5;k++){Button v=modeButtons[k];v.setEnabled(!loading);int color=k==mode?PRIMARY:SECONDARY_TEXT;v.setTextColor(color);v.setBackground(ripple(roundRect(k==mode?0xffeeecff:0xfff6f6f9,9),0x275757d9,9));v.setCompoundDrawables(null,new EditorIcon(icons[k],color,dp(21)),null,null);}
+            }
             colsChoice.setEnabled(!loading);comicChoice.setEnabled(!loading);bgChoice.setEnabled(!loading);gapBar.setEnabled(!loading);edgeBar.setEnabled(!loading);
             if(!shownThumbs.equals(photos)){thumbRow.removeAllViews();shownThumbs.clear();shownThumbs.addAll(photos);for(int k=0;k<photos.size();k++){final int at=k;ImageView v=new ImageView(MainActivity.this);v.setScaleType(ImageView.ScaleType.FIT_CENTER);v.setImageBitmap(photos.get(k).thumb);v.setPadding(dp(3),dp(3),dp(3),dp(3));thumbRow.addView(v,new LinearLayout.LayoutParams(dp(60),dp(54)));v.setContentDescription("第"+(k+1)+"张图片");v.setOnClickListener(t->{if(!loading){selected=at;refresh();}});
                 final CollagePhoto photo=photos.get(k);
@@ -8392,6 +8573,7 @@ public class MainActivity extends Activity {
             float scale=1,ox,oy,downX,downY,lastX,lastY,distance,zoomFactor=1,panX,panY,grabX,grabY;
             int started=-1,slot=-1;boolean moved,multi,dragging,panning;long liftAt;
             final android.widget.OverScroller scroller=new android.widget.OverScroller(MainActivity.this);
+            final int touchSlop=ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
             android.view.VelocityTracker velocity;
             final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
             final Runnable hold=()->{if(loading||multi||moved||started<0||started>=photos.size())return;dragging=true;selected=started;geometry();CollageLayout.Box b=layout.boxes.get(started);grabX=ox+(float)(b.x+b.w/2)*scale-downX;grabY=oy+(float)(b.y+b.h/2)*scale-downY;liftAt=android.os.SystemClock.uptimeMillis();refresh();performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);updateSlot();postInvalidateOnAnimation();};
@@ -8478,7 +8660,7 @@ public class MainActivity extends Activity {
                 case MotionEvent.ACTION_DOWN:started=hit(x,y);downX=lastX=x;downY=lastY=y;getParent().requestDisallowInterceptTouchEvent(true);if(started>=0)postDelayed(hold,ViewConfiguration.getLongPressTimeout());return true;
                 case MotionEvent.ACTION_POINTER_DOWN:removeCallbacks(hold);multi=true;dragging=panning=false;slot=-1;if(e.getPointerCount()==2){distance=(float)Math.hypot(e.getX(1)-x,e.getY(1)-y);lastFocusX=(e.getX(1)+x)/2;lastFocusY=(e.getY(1)+y)/2;}invalidate();return true;
                 case MotionEvent.ACTION_MOVE:if(multi){if(e.getPointerCount()==2){float d=(float)Math.hypot(e.getX(1)-x,e.getY(1)-y),fx=(e.getX(1)+x)/2,fy=(e.getY(1)+y)/2;if(distance>4&&d>4){if(mode==CollageLayout.FREE){if(valid())zoom(d/distance);}else zoomCanvas(d/distance,fx,fy,lastFocusX,lastFocusY);}distance=d;lastFocusX=fx;lastFocusY=fy;}return true;}
-                    if(!moved&&Math.hypot(x-downX,y-downY)>ViewConfiguration.get(MainActivity.this).getScaledTouchSlop()){moved=true;removeCallbacks(hold);if(!dragging&&mode!=CollageLayout.FREE)panning=true;}
+                    if(!moved&&Math.hypot(x-downX,y-downY)>touchSlop){moved=true;removeCallbacks(hold);if(!dragging&&mode!=CollageLayout.FREE)panning=true;}
                     if(dragging&&started>=0&&mode==CollageLayout.FREE&&valid()){CollageLayout.Item i=photos.get(selected).item;i.x=CollageLayout.clamp(i.x+(x-lastX)/scale/1000,0,1);i.y=CollageLayout.clamp(i.y+(y-lastY)/scale/1000,0,1);refresh();}
                     else if(panning){panX+=x-lastX;panY+=y-lastY;geometry();}lastX=x;lastY=y;updateSlot();invalidate();return true;
                 case MotionEvent.ACTION_POINTER_UP:distance=0;return true;
@@ -8790,6 +8972,7 @@ public class MainActivity extends Activity {
         });
     }
     private EditDrawer currentDrawer;
+    private static final java.util.regex.Pattern DRAFT_COUNT_PATTERN=java.util.regex.Pattern.compile("^(.*?)(?:\\s*[·•]\\s*)(\\d+)\\s*段$");
     private final class EditDrawer {
         LinearLayout column(){LinearLayout l=new LinearLayout(MainActivity.this);l.setOrientation(LinearLayout.VERTICAL);return l;}
         final android.app.Dialog dialog=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Material_Light_NoActionBar);
@@ -8831,7 +9014,7 @@ public class MainActivity extends Activity {
         void resize(){dialog.getWindow().setLayout(Math.round(getWindow().getDecorView().getWidth()*.8f),-1);}
         String compactTitle(EditStore.Entry entry){
             String raw=entry.title==null?"未命名":entry.title.trim();
-            java.util.regex.Matcher m=java.util.regex.Pattern.compile("^(.*?)(?:\\s*[·•]\\s*)(\\d+)\\s*段$").matcher(raw);
+            java.util.regex.Matcher m=DRAFT_COUNT_PATTERN.matcher(raw);
             if(m.matches())raw=m.group(1).trim();
             raw=new File(raw).getName();
             int dot=raw.lastIndexOf('.');
@@ -13599,22 +13782,28 @@ public class MainActivity extends Activity {
         writeLittleEndianInt(out, 0);
         writeLittleEndianInt(out, 0);
 
-        int[] pixels = new int[width];
+        int stripH = Math.min(64, height);
+        int[] pixels = new int[width * stripH];
         byte[] row = new byte[rowStride];
-        for (int y = height - 1; y >= 0; y--) {
-            if ((y & 15) == 0 && isCancellationRequested()) {
+        for (int yEnd = height; yEnd > 0; yEnd -= stripH) {
+            if (isCancellationRequested()) {
                 throw new InterruptedIOException("转换已取消");
             }
-            bitmap.getPixels(pixels, 0, width, 0, y, width, 1);
-            int offset = 0;
-            for (int x = 0; x < width; x++) {
-                int color = pixels[x];
-                row[offset++] = (byte) (color & 0xFF);
-                row[offset++] = (byte) ((color >> 8) & 0xFF);
-                row[offset++] = (byte) ((color >> 16) & 0xFF);
+            int yStart = Math.max(0, yEnd - stripH);
+            int rows = yEnd - yStart;
+            bitmap.getPixels(pixels, 0, width, 0, yStart, width, rows);
+            for (int rIdx = rows - 1; rIdx >= 0; rIdx--) {
+                int baseOffset = rIdx * width;
+                int offset = 0;
+                for (int x = 0; x < width; x++) {
+                    int color = pixels[baseOffset + x];
+                    row[offset++] = (byte) (color & 0xFF);
+                    row[offset++] = (byte) ((color >> 8) & 0xFF);
+                    row[offset++] = (byte) ((color >> 16) & 0xFF);
+                }
+                while (offset < rowStride) row[offset++] = 0;
+                out.write(row, 0, rowStride);
             }
-            while (offset < rowStride) row[offset++] = 0;
-            out.write(row, 0, rowStride);
         }
     }
 
@@ -21990,6 +22179,7 @@ final class GifPalette {
     private final byte[] mapped=new byte[SIZE],values=new byte[1024];
     private final Box[] boxes=new Box[256];
     private final FastGifEncoder.CancelCheck cancel;
+    private int lastUsed;
     GifPalette(FastGifEncoder.CancelCheck cancel){
         this.cancel=cancel;
         for(int i=0;i<boxes.length;i++)boxes[i]=new Box();
@@ -22031,7 +22221,8 @@ final class GifPalette {
             out[n+768]=(byte)(transparent?1:0);return;
         }
         Arrays.fill(out,n,n+EXTRA,(byte)0);
-        Arrays.fill(count,0);
+        for(int i=0;i<lastUsed;i++)count[bins[i]]=0;
+        lastUsed=0;
         int used=0;
         for(int i=0;i<n;i++){
             check(i);
@@ -22041,6 +22232,7 @@ final class GifPalette {
             if(count[k]++==0){bins[used++]=k;red[k]=green[k]=blue[k]=0;}
             red[k]+=c>>>16&255;green[k]+=c>>>8&255;blue[k]+=c&255;
         }
+        lastUsed=used;
         int size=1;
         boxes[0].measure(0,used);
         while(size<(transparent?255:256)){
@@ -22062,7 +22254,7 @@ final class GifPalette {
                 int k=bins[i];mapped[k]=(byte)j;
                 r+=red[k]&0xffffffffL;g+=green[k]&0xffffffffL;b+=blue[k]&0xffffffffL;total+=count[k];
             }
-            rgb(out,n+j*3,(int)((r+total/2)/total),(int)((g+total/2)/total),(int)((b+total/2)/total));
+            if(total>0)rgb(out,n+j*3,(int)((r+total/2)/total),(int)((g+total/2)/total),(int)((b+total/2)/total));
         }
         out[n+768]=(byte)(transparent?1:0);
         for(int i=0;i<n;i++){
@@ -22075,19 +22267,25 @@ final class GifPalette {
         void measure(int from,int to){
             begin=from;end=to;score=0;
             if(to-from<2)return;
-            for(int s=0;s<=10;s+=5){
-                long sum=0,sq=0,w=0;
-                int max=0,min=31;
-                for(int i=from;i<to;i++){
-                    int k=bins[i],v=(k>>>s)&31;
-                    long weight=count[k];
-                    min=Math.min(min,v);max=Math.max(max,v);
-                    sum+=v*weight;sq+=v*v*weight;w+=weight;
-                }
-                if(min==max)continue;
-                double error=(sq-sum*(double)sum/w)*(s==5?1.35:s==10?1.1:1.0);
-                if(error>score){score=error;shift=s;center=Math.min(max-1,(int)(sum/w));}
+            long sum0=0,sq0=0,sum5=0,sq5=0,sum10=0,sq10=0,w=0;
+            int min0=31,max0=0,min5=31,max5=0,min10=31,max10=0;
+            for(int i=from;i<to;i++){
+                int k=bins[i];
+                long weight=count[k];
+                int v0=k&31,v5=(k>>>5)&31,v10=(k>>>10)&31;
+                if(v0<min0)min0=v0;if(v0>max0)max0=v0;
+                if(v5<min5)min5=v5;if(v5>max5)max5=v5;
+                if(v10<min10)min10=v10;if(v10>max10)max10=v10;
+                sum0+=v0*weight;sq0+=(long)v0*v0*weight;
+                sum5+=v5*weight;sq5+=(long)v5*v5*weight;
+                sum10+=v10*weight;sq10+=(long)v10*v10*weight;
+                w+=weight;
             }
+            if(w==0)return;
+            double invW=1.0/w;
+            if(min0<max0){double e=sq0-sum0*(double)sum0*invW;if(e>score){score=e;shift=0;center=Math.min(max0-1,(int)(sum0/w));}}
+            if(min5<max5){double e=(sq5-sum5*(double)sum5*invW)*1.35;if(e>score){score=e;shift=5;center=Math.min(max5-1,(int)(sum5/w));}}
+            if(min10<max10){double e=(sq10-sum10*(double)sum10*invW)*1.1;if(e>score){score=e;shift=10;center=Math.min(max10-1,(int)(sum10/w));}}
         }
     }
 }
@@ -22668,7 +22866,7 @@ import android.graphics.drawable.Drawable;
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
     enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, LETTER, OVERLAY,
-                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
+                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
     private final int extent;
@@ -22738,6 +22936,10 @@ final class EditorIcon extends Drawable {
                 box(6,8,18,16,1);break;
             case PIXELS:
                 for(int i=0;i<3;i++)for(int j=0;j<3;j++)if((i+j)%2==0)box(3+i*6,3+j*6,9+i*6,9+j*6,0);break;
+            case DOODLE:
+                p.moveTo(4,20);p.lineTo(6.5f,13.5f);p.lineTo(16.5f,3.5f);p.lineTo(20.5f,7.5f);p.lineTo(10.5f,17.5f);p.close();
+                line(14.5f,5.5f,18.5f,9.5f);
+                p.moveTo(13,20);p.cubicTo(15.5f,18,17.5f,22,20.5f,19.5f);break;
             case FOCUS:
                 p.addCircle(12,12,4,Path.Direction.CW);
                 for(int i=0;i<8;i++)p.addArc(2,2,22,22,45*i,28);
@@ -23386,7 +23588,9 @@ final class CaptionPainter {
         private final PreviewGesture.Pinch titlePinch=new PreviewGesture.Pinch();
         private int mode;
         private final Paint guide=new Paint(Paint.ANTI_ALIAS_FLAG);
-        Layer(Context c){super(c);painter.interactive=true;slop=ViewConfiguration.get(c).getScaledTouchSlop();guide.setColor(0x88beb7ff);guide.setStrokeWidth(2);}
+        private final DashPathEffect dashEffect;
+        private final RectF closeRect=new RectF();
+        Layer(Context c){super(c);painter.interactive=true;slop=ViewConfiguration.get(c).getScaledTouchSlop();guide.setColor(0x88beb7ff);guide.setStrokeWidth(2);float d=getResources().getDisplayMetrics().density;dashEffect=new DashPathEffect(new float[]{5*d,3*d},0);}
         void display(CaptionTrack value,long us,float ratio){
             boolean changed=track!=value||aspect!=ratio||(!value.empty()&&(us<time||us>=next));
             if(changed)next=value.nextChange(us);
@@ -23405,13 +23609,12 @@ final class CaptionPainter {
             RectF bounds=painter.hits.get(editing==null?selected:editing);
             closeMark.clear();if(bounds!=null){
                 guide.setStyle(Paint.Style.STROKE);guide.setColor(0xffffda81);
-                float d=getResources().getDisplayMetrics().density;
-                guide.setPathEffect(new DashPathEffect(new float[]{5*d,3*d},0));
+                guide.setPathEffect(dashEffect);
                 c.drawRoundRect(bounds,4,4,guide);guide.setPathEffect(null);
                 guide.setColor(0x88beb7ff);
             }
             c.restoreToCount(save);
-            if(editing==null&&bounds!=null)closeMark.preview(c,selected,new RectF(bounds.left+area.left,bounds.top+area.top,bounds.right+area.left,bounds.bottom+area.top),w,h);
+            if(editing==null&&bounds!=null){closeRect.set(bounds.left+area.left,bounds.top+area.top,bounds.right+area.left,bounds.bottom+area.top);closeMark.preview(c,selected,closeRect,w,h);}
         }
         @Override protected void onDetachedFromWindow(){removeCallbacks(hold);super.onDetachedFromWindow();}
         @Override public boolean onTouchEvent(MotionEvent e){
@@ -25403,6 +25606,271 @@ final class ZoomPane extends FrameLayout {
             taken=false;brushPinch=false;locked=false;if(Math.abs(scale-1)<.025f)clearZoom();
         }
         x=cx;y=cy;span=s;return true;
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/DoodleStroke.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.view.View;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+/** Normalized freehand doodle stroke and hardware-accelerated preview layer for PhotoEditor. */
+final class DoodleStroke {
+    /** 7 common base colors: Red, Orange, Yellow, Green, Blue, Purple, Grayscale (White..Black). */
+    static final int[] BASE_COLORS = {
+            0xFFE53935,
+            0xFFFB8C00,
+            0xFFFDD835,
+            0xFF43A047,
+            0xFF1E88E5,
+            0xFF8E24AA,
+            0xFF757575
+    };
+    static final String[] COLOR_NAMES = {"红色", "橙色", "黄色", "绿色", "蓝色", "紫色", "黑白"};
+    static final int GRAY_INDEX = 6;
+
+    final int color;
+    final float width;
+    final float[] points;
+
+    DoodleStroke(int color, float width, float[] points) {
+        this.color = color;
+        this.width = (float) CropBox.clamp(width, 0.002, 0.20);
+        this.points = points == null ? new float[0] : points;
+    }
+
+    /**
+     * Adjusts color lightness/darkness continuously.
+     * shade in [0, 100]: 0 = lightest, 50 = standard base color, 100 = darkest.
+     * For the grayscale swatch (index 6), 0 = pure white, 50 = mid gray, 100 = pure black.
+     */
+    static int shadeColor(int colorIndex, int shade) {
+        int idx = Math.max(0, Math.min(BASE_COLORS.length - 1, colorIndex));
+        int s = Math.max(0, Math.min(100, shade));
+        if (idx == GRAY_INDEX) {
+            int v = Math.round((100 - s) * 255f / 100f);
+            return 0xFF000000 | (v << 16) | (v << 8) | v;
+        }
+        int base = BASE_COLORS[idx];
+        int r = (base >>> 16) & 0xFF;
+        int g = (base >>> 8) & 0xFF;
+        int b = base & 0xFF;
+        if (s < 50) {
+            float t = (50 - s) / 50f * 0.85f;
+            r = Math.round(r + (255 - r) * t);
+            g = Math.round(g + (255 - g) * t);
+            b = Math.round(b + (255 - b) * t);
+        } else if (s > 50) {
+            float t = (s - 50) / 50f * 0.80f;
+            r = Math.round(r * (1f - t));
+            g = Math.round(g * (1f - t));
+            b = Math.round(b * (1f - t));
+        }
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    boolean hasPoints() {
+        return points.length >= 2;
+    }
+
+    DoodleStroke append(double px, double py, double viewW, double viewH) {
+        float nx = (float) CropBox.clamp(px, 0, 1);
+        float ny = (float) CropBox.clamp(py, 0, 1);
+        int n = points.length;
+        if (n < 2) {
+            return new DoodleStroke(color, width, new float[]{nx, ny});
+        }
+        double minDist = Math.max(1.2, width * Math.min(viewW, viewH) * 0.14);
+        double dist = Math.hypot((nx - points[n - 2]) * viewW, (ny - points[n - 1]) * viewH);
+        if (dist < minDist) return this;
+        float[] copy = Arrays.copyOf(points, n + 2);
+        copy[n] = nx;
+        copy[n + 1] = ny;
+        return new DoodleStroke(color, width, copy);
+    }
+
+    /** UI-thread-only buffer. Committed strokes never share mutable storage. */
+    static final class Builder {
+        final int color;
+        final float width;
+        private float[] data = new float[32];
+        private int size;
+        Builder(int color,float width){
+            this.color=color;
+            this.width=(float)CropBox.clamp(width,0.002,0.20);
+        }
+        boolean hasPoints(){return size>=2;}
+        void append(double px,double py,double viewW,double viewH){
+            float nx=(float)CropBox.clamp(px,0,1),ny=(float)CropBox.clamp(py,0,1);
+            if(size>=2){
+                double minDist=Math.max(1.2,width*Math.min(viewW,viewH)*0.14);
+                if(Math.hypot((nx-data[size-2])*viewW,(ny-data[size-1])*viewH)<minDist)return;
+            }
+            if(size+2>data.length)data=Arrays.copyOf(data,data.length*2);
+            data[size++]=nx;data[size++]=ny;
+        }
+        DoodleStroke finish(){return new DoodleStroke(color,width,Arrays.copyOf(data,size));}
+        void draw(Canvas canvas,RectF box,Paint paint,Path path){drawPoints(canvas,box,paint,path,color,width,data,size);}
+    }
+
+    void draw(Canvas canvas, RectF box, Paint paint, Path path) {
+        drawPoints(canvas,box,paint,path,color,width,points,points.length);
+    }
+    private static void drawPoints(Canvas canvas,RectF box,Paint paint,Path path,int color,float width,float[] points,int count){
+        if (count < 2 || box == null || box.isEmpty()) return;
+        float bw = box.width();
+        float bh = box.height();
+        float strokePx = Math.max(1f, width * Math.min(bw, bh));
+        paint.setColor(color);
+        if (count == 2) {
+            paint.setStyle(Paint.Style.FILL);
+            canvas.drawCircle(box.left + points[0] * bw, box.top + points[1] * bh, strokePx * 0.5f, paint);
+            return;
+        }
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(strokePx);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        path.rewind();
+        float x0 = box.left + points[0] * bw;
+        float y0 = box.top + points[1] * bh;
+        path.moveTo(x0, y0);
+        if (count == 4) {
+            path.lineTo(box.left + points[2] * bw, box.top + points[3] * bh);
+        } else {
+            float prevX = x0;
+            float prevY = y0;
+            for (int i = 2; i < count - 2; i += 2) {
+                float cx = box.left + points[i] * bw;
+                float cy = box.top + points[i + 1] * bh;
+                float midX = (prevX + cx) * 0.5f;
+                float midY = (prevY + cy) * 0.5f;
+                if (i == 2) path.lineTo(midX, midY);
+                else path.quadTo(prevX, prevY, midX, midY);
+                prevX = cx;
+                prevY = cy;
+            }
+            float lastX = box.left + points[count - 2] * bw;
+            float lastY = box.top + points[count - 1] * bh;
+            path.quadTo(prevX, prevY, lastX, lastY);
+        }
+        canvas.drawPath(path, paint);
+    }
+
+    static void drawAll(Canvas canvas, List<DoodleStroke> strokes, RectF box, Paint paint, Path path) {
+        if (strokes == null || strokes.isEmpty() || box == null || box.isEmpty()) return;
+        for (int i = 0; i < strokes.size(); i++) {
+            strokes.get(i).draw(canvas, box, paint, path);
+        }
+    }
+
+    static void drawAll(Canvas canvas, List<DoodleStroke> strokes, int w, int h) {
+        if (strokes == null || strokes.isEmpty() || w <= 0 || h <= 0) return;
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Path path = new Path();
+        RectF box = new RectF(0, 0, w, h);
+        drawAll(canvas, strokes, box, paint, path);
+    }
+
+    static final class Layer extends View {
+        private List<DoodleStroke> committed = Collections.emptyList();
+        private DoodleStroke.Builder active;
+        private float aspect = 1f;
+        private final RectF area = new RectF();
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        Layer(Context context) {
+            super(context);
+            setVisibility(GONE);
+        }
+
+        void display(List<DoodleStroke> strokes, DoodleStroke.Builder current, float ratio) {
+            committed = strokes == null ? Collections.emptyList() : strokes;
+            active = current;
+            aspect = ratio > 0 ? ratio : 1f;
+            boolean any = !committed.isEmpty() || (active != null && active.hasPoints());
+            setVisibility(any ? VISIBLE : GONE);
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0 || aspect <= 0) return;
+            float a = Math.min(w, h * aspect);
+            float b = a / aspect;
+            area.set((w - a) * 0.5f, (h - b) * 0.5f, (w + a) * 0.5f, (h + b) * 0.5f);
+            int save = canvas.save();
+            canvas.clipRect(area);
+            drawAll(canvas, committed, area, paint, path);
+            if (active != null) active.draw(canvas, area, paint, path);
+            canvas.restoreToCount(save);
+        }
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/DoodleStrokeTest.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class DoodleStrokeTest {
+    @Test public void sevenBaseColorsAndShadeRange() {
+        assertEquals(7, DoodleStroke.BASE_COLORS.length);
+        assertEquals(7, DoodleStroke.COLOR_NAMES.length);
+        for (int i = 0; i < 6; i++) {
+            assertEquals(DoodleStroke.BASE_COLORS[i], DoodleStroke.shadeColor(i, 50));
+            int light = DoodleStroke.shadeColor(i, 0);
+            int dark = DoodleStroke.shadeColor(i, 100);
+            int base = DoodleStroke.BASE_COLORS[i];
+            int lumaLight = ((light >>> 16) & 255) + ((light >>> 8) & 255) + (light & 255);
+            int lumaBase = ((base >>> 16) & 255) + ((base >>> 8) & 255) + (base & 255);
+            int lumaDark = ((dark >>> 16) & 255) + ((dark >>> 8) & 255) + (dark & 255);
+            assertTrue("light > base for color " + i, lumaLight > lumaBase);
+            assertTrue("dark < base for color " + i, lumaDark < lumaBase);
+            assertEquals(0xFF, light >>> 24);
+            assertEquals(0xFF, dark >>> 24);
+        }
+        assertEquals(0xFFFFFFFF, DoodleStroke.shadeColor(DoodleStroke.GRAY_INDEX, 0));
+        assertEquals(0xFF000000, DoodleStroke.shadeColor(DoodleStroke.GRAY_INDEX, 100));
+    }
+
+    @Test public void builderMatchesImmutableAppendAndFreezes() {
+        java.util.Random random=new java.util.Random(284);
+        for(float width:new float[]{.003f,.02f,.1f}){
+            DoodleStroke old=new DoodleStroke(0xff123456,width,null);
+            DoodleStroke.Builder builder=new DoodleStroke.Builder(old.color,width);
+            for(int i=0;i<2000;i++){
+                double x=random.nextDouble()*1.2-.1,y=random.nextDouble()*1.2-.1;
+                old=old.append(x,y,1100,800);builder.append(x,y,1100,800);
+            }
+            DoodleStroke done=builder.finish();
+            assertArrayEquals(old.points,done.points,0f);
+            float[] snapshot=done.points.clone();builder.append(.5,.5,1100,800);
+            assertArrayEquals(snapshot,done.points,0f);
+        }
+    }
+
+    @Test public void appendClampsAndDecimates() {
+        DoodleStroke s = new DoodleStroke(0xFFFF0000, 0.02f, null);
+        assertFalse(s.hasPoints());
+        s = s.append(-0.5, 1.5, 1000, 1000);
+        assertTrue(s.hasPoints());
+        assertEquals(2, s.points.length);
+        assertEquals(0f, s.points[0], 1e-6f);
+        assertEquals(1f, s.points[1], 1e-6f);
+        DoodleStroke same = s.append(0.0001, 0.9999, 1000, 1000);
+        assertSame(s, same);
+        DoodleStroke moved = s.append(0.25, 0.75, 1000, 1000);
+        assertEquals(4, moved.points.length);
     }
 }
 ''',
