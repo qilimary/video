@@ -27,7 +27,7 @@ using Microsoft.Win32;
 using Path = System.IO.Path;
 #endif
 [assembly: System.Reflection.AssemblyTitle("格式转换器")]
-[assembly: System.Reflection.AssemblyVersion("1.5.8.0")]
+[assembly: System.Reflection.AssemblyVersion("9.0.0.0")]
 [assembly: System.Reflection.AssemblyProduct("格式转换器")]
 namespace FormatConverter {
 public struct Spot {

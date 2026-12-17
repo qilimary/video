@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v8.7.16 — readable, self-contained Android project generator.
+"""Format Converter v9.0 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1379,12 +1379,17 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v8.7.16
+    'README.md': r'''# 格式转换器 Android v9.0
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v9.0 构建 85
+- GIF 256 色中位切分量化与 LZW 压缩迁移至原生 C（自动检测 NDK 编译并支持 16 KB 对齐，无 NDK 时回退纯 Java）并启用多线程流水线。
+- 批量静态图片导出与文档扫描导入/滤镜/导出支持按核心数与可用堆内存自适应 2–4 线程并发。
+- 文档扫描新增「从主界面选择」（自动过滤非文档文件、绿色勾选框、保留编辑后画面）及水印「跳过末页」与顺序重排；修复构建期缺失导入与跨模式轮换稳定性问题。
 
 ## v8.7.16 构建 84
 - 身份证复印件支持自动裁切、四角透视校正、旋转、用途水印和七种纸张。检测不确定时保留全图，打印排版不再二次裁切。
@@ -1723,8 +1728,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 84
-        versionName '8.7.16'
+        versionCode 85
+        versionName '9.0'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -1739,11 +1744,6 @@ android {
         }
     }
 
-    externalNativeBuild {
-        ndkBuild {
-            path file('src/main/jni/Android.mk')
-        }
-    }
 
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
@@ -1770,6 +1770,128 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+}
+
+abstract class CompileGifJniTask extends DefaultTask {
+    @InputFile
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract RegularFileProperty getSourceFile()
+
+    @Input
+    abstract ListProperty<String> getAbis()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDir()
+
+    private static File findNdkDir() {
+        for (String key : ['ANDROID_NDK_HOME', 'ANDROID_NDK_ROOT', 'ANDROID_NDK', 'ANDROID_NDK_LATEST_HOME']) {
+            String val = System.getenv(key)
+            if (val != null && !val.trim().isEmpty()) {
+                File f = new File(val.trim())
+                if (new File(f, 'toolchains/llvm/prebuilt').isDirectory()) return f
+            }
+        }
+        for (String sdkKey : ['ANDROID_HOME', 'ANDROID_SDK_ROOT']) {
+            String sdk = System.getenv(sdkKey)
+            if (sdk == null || sdk.trim().isEmpty()) continue
+            File ndkParent = new File(sdk.trim(), 'ndk')
+            File[] versions = ndkParent.listFiles()
+            if (versions == null || versions.length == 0) continue
+            Arrays.sort(versions, { File a, File b -> b.name <=> a.name } as Comparator<File>)
+            for (File v : versions) {
+                if (new File(v, 'toolchains/llvm/prebuilt').isDirectory()) return v
+            }
+        }
+        return null
+    }
+
+    private static File findClangBinDir(File ndkDir) {
+        File prebuilt = new File(ndkDir, 'toolchains/llvm/prebuilt')
+        for (String host : ['linux-x86_64', 'darwin-arm64', 'darwin-x86_64', 'windows-x86_64']) {
+            File bin = new File(prebuilt, host + '/bin')
+            if (bin.isDirectory()) return bin
+        }
+        File[] children = prebuilt.listFiles()
+        if (children != null) {
+            for (File c : children) {
+                File bin = new File(c, 'bin')
+                if (bin.isDirectory()) return bin
+            }
+        }
+        return null
+    }
+
+    @TaskAction
+    void compile() {
+        File outRoot = outputDir.get().asFile
+        outRoot.mkdirs()
+        File src = sourceFile.get().asFile
+        if (!src.isFile()) return
+        File ndkDir = findNdkDir()
+        if (ndkDir == null) {
+            logger.lifecycle('gif_jni: 未检测到 Android NDK，跳过原生编译（运行时自动回退纯 Java 实现）。')
+            return
+        }
+        File binDir = findClangBinDir(ndkDir)
+        if (binDir == null) {
+            logger.lifecycle('gif_jni: 未找到 NDK LLVM 工具链，跳过原生编译。')
+            return
+        }
+        Map<String, String> triples = [
+            'arm64-v8a'  : 'aarch64-linux-android28-clang',
+            'armeabi-v7a': 'armv7a-linux-androideabi28-clang',
+            'x86_64'     : 'x86_64-linux-android28-clang',
+            'x86'        : 'i686-linux-android28-clang'
+        ]
+        boolean isWin = System.getProperty('os.name', '').toLowerCase(Locale.ROOT).contains('win')
+        for (String abi : abis.get()) {
+            String toolName = triples[abi]
+            if (toolName == null) continue
+            File compiler = new File(binDir, isWin ? (toolName + '.cmd') : toolName)
+            if (!compiler.isFile()) {
+                logger.lifecycle("gif_jni: 未找到 ${abi} 编译器 (${compiler.name})，已跳过。")
+                continue
+            }
+            File abiDir = new File(outRoot, abi)
+            abiDir.mkdirs()
+            File outSo = new File(abiDir, 'libgif_jni.so')
+            Process proc = new ProcessBuilder(
+                compiler.absolutePath,
+                '-O3', '-ffast-math', '-fvisibility=hidden',
+                '-shared', '-fPIC', '-Wl,-z,max-page-size=16384',
+                '-o', outSo.absolutePath,
+                src.absolutePath
+            ).redirectErrorStream(true).start()
+            String logText = proc.inputStream.getText('UTF-8')
+            int rc = proc.waitFor()
+            if (rc != 0) {
+                throw new GradleException("gif_jni 编译失败 (${abi}, exit=${rc}):\n${logText}")
+            }
+        }
+    }
+}
+
+def existingJniAbis = file('src/main/jniLibs').listFiles()
+    ?.findAll { it.isDirectory() && it.name in ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86'] }
+    ?.collect { it.name }
+    ?.sort()
+if (!existingJniAbis) {
+    existingJniAbis = ['arm64-v8a', 'armeabi-v7a']
+}
+
+def compileGifJni = tasks.register('compileGifJni', CompileGifJniTask) {
+    sourceFile.set(layout.projectDirectory.file('src/main/jni/gif_jni.c'))
+    abis.set(existingJniAbis)
+    outputDir.set(layout.buildDirectory.dir('generated/gifJniLibs'))
+}
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(
+            compileGifJni,
+            { CompileGifJniTask task -> task.outputDir }
+        )
+    }
 }
 ''',
     'app/proguard-rules.pro': r'''-keep class pl.droidsonroids.gif.** { *; }
@@ -6000,6 +6122,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ImageDecoder;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.RectF;
 import android.graphics.drawable.ColorDrawable;
@@ -20043,18 +20166,6 @@ Java_com_qi_formatconverter_GifNative_quantizeAndLzw(
     (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
     return (jint)written;
 }
-''',
-    'app/src/main/jni/Android.mk': r'''LOCAL_PATH := $(call my-dir)
-
-include $(CLEAR_VARS)
-LOCAL_MODULE := gif_jni
-LOCAL_SRC_FILES := gif_jni.c
-LOCAL_CFLAGS := -O3 -ffast-math -fvisibility=hidden -Wall
-include $(BUILD_SHARED_LIBRARY)
-''',
-    'app/src/main/jni/Application.mk': r'''APP_STL := none
-APP_PLATFORM := android-28
-APP_OPTIM := release
 ''',
     'app/src/main/java/com/qi/formatconverter/GifNative.java': r'''package com.qi.formatconverter;
 
