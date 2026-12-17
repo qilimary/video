@@ -27673,10 +27673,12 @@ final class IdCardProcessor {
         // Dynamic edge threshold at ~84th percentile (floor 14 so flat images stay quiet)
         int edgeThresh = Math.max(14, percentile(magHist, n, 0.84));
 
-        // 3. Check if already tightly cropped (aspect near 1.585 and rich border variance with no inner frame)
+        // 3. Check if already tightly cropped (aspect near 1.585 and rich border variance with no uniform background)
         double borderStd = computeBorderStd(sr, sg, sb, w, h);
         double imgAspect = Math.max(w, h) / (double) Math.min(w, h);
-        boolean likelyAlreadyCropped = Math.abs(imgAspect - CARD_ASPECT) <= 0.16 && borderStd > 42.0;
+        if (Math.abs(imgAspect - CARD_ASPECT) <= 0.16 && borderStd > 42.0) {
+            return null;
+        }
 
         // 4. Cue 1: Multi-angle oriented edge projection + 4-side perspective line fitting
         float[] edgeQuad = detectByOrientedEdges(gx, gy, gMag, edgeThresh, w, h);
@@ -27685,11 +27687,6 @@ final class IdCardProcessor {
 
         double edgeScore = edgeQuad != null ? scoreQuad(edgeQuad, gMag, edgeThresh, w, h) : -1;
         double colorScore = colorQuad != null ? scoreQuad(colorQuad, gMag, edgeThresh, w, h) : -1;
-
-        if (likelyAlreadyCropped) {
-            // Require very strong evidence to crop an already card-proportioned image
-            if (Math.max(edgeScore, colorScore) < 0.72) return null;
-        }
 
         float[] best = null;
         double bestScore = 0.28; // minimum confidence threshold
