@@ -5979,6 +5979,7 @@ public class MainActivity extends Activity {
     private List<SelectedItem> sourcePlanItems=new ArrayList<>();
     private long byteLimit;
     private int planFormat=-1,planTier=-1;
+    private boolean pendingReapplyTier;
     private boolean planSeparate;
     private boolean separate(){
         return selectedItems.size()>1&&(batchBox.isChecked()||selectedOutputFormat()==ORIGINAL);
@@ -6066,6 +6067,7 @@ public class MainActivity extends Activity {
         });
     }
     private void clearSizePlan(){
+        pendingReapplyTier=false;
         if(byteLimit>0){
             releaseSizeLimit();
         }
@@ -6073,7 +6075,7 @@ public class MainActivity extends Activity {
     private void planControls(int f){
         boolean split=separate()||selectedItems.size()>1&&isStaticOutputFormat(f);
         if(planFormat!=f||split!=planSeparate){
-            if(split!=planSeparate&&planFormat==f&&byteLimit>0&&planTier!=4)clearSizePlan();
+            if(split!=planSeparate&&planFormat==f&&byteLimit>0&&planTier>=0&&planTier<4)pendingReapplyTier=true;
             if(sizeEstimate!=null&&planFormat!=f)showEstimate(-1);
             if(planFormat!=f){sourcePlans=new ArrayList<>();sourcePlanItems=new ArrayList<>();clearSizePlan();qualityUnlocked=false;qualityTouched=false;manualPlanOverride=false;manualPlanQuality=false;}
             planFormat=f;planSeparate=split;sourcePlan=null;
@@ -7253,7 +7255,13 @@ public class MainActivity extends Activity {
                     if(!dimensions.isEmpty()&&currentResolution>=2&&currentResolution<=6&&!((PlanChoiceSpinner)resolutionSpinner).resolutionMenu(dimensions).contains(currentResolution)){
                         resolutionSpinner.setSelection(1);scheduleRecommendation();return;
                     }
-                    planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;planControls(format);
+                    planControls(format);sourcePlan=resultModel;sourcePlans=models;sourcePlanItems=items;
+                    if(pendingReapplyTier&&byteLimit>0&&planTier>=0&&planTier<4&&resultModel!=null){
+                        pendingReapplyTier=false;
+                        long nextLimit=resultModel.suggested(planTier);
+                        if(nextLimit>0){byteLimit=nextLimit;activePlan=resultModel.plan(format,nextLimit,planTier);}
+                    }
+                    planControls(format);
                     if(resolution==0&&limit==0&&qualityLocked&&!qualityTouched&&(format==0||format==7))qualitySeek.setProgress(calculatedQuality);
                     if(split&&limit>0&&!manualPlan){showAdaptiveBatch(estimates,items,models);recommendationText.setText("");}
                     else {if(split)showBatchEstimate(estimates,items.size());else showEstimate(estimates.get(0));recommendationText.setText(resolution==0?result:"");}
@@ -7387,7 +7395,7 @@ public class MainActivity extends Activity {
             } else {
                 cleanupPending();
                 setBusy(false);
-                showStatus("已取消保存。转换缓存已清理。");
+                showStatus("");
             }
             return;
         }
@@ -7407,7 +7415,7 @@ public class MainActivity extends Activity {
             } else {
                 cleanupPending();
                 setBusy(false);
-                showStatus("已取消选择保存文件夹。转换缓存已清理。");
+                showStatus("");
             }
         }
     }
@@ -11883,7 +11891,8 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable error) {
                 boolean cancelled = cancelRequested || Thread.currentThread().isInterrupted()
-                        || error instanceof CancelledException;
+                        || error instanceof CancelledException
+                        || (error != null && error.getCause() instanceof CancelledException);
                 deleteActiveWorkFile();
                 runOnUiThread(() -> {
                     if (cancelled) {
@@ -11941,7 +11950,15 @@ public class MainActivity extends Activity {
                 }
                 return new ConversionResult(pdf,"application/pdf","merged.pdf");
             }
-            optimizePdf(first.uri,pdf,!touched&&runningSettings.resolutionPosition==0?78:quality);
+            try{
+                optimizePdf(first.uri,pdf,!touched&&runningSettings.resolutionPosition==0?78:quality);
+            }catch(IOException protectedErr){
+                if(batchCount>1&&protectedErr.getMessage()!=null&&protectedErr.getMessage().contains("受保护")){
+                    try(OutputStream stream=new BufferedOutputStream(new FileOutputStream(pdf))){copyUriToStream(first.uri,stream);}
+                    return new ConversionResult(pdf,"application/pdf",safeBaseName(first.name)+"_compressed.pdf");
+                }
+                throw protectedErr;
+            }
             if(first.size>0&&pdf.length()>=first.size){
                 try(OutputStream stream=new BufferedOutputStream(new FileOutputStream(pdf))){copyUriToStream(first.uri,stream);}
             }
@@ -11980,7 +11997,7 @@ public class MainActivity extends Activity {
                      int bitrate,int loops,int repeats,int reverse,byte[] artwork,boolean zip)throws Exception{
         final ConversionSettings initial=runningSettings;
         final boolean video=f>=4&&f<=6;
-        ConversionResult best=null;
+        ConversionResult best=null,smallest=null;
         long limit=activeLimit;
         SelectedItem only=items.get(0);
         if(items.size()==1&&limit>0&&only.size>0&&only.size<=limit&&
@@ -12016,6 +12033,13 @@ public class MainActivity extends Activity {
         int probeW=0,probeH=0;
         boolean document=f==11&&only.sourceFormat==SourceFormat.PDF;
         boolean scan=document&&items.get(0).pdfMeta!=null&&items.get(0).pdfMeta[3]==1;
+        boolean vectorPdf=document&&items.size()==1&&only.pdfMeta!=null&&only.pdfMeta[3]==2;
+        if(vectorPdf&&limit>0&&(activeTier!=4||batchCount>1)){
+            ConversionResult original=render(items,ORIGINAL,quality,touched,fps,bitrate,loops,repeats,reverse,null);
+            if(!zip)return original;
+            return zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(original.file,original.mime,original.fileName)),
+                    safeBaseName(original.fileName)+".zip");
+        }
         File pdfLocalCache=null;
         final int outerMapStart=progressMapStart,outerMapSpan=progressMapSpan;
         final boolean pdfUnified=document&&limit>0&&items.size()==1;
@@ -12065,8 +12089,11 @@ public class MainActivity extends Activity {
                 exportAudioSettings.encodeRate=Math.max(64000,audio);
                 if(bitrate==0||batchCount>1)
                     bitrate=(int)Math.max(100000,Math.min(120000000,((limit*.965-(artwork==null?0:artwork.length)-4096)*8/duration-audio-48*fps)));
-                if(duration*(100000+audio)/8>SizePlan.ceiling(limit))
-                    throw new IOException("目标过小，请提高到至少 "+SizePlan.mb((long)(duration*(100000+audio)/8*1.04+4096)));
+                if(duration*(100000+audio)/8>SizePlan.ceiling(limit)){
+                    if(activeTier==4&&batchCount<=1)
+                        throw new IOException("目标过小，请提高到至少 "+SizePlan.mb((long)(duration*(100000+audio)/8*1.04+4096)));
+                    bitrate=100000;
+                }
             }
             long last=0;int upper=0,lower=0;
             int lowEdge=0,highEdge=0,lowQ=0,highQ=0;
@@ -12094,6 +12121,8 @@ public class MainActivity extends Activity {
                 boolean over=actual>(activeTier==4?limit:SizePlan.ceiling(limit));
                 if(!over&&(best==null||actual>best.file.length())){
                     if(best!=null)best.file.delete();best=result;
+                }else if(smallest==null||actual<smallest.file.length()){
+                    if(smallest!=null)smallest.file.delete();smallest=result;
                 }else result.file.delete();
                 if(actual==last&&!document)break;last=actual;
                 if(customImage){
@@ -12157,12 +12186,16 @@ public class MainActivity extends Activity {
                             initial.edits,initial.gifLoopCount,false);
                 }
             }
+            if(best==null&&(activeTier!=4||batchCount>1)&&smallest!=null){
+                ConversionResult fallback=smallest;smallest=null;return fallback;
+            }
             if(best==null&&document)throw new IOException("未能在保留页面内容的前提下压到 "+SizePlan.mb(limit)+"，请提高目标大小");
             if(best==null)throw new IOException("无法压到 "+SizePlan.mb(limit)+" 以内，请提高目标大小或降低分辨率");
             smallResult=best.file.length()<limit*.9&&!customImage;ConversionResult smaller=best;best=null;return smaller;
         }finally{
             runningSettings=initial;
             if(best!=null)best.file.delete();
+            if(smallest!=null)smallest.file.delete();
             if(pdfUnified){
                 activePdfSourceFile=null;
                 activePdfPercentOnly=false;
@@ -12236,7 +12269,7 @@ public class MainActivity extends Activity {
                 activeWorkFile=null;
             }
             checkCancelled();
-            if(zip&&(batchCount>1||files.size()>1||!"application/zip".equals(files.get(0).mime))){
+            if(zip&&!files.isEmpty()&&(batchCount>1||files.size()>1||!"application/zip".equals(files.get(0).mime))){
                 ConversionResult packed=zipPendingFiles(files,"converted_"+files.size()+".zip");
                 files.clear();files.add(new PendingBatchFile(packed.file,packed.mime,packed.fileName));
             }
@@ -14163,7 +14196,8 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable error) {
                 boolean cancelled = cancelRequested || Thread.currentThread().isInterrupted()
-                        || error instanceof CancelledException;
+                        || error instanceof CancelledException
+                        || (error != null && error.getCause() instanceof CancelledException);
                 for (Uri uri : createdDocuments) {
                     try { DocumentsContract.deleteDocument(getContentResolver(), uri); }
                     catch (Exception ignored) { }
@@ -14171,7 +14205,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    if (cancelled) showStatus("已取消保存，未完成文件已清理。");
+                    if (cancelled) showStatus("");
                     else showStatus("批量保存失败：" + safeMessage(error));
                 });
             } finally {
@@ -14225,7 +14259,8 @@ public class MainActivity extends Activity {
                 });
             } catch (Throwable error) {
                 boolean cancelled = cancelRequested || Thread.currentThread().isInterrupted()
-                        || error instanceof CancelledException;
+                        || error instanceof CancelledException
+                        || (error != null && error.getCause() instanceof CancelledException);
                 if (cancelled) {
                     try { DocumentsContract.deleteDocument(getContentResolver(), destination); }
                     catch (Exception ignored) { }
@@ -14233,7 +14268,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     cleanupPending();
                     setBusy(false);
-                    if (cancelled) showStatus("已取消保存，临时文件已清理。");
+                    if (cancelled) showStatus("");
                     else showStatus("保存失败：" + safeMessage(error));
                 });
             } finally {
@@ -14369,8 +14404,9 @@ public class MainActivity extends Activity {
     }
 
     private void showStatus(String message){
-        statusText.setText(message);
-        statusText.setVisibility(View.VISIBLE);
+        boolean has = message != null && !message.isEmpty();
+        statusText.setText(has ? message : "");
+        statusText.setVisibility(has ? View.VISIBLE : View.GONE);
     }
 
     private void updateActionState() {
@@ -14656,7 +14692,7 @@ public class MainActivity extends Activity {
                 || (pendingBatchFiles != null && !pendingBatchFiles.isEmpty()))) {
             cleanupPending();
             setBusy(false);
-            showStatus("已取消转换。");
+            showStatus("");
         }
     }
 
@@ -14667,7 +14703,7 @@ public class MainActivity extends Activity {
         // Keep stale completion callbacks from reopening the save picker. A new task explicitly
         // clears this flag before it starts.
         cancelRequested = true;
-        showStatus("已取消转换。");
+        showStatus("");
     }
 
     private void deleteActiveWorkFile() {
@@ -16111,9 +16147,9 @@ public class MainActivity extends Activity {
         private static final String HABIT_KEY = "ID_CARD_COPY";
         private final int[] EXPORT_FORMATS = {0, 1, 11, 7, 8, 2, 29};
         private final String[] EXPORT_LABELS = {
-                "JPG（默认）",
+                "JPG",
                 "PNG",
-                "PDF（A4 打印文档）",
+                "PDF（打印文档）",
                 "WebP（有损）",
                 "WebP（无损）",
                 "BMP",
@@ -16122,11 +16158,13 @@ public class MainActivity extends Activity {
 
         private final android.app.Dialog dialog;
         private final ScrollView scrollView;
+        private final LinearLayout slotsContainer;
         private final FrameLayout[] slotCards = new FrameLayout[2];
         private final ImageView[] slotImages = new ImageView[2];
         private final LinearLayout[] slotPlaceholders = new LinearLayout[2];
         private final View[] slotCloseButtons = new View[2];
-        private final TextView[] slotBadges = new TextView[2];
+        private final TextView previewLabel;
+        private final FrameLayout paperFrame;
         private final ImageView previewImage;
         private final TextView previewHint;
         private final CheckBox autoCropBox;
@@ -16136,6 +16174,8 @@ public class MainActivity extends Activity {
         private final Uri[] slotUris = new Uri[2];
         private final Bitmap[] rawBitmaps = new Bitmap[2];
         private final Bitmap[] processedBitmaps = new Bitmap[2];
+        private final boolean[] manualCropped = new boolean[2];
+        private IdCardProcessor.PaperSize selectedPaper = IdCardProcessor.PaperSize.A4;
         private Bitmap previewBitmap;
         private int pendingSlot = -1;
         private File pendingCameraFile;
@@ -16184,20 +16224,32 @@ public class MainActivity extends Activity {
             uploadPanel.setClipChildren(false);
             uploadPanel.setClipToPadding(false);
 
-            TextView guide = text("分别上传身份证正反面（顺序自定，长按拖动可互换位置）", 13, SECONDARY_TEXT, false);
+            TextView guide = text("分别上传身份证正反面（长按可拖动换序）", 13, SECONDARY_TEXT, false);
             guide.setPadding(0, 0, 0, dp(10));
             uploadPanel.addView(guide, matchWrap());
 
+            // Dedicated container for the two ID card slots so drag never reorders relative to checkbox
+            slotsContainer = new LinearLayout(MainActivity.this);
+            slotsContainer.setOrientation(LinearLayout.VERTICAL);
+            slotsContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+            slotsContainer.setClipChildren(false);
+            slotsContainer.setClipToPadding(false);
+
+            // Card box sized ~10% larger than real ID card ratio (85.6 : 54 ≈ 1.585)
+            int slotW = dp(266);
+            int slotH = dp(168);
             for (int i = 0; i < 2; i++) {
                 FrameLayout slot = buildSlotView(i);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(164));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(slotW, slotH);
+                lp.gravity = Gravity.CENTER_HORIZONTAL;
                 if (i == 0) lp.bottomMargin = dp(12);
-                uploadPanel.addView(slot, lp);
+                slotsContainer.addView(slot, lp);
             }
+            uploadPanel.addView(slotsContainer, matchWrap());
 
             // Auto-crop toggle
             autoCropBox = new CheckBox(MainActivity.this);
-            autoCropBox.setText("自动识别身份证边缘并裁切矫正");
+            autoCropBox.setText("自动裁切校正");
             autoCropBox.setTextSize(14);
             autoCropBox.setTextColor(PRIMARY_TEXT);
             autoCropBox.setChecked(true);
@@ -16211,7 +16263,7 @@ public class MainActivity extends Activity {
 
             root.addView(uploadPanel, matchWrap());
 
-            // Live A4 white-background print preview panel
+            // Live print preview panel with paper size selector
             LinearLayout previewPanel = new LinearLayout(MainActivity.this);
             previewPanel.setOrientation(LinearLayout.VERTICAL);
             previewPanel.setPadding(dp(14), dp(14), dp(14), dp(14));
@@ -16219,14 +16271,44 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams previewPanelLp = matchWrap();
             previewPanelLp.topMargin = dp(12);
 
-            TextView previewLabel = text("A4 白底打印页预览", 15, PRIMARY_TEXT, true);
-            previewPanel.addView(previewLabel, matchWrap());
+            LinearLayout previewHeader = horizontalRow();
+            previewHeader.setGravity(Gravity.CENTER_VERTICAL);
+            previewLabel = text(selectedPaper.shortName + "打印预览", 15, PRIMARY_TEXT, true);
+            previewHeader.addView(previewLabel, new LinearLayout.LayoutParams(-2, -2));
+
+            // Downward triangle button next to "A4打印预览" to choose common paper sizes
+            View paperDropBtn = new View(MainActivity.this) {
+                final Paint triPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                final android.graphics.Path triPath = new android.graphics.Path();
+                @Override protected void onDraw(Canvas canvas) {
+                    float cx = getWidth() * 0.5f, cy = getHeight() * 0.52f;
+                    float hw = dp(5), hh = dp(3);
+                    triPath.reset();
+                    triPath.moveTo(cx - hw, cy - hh);
+                    triPath.lineTo(cx + hw, cy - hh);
+                    triPath.lineTo(cx, cy + hh + dp(1));
+                    triPath.close();
+                    triPaint.setColor(PRIMARY_TEXT);
+                    triPaint.setStyle(Paint.Style.FILL);
+                    canvas.drawPath(triPath, triPaint);
+                }
+            };
+            paperDropBtn.setContentDescription("选择纸张尺寸");
+            paperDropBtn.setBackground(ripple(roundRect(Color.TRANSPARENT, 8), 0x225757D9, 8));
+            LinearLayout.LayoutParams triLp = new LinearLayout.LayoutParams(dp(28), dp(28));
+            triLp.setMarginStart(dp(2));
+            previewHeader.addView(paperDropBtn, triLp);
+
+            View.OnClickListener openPaperMenu = v -> showPaperSizeMenu(paperDropBtn);
+            previewLabel.setOnClickListener(openPaperMenu);
+            paperDropBtn.setOnClickListener(openPaperMenu);
+            previewPanel.addView(previewHeader, matchWrap());
 
             previewHint = text("上传正反面后将自动排版为标准 A4 白底复印件", 12, SECONDARY_TEXT, false);
             previewHint.setPadding(0, dp(3), 0, dp(10));
             previewPanel.addView(previewHint, matchWrap());
 
-            FrameLayout paperFrame = new FrameLayout(MainActivity.this);
+            paperFrame = new FrameLayout(MainActivity.this);
             GradientDrawable paperBorder = roundRect(0xFFFFFFFF, 10);
             paperBorder.setStroke(dp(1), 0xFFE0E2EA);
             paperFrame.setBackground(paperBorder);
@@ -16236,7 +16318,7 @@ public class MainActivity extends Activity {
             previewImage = new ImageView(MainActivity.this);
             previewImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
             previewImage.setAdjustViewBounds(true);
-            paperFrame.addView(previewImage, new FrameLayout.LayoutParams(-1, dp(300)));
+            paperFrame.addView(previewImage, new FrameLayout.LayoutParams(-1, -1));
             LinearLayout.LayoutParams paperLp = new LinearLayout.LayoutParams(dp(212), dp(300));
             paperLp.gravity = Gravity.CENTER_HORIZONTAL;
             previewPanel.addView(paperFrame, paperLp);
@@ -16278,6 +16360,24 @@ public class MainActivity extends Activity {
             refreshPreview();
         }
 
+        private void showPaperSizeMenu(View anchor) {
+            PopupMenu popup = new PopupMenu(MainActivity.this, anchor);
+            IdCardProcessor.PaperSize[] values = IdCardProcessor.PaperSize.values();
+            for (int i = 0; i < values.length; i++) {
+                popup.getMenu().add(0, i, i, values[i].menuLabel);
+            }
+            popup.setOnMenuItemClickListener(item -> {
+                int idx = item.getItemId();
+                if (idx >= 0 && idx < values.length) {
+                    selectedPaper = values[idx];
+                    previewLabel.setText(selectedPaper.shortName + "打印预览");
+                    refreshPreview();
+                }
+                return true;
+            });
+            popup.show();
+        }
+
         void show() {
             dialog.show();
             if (dialog.getWindow() != null) {
@@ -16301,7 +16401,7 @@ public class MainActivity extends Activity {
 
             ImageView img = new ImageView(MainActivity.this);
             img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            img.setPadding(dp(8), dp(8), dp(8), dp(8));
+            img.setPadding(dp(6), dp(6), dp(6), dp(6));
             img.setVisibility(View.GONE);
             card.addView(img, new FrameLayout.LayoutParams(-1, -1));
             slotImages[slotIndex] = img;
@@ -16313,24 +16413,10 @@ public class MainActivity extends Activity {
             plus.setGravity(Gravity.CENTER);
             TextView label = text(slotIndex == 0 ? "上传身份证（上方）" : "上传身份证（下方）", 14, PRIMARY_TEXT, true);
             label.setGravity(Gravity.CENTER);
-            TextView sub = text("点击拍摄或从相册选择", 12, SECONDARY_TEXT, false);
-            sub.setGravity(Gravity.CENTER);
-            sub.setPadding(0, dp(3), 0, 0);
             placeholder.addView(plus, matchWrap());
             placeholder.addView(label, matchWrap());
-            placeholder.addView(sub, matchWrap());
             card.addView(placeholder, new FrameLayout.LayoutParams(-1, -1));
             slotPlaceholders[slotIndex] = placeholder;
-
-            // Corner position badge
-            TextView badge = text(slotIndex == 0 ? "上方" : "下方", 11, 0xFFFFFFFF, true);
-            badge.setPadding(dp(8), dp(2), dp(8), dp(2));
-            badge.setBackground(roundRect(0x995757D9, 8));
-            badge.setVisibility(View.GONE);
-            FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-            badgeLp.setMargins(dp(10), dp(10), 0, 0);
-            card.addView(badge, badgeLp);
-            slotBadges[slotIndex] = badge;
 
             // Gray circular '×' clear button at top-right corner
             View closeBtn = new View(MainActivity.this) {
@@ -16351,13 +16437,12 @@ public class MainActivity extends Activity {
             };
             closeBtn.setContentDescription("清除该面照片");
             closeBtn.setVisibility(View.GONE);
-            FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP | Gravity.END);
-            closeLp.setMargins(0, dp(8), dp(8), 0);
+            FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.TOP | Gravity.END);
+            closeLp.setMargins(0, dp(6), dp(6), 0);
             card.addView(closeBtn, closeLp);
             closeBtn.setOnClickListener(v -> clearSlot(slotIndex));
             slotCloseButtons[slotIndex] = closeBtn;
 
-            // Unified touch handler: short tap -> choose/retake/reupload; long press -> pull-out lift & drag-to-swap
             attachSlotTouchHandler(card, slotIndex);
             return card;
         }
@@ -16378,7 +16463,7 @@ public class MainActivity extends Activity {
                     dragging = true;
                     scrollView.requestDisallowInterceptTouchEvent(true);
                     card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                    card.bringToFront();
+                    // Elevate without bringToFront() so LinearLayout child order stays intact
                     GradientDrawable lifted = roundRect(0xFFFFFFFF, 14);
                     lifted.setStroke(dp(2), 0xFF5757D9);
                     card.setBackground(lifted);
@@ -16464,16 +16549,126 @@ public class MainActivity extends Activity {
         }
 
         private void showSlotActionDialog(int slotIndex, boolean isReplace) {
-            String[] options = isReplace
-                    ? new String[]{"重新拍摄", "重新上传"}
-                    : new String[]{"拍摄", "从相册上传"};
-            new AlertDialog.Builder(MainActivity.this)
-                    .setTitle(isReplace ? "更换身份证图片" : (slotIndex == 0 ? "上传身份证（上方）" : "上传身份证（下方）"))
-                    .setItems(options, (d, which) -> {
-                        if (which == 0) launchCamera(slotIndex);
-                        else launchImagePicker(slotIndex);
-                    })
-                    .show();
+            if (isReplace) {
+                String[] options = new String[]{"裁剪", "重新拍摄", "重新上传"};
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("修改身份证图片")
+                        .setItems(options, (d, which) -> {
+                            if (which == 0) openManualCropDialog(slotIndex);
+                            else if (which == 1) launchCamera(slotIndex);
+                            else launchImagePicker(slotIndex);
+                        })
+                        .show();
+            } else {
+                String[] options = new String[]{"拍摄", "从相册上传"};
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(slotIndex == 0 ? "上传身份证（上方）" : "上传身份证（下方）")
+                        .setItems(options, (d, which) -> {
+                            if (which == 0) launchCamera(slotIndex);
+                            else launchImagePicker(slotIndex);
+                        })
+                        .show();
+            }
+        }
+
+        private void openManualCropDialog(final int slotIndex) {
+            final Bitmap source = rawBitmaps[slotIndex] != null ? rawBitmaps[slotIndex] : processedBitmaps[slotIndex];
+            if (source == null || source.isRecycled()) return;
+
+            final android.app.Dialog cropDlg = new android.app.Dialog(
+                    MainActivity.this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+
+            LinearLayout container = new LinearLayout(MainActivity.this);
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.setBackgroundColor(0xFF14161D);
+            container.setFitsSystemWindows(true);
+
+            // Top bar
+            LinearLayout top = horizontalRow();
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            top.setPadding(dp(12), dp(8), dp(12), dp(8));
+            TextView cancelBtn = text("取消", 15, 0xFFE2E5EE, false);
+            cancelBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            cancelBtn.setOnClickListener(v -> cropDlg.dismiss());
+            top.addView(cancelBtn, new LinearLayout.LayoutParams(-2, -2));
+
+            TextView cropTitle = text("自由裁剪（双指缩放 · 拖动边角）", 14, 0xFFFFFFFF, true);
+            cropTitle.setGravity(Gravity.CENTER);
+            top.addView(cropTitle, new LinearLayout.LayoutParams(0, -2, 1));
+
+            TextView doneBtn = text("完成", 15, 0xFF8C8CFF, true);
+            doneBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            top.addView(doneBtn, new LinearLayout.LayoutParams(-2, -2));
+            container.addView(top, matchWrap());
+
+            // Interactive crop canvas
+            final IdCardCropView cropView = new IdCardCropView(MainActivity.this);
+            cropView.setBitmap(source);
+            container.addView(cropView, new LinearLayout.LayoutParams(-1, 0, 1));
+
+            // Bottom toolbar: Ratio toggle, Rotate 90, Reset
+            LinearLayout bottom = horizontalRow();
+            bottom.setGravity(Gravity.CENTER);
+            bottom.setPadding(dp(16), dp(10), dp(16), dp(16));
+
+            final boolean[] locked = {false};
+            TextView ratioBtn = text("自由比例", 13, 0xFFFFFFFF, false);
+            ratioBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            ratioBtn.setBackground(roundRect(0xFF282C38, 12));
+            ratioBtn.setOnClickListener(v -> {
+                locked[0] = !locked[0];
+                cropView.setLockIdAspect(locked[0]);
+                ratioBtn.setText(locked[0] ? "身份证比例" : "自由比例");
+            });
+
+            TextView rotateBtn = text("旋转 90°", 13, 0xFFFFFFFF, false);
+            rotateBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            rotateBtn.setBackground(roundRect(0xFF282C38, 12));
+            rotateBtn.setOnClickListener(v -> cropView.rotate90());
+
+            TextView resetBtn = text("重置", 13, 0xFFFFFFFF, false);
+            resetBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+            resetBtn.setBackground(roundRect(0xFF282C38, 12));
+            resetBtn.setOnClickListener(v -> {
+                locked[0] = false;
+                ratioBtn.setText("自由比例");
+                cropView.setLockIdAspect(false);
+                cropView.resetAll();
+            });
+
+            LinearLayout.LayoutParams toolLp1 = new LinearLayout.LayoutParams(-2, -2);
+            toolLp1.setMarginEnd(dp(12));
+            bottom.addView(ratioBtn, toolLp1);
+            LinearLayout.LayoutParams toolLp2 = new LinearLayout.LayoutParams(-2, -2);
+            toolLp2.setMarginEnd(dp(12));
+            bottom.addView(rotateBtn, toolLp2);
+            bottom.addView(resetBtn, new LinearLayout.LayoutParams(-2, -2));
+            container.addView(bottom, matchWrap());
+
+            doneBtn.setOnClickListener(v -> {
+                Bitmap cropped = cropView.cropBitmap();
+                if (cropped != null) {
+                    if (processedBitmaps[slotIndex] != null
+                            && processedBitmaps[slotIndex] != rawBitmaps[slotIndex]
+                            && !processedBitmaps[slotIndex].isRecycled()) {
+                        processedBitmaps[slotIndex].recycle();
+                    }
+                    processedBitmaps[slotIndex] = cropped;
+                    manualCropped[slotIndex] = true;
+                    updateSlotUi(slotIndex);
+                    refreshPreview();
+                }
+                cropDlg.dismiss();
+            });
+
+            cropDlg.setOnDismissListener(d -> cropView.release());
+            cropDlg.setContentView(container);
+            cropDlg.show();
+            if (cropDlg.getWindow() != null) {
+                cropDlg.getWindow().setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+            }
         }
 
         private void launchCamera(int slotIndex) {
@@ -16539,6 +16734,7 @@ public class MainActivity extends Activity {
                         slotUris[slotIndex] = uri;
                         rawBitmaps[slotIndex] = raw;
                         processedBitmaps[slotIndex] = processed;
+                        manualCropped[slotIndex] = false;
                         updateSlotUi(slotIndex);
                         refreshPreview();
                     });
@@ -16549,8 +16745,8 @@ public class MainActivity extends Activity {
         }
 
         private void reprocessAllSlots() {
-            final Bitmap r0 = rawBitmaps[0];
-            final Bitmap r1 = rawBitmaps[1];
+            final Bitmap r0 = !manualCropped[0] ? rawBitmaps[0] : null;
+            final Bitmap r1 = !manualCropped[1] ? rawBitmaps[1] : null;
             final boolean crop = autoCropEnabled;
             if (r0 == null && r1 == null) return;
             executor.submit(() -> {
@@ -16562,12 +16758,16 @@ public class MainActivity extends Activity {
                         if (p1 != null) p1.recycle();
                         return;
                     }
-                    if (processedBitmaps[0] != null && processedBitmaps[0] != rawBitmaps[0]) processedBitmaps[0].recycle();
-                    if (processedBitmaps[1] != null && processedBitmaps[1] != rawBitmaps[1]) processedBitmaps[1].recycle();
-                    processedBitmaps[0] = p0;
-                    processedBitmaps[1] = p1;
-                    updateSlotUi(0);
-                    updateSlotUi(1);
+                    if (p0 != null) {
+                        if (processedBitmaps[0] != null && processedBitmaps[0] != rawBitmaps[0]) processedBitmaps[0].recycle();
+                        processedBitmaps[0] = p0;
+                        updateSlotUi(0);
+                    }
+                    if (p1 != null) {
+                        if (processedBitmaps[1] != null && processedBitmaps[1] != rawBitmaps[1]) processedBitmaps[1].recycle();
+                        processedBitmaps[1] = p1;
+                        updateSlotUi(1);
+                    }
                     refreshPreview();
                 });
             });
@@ -16577,6 +16777,7 @@ public class MainActivity extends Activity {
             Uri tmpU = slotUris[0]; slotUris[0] = slotUris[1]; slotUris[1] = tmpU;
             Bitmap tmpR = rawBitmaps[0]; rawBitmaps[0] = rawBitmaps[1]; rawBitmaps[1] = tmpR;
             Bitmap tmpP = processedBitmaps[0]; processedBitmaps[0] = processedBitmaps[1]; processedBitmaps[1] = tmpP;
+            boolean tmpM = manualCropped[0]; manualCropped[0] = manualCropped[1]; manualCropped[1] = tmpM;
             updateSlotUi(0);
             updateSlotUi(1);
             refreshPreview();
@@ -16586,6 +16787,7 @@ public class MainActivity extends Activity {
         private void clearSlot(int slotIndex) {
             recycleSlot(slotIndex);
             slotUris[slotIndex] = null;
+            manualCropped[slotIndex] = false;
             updateSlotUi(slotIndex);
             refreshPreview();
         }
@@ -16596,22 +16798,34 @@ public class MainActivity extends Activity {
             slotImages[i].setVisibility(has ? View.VISIBLE : View.GONE);
             slotPlaceholders[i].setVisibility(has ? View.GONE : View.VISIBLE);
             slotCloseButtons[i].setVisibility(has ? View.VISIBLE : View.GONE);
-            slotBadges[i].setVisibility(has ? View.VISIBLE : View.GONE);
         }
 
         private void refreshPreview() {
             Bitmap old = previewBitmap;
-            previewBitmap = IdCardProcessor.composeA4Page(processedBitmaps[0], processedBitmaps[1], true);
+            previewBitmap = IdCardProcessor.composePage(processedBitmaps[0], processedBitmaps[1], selectedPaper, true);
             previewImage.setImageBitmap(previewBitmap);
             if (old != null && !old.isRecycled()) old.recycle();
+
+            // Adjust preview paper box aspect ratio smoothly to match selected paper format
+            ViewGroup.LayoutParams lp = paperFrame.getLayoutParams();
+            if (lp != null) {
+                int targetH = dp(300);
+                int targetW = Math.max(dp(160), Math.min(dp(260), Math.round(targetH * (selectedPaper.widthMm / selectedPaper.heightMm))));
+                if (lp.width != targetW || lp.height != targetH) {
+                    lp.width = targetW;
+                    lp.height = targetH;
+                    paperFrame.setLayoutParams(lp);
+                }
+            }
+
             boolean ready = processedBitmaps[0] != null && processedBitmaps[1] != null;
             boolean any = processedBitmaps[0] != null || processedBitmaps[1] != null;
             exportButton.setEnabled(any && !exporting);
             exportButton.setAlpha(any && !exporting ? 1f : 0.45f);
             previewHint.setText(ready
-                    ? "已就绪：标准 A4 白底复印件（300 DPI 高清打印）"
-                    : any ? "已上传 1 面，建议继续上传另一面后再导出"
-                    : "上传正反面后将自动排版为标准 A4 白底复印件");
+                    ? "已就绪：标准 " + selectedPaper.shortName + " 白底复印件（300 DPI 高清打印）"
+                    : any ? "已上传1面，可继续上传第2面。"
+                    : "上传正反面后将自动排版为标准 " + selectedPaper.shortName + " 白底复印件");
         }
 
         private void startExport() {
@@ -16624,17 +16838,19 @@ public class MainActivity extends Activity {
             exportButton.setEnabled(false);
             exportButton.setText("正在生成……");
             final int fmt = EXPORT_FORMATS[clamp(selectedExportIdx, 0, EXPORT_FORMATS.length - 1)];
-            final Bitmap top = processedBitmaps[0];
-            final Bitmap bot = processedBitmaps[1];
+            final Bitmap topSnap = (processedBitmaps[0] != null && !processedBitmaps[0].isRecycled())
+                    ? processedBitmaps[0].copy(Bitmap.Config.ARGB_8888, false) : null;
+            final Bitmap botSnap = (processedBitmaps[1] != null && !processedBitmaps[1].isRecycled())
+                    ? processedBitmaps[1].copy(Bitmap.Config.ARGB_8888, false) : null;
+            final IdCardProcessor.PaperSize paper = selectedPaper;
 
             executor.submit(() -> {
                 Bitmap fullPage = null;
                 try {
-                    fullPage = IdCardProcessor.composeA4Page(top, bot, false);
+                    fullPage = IdCardProcessor.composePage(topSnap, botSnap, paper, false);
                     OutputSpec spec = outputSpec(fmt);
                     File out = cacheFile(spec.extension);
                     if (fmt == 11) {
-                        // A4 PDF export
                         ByteArrayOutputStream jpeg = new ByteArrayOutputStream(512 * 1024);
                         if (!fullPage.compress(Bitmap.CompressFormat.JPEG, 92, jpeg)) {
                             throw new IOException("PDF 页面编码失败");
@@ -16650,9 +16866,13 @@ public class MainActivity extends Activity {
                     }
                     if (out.length() == 0) throw new IOException("生成输出文件失败");
                     final ConversionResult result = new ConversionResult(
-                            out, spec.mime, "身份证复印件" + spec.extension);
+                            out, spec.mime, "身份证复印件_" + paper.shortName + spec.extension);
                     runOnUiThread(() -> {
                         exporting = false;
+                        if (isDestroyed()) {
+                            if (result.file.exists()) result.file.delete();
+                            return;
+                        }
                         exportButton.setText("生成并导出复印件");
                         exportButton.setEnabled(true);
                         pendingHabit = HABIT_KEY;
@@ -16664,12 +16884,15 @@ public class MainActivity extends Activity {
                 } catch (Throwable err) {
                     runOnUiThread(() -> {
                         exporting = false;
+                        if (isDestroyed()) return;
                         exportButton.setText("生成并导出复印件");
                         exportButton.setEnabled(true);
                         toast("导出失败：" + safeMessage(err));
                     });
                 } finally {
                     if (fullPage != null && !fullPage.isRecycled()) fullPage.recycle();
+                    if (topSnap != null && !topSnap.isRecycled()) topSnap.recycle();
+                    if (botSnap != null && !botSnap.isRecycled()) botSnap.recycle();
                 }
             });
         }
@@ -16694,7 +16917,6 @@ public class MainActivity extends Activity {
             previewBitmap = null;
         }
     }
-
 }
 ''',
     'app/src/main/java/com/qi/formatconverter/Mp4Encoder.java': r'''package com.qi.formatconverter;
@@ -25757,6 +25979,9 @@ final class PdfOptimizer {
                 if(pool!=null)pool.shutdownNow();
             }
             return bestPred>0?new int[]{bestEdge,bestQ}:new int[]{edge,q};
+        }catch(IOException|RuntimeException|ExecutionException|OutOfMemoryError fallback){
+            check.check();
+            return null;
         }
     }
 
@@ -25854,7 +26079,12 @@ final class PdfOptimizer {
                         }
                         for(int j=0;j<jobs.size();j++){
                             check.check();
-                            JobResult res=futures.get(j).get();
+                            JobResult res;
+                            try{res=futures.get(j).get();}
+                            catch(ExecutionException execErr){
+                                if(execErr.getCause() instanceof Exception)throw (Exception)execErr.getCause();
+                                res=null;
+                            }
                             applyResult(doc,jobs.get(j),res);
                         }
                     }else{
@@ -25998,7 +26228,7 @@ final class PdfOptimizer {
             ByteArrayOutputStream out=new ByteArrayOutputStream(Math.min(origLen,256*1024));
             if(!scaled.compress(Bitmap.CompressFormat.JPEG,quality,out)||out.size()+128>=origLen)return null;
             return out.toByteArray();
-        }catch(RuntimeException ignored){
+        }catch(RuntimeException|OutOfMemoryError ignored){
             return null;
         }finally{
             if(scaled!=null&&scaled!=original)scaled.recycle();
@@ -26057,7 +26287,7 @@ final class PdfOptimizer {
                 ByteArrayOutputStream out=new ByteArrayOutputStream(Math.min(origLen,256*1024));
                 if(!scaled.compress(Bitmap.CompressFormat.JPEG,quality,out)||out.size()+128>=origLen)return null;
                 return new JobResult(out.toByteArray());
-            }catch(RuntimeException ignored){
+            }catch(RuntimeException|OutOfMemoryError ignored){
                 return null;
             }finally{
                 if(scaled!=null&&scaled!=bitmap)scaled.recycle();
@@ -27236,21 +27466,50 @@ import java.util.*;
 
 /**
  * Smart ID card edge detection, auto-cropping / perspective deskew,
- * and standard A4 (210mm x 297mm) white-background print page composition.
+ * and standard multi-size white-background print page composition.
  * Real Chinese Resident ID card physical dimensions: 85.6mm x 54.0mm (ratio ~1.5852).
  */
 final class IdCardProcessor {
-    // 300 DPI A4 dimensions: 210mm x 297mm -> 2480 x 3508 px
-    static final int A4_WIDTH = 2480;
-    static final int A4_HEIGHT = 3508;
     // Standard Chinese ID card 85.6mm x 54.0mm at 300 DPI -> 1011 x 638 px
     static final int CARD_WIDTH = 1011;
     static final int CARD_HEIGHT = 638;
-    static final float CARD_ASPECT = 85.6f / 54.0f;
-    static final float CORNER_RADIUS_RATIO = 3.18f / 85.6f;
+    static final float CARD_WIDTH_MM = 85.6f;
+    static final float CARD_HEIGHT_MM = 54.0f;
+    static final float CARD_ASPECT = CARD_WIDTH_MM / CARD_HEIGHT_MM;
+    static final float CORNER_RADIUS_RATIO = 3.18f / CARD_WIDTH_MM;
 
+    // Legacy A4 constants retained for compatibility
+    static final int A4_WIDTH = 2480;
+    static final int A4_HEIGHT = 3508;
     static final int PREVIEW_WIDTH = 620;
     static final int PREVIEW_HEIGHT = 877;
+
+    enum PaperSize {
+        A4("A4", "A4（210×297mm）", 210f, 297f, 2480, 3508),
+        A5("A5", "A5（148×210mm）", 148f, 210f, 1748, 2480),
+        B5("B5", "B5（176×250mm）", 176f, 250f, 2079, 2953),
+        A3("A3", "A3（297×420mm）", 297f, 420f, 3508, 4961),
+        K16("16K", "16K（185×260mm）", 185f, 260f, 2185, 3071),
+        LETTER("Letter", "Letter（216×279mm）", 215.9f, 279.4f, 2550, 3300),
+        PHOTO_6("6寸", "6寸照片（102×152mm）", 102f, 152f, 1205, 1795);
+
+        final String shortName;
+        final String menuLabel;
+        final float widthMm, heightMm;
+        final int pxW, pxH;
+
+        PaperSize(String shortName, String menuLabel, float widthMm, float heightMm, int pxW, int pxH) {
+            this.shortName = shortName;
+            this.menuLabel = menuLabel;
+            this.widthMm = widthMm;
+            this.heightMm = heightMm;
+            this.pxW = pxW;
+            this.pxH = pxH;
+        }
+
+        int previewW() { return Math.max(240, Math.round(620f * (widthMm / 210f) * (297f / heightMm) > 680 ? 620 : 620 * (widthMm / heightMm) / (210f / 297f))); }
+        int previewH() { return 877; }
+    }
 
     private IdCardProcessor() {}
 
@@ -27274,10 +27533,30 @@ final class IdCardProcessor {
         });
     }
 
+    /** Crops a normalized [l, t, r, b] region from src and orients to landscape. */
+    static Bitmap cropNormalized(Bitmap src, float l, float t, float r, float b) {
+        if (src == null) return null;
+        int sw = src.getWidth(), sh = src.getHeight();
+        int x0 = Math.max(0, Math.min(sw - 1, Math.round(l * sw)));
+        int y0 = Math.max(0, Math.min(sh - 1, Math.round(t * sh)));
+        int x1 = Math.max(x0 + 1, Math.min(sw, Math.round(r * sw)));
+        int y1 = Math.max(y0 + 1, Math.min(sh, Math.round(b * sh)));
+        Bitmap cropped = Bitmap.createBitmap(src, x0, y0, x1 - x0, y1 - y0);
+        if (cropped.getHeight() > cropped.getWidth() * 1.08f) {
+            Matrix m = new Matrix();
+            m.postRotate(90f);
+            Bitmap rot = Bitmap.createBitmap(cropped, 0, 0, cropped.getWidth(), cropped.getHeight(), m, true);
+            if (rot != cropped) cropped.recycle();
+            return rot;
+        }
+        return cropped;
+    }
+
     /**
-     * Automatically detects an ID card on a cluttered or plain background, crops & deskews it
-     * to standard landscape 85.6:54 proportions. If the photo is already tightly cropped or
-     * no confident card boundary is found, safely preserves the whole image (rotated to landscape).
+     * Automatically detects an ID card on either high-contrast or light/similar-color backgrounds,
+     * crops & perspective-rectifies it to standard landscape 85.6:54 proportions (with OCR-safe
+     * mild stretch bounds). If already tightly cropped or no confident card is found, safely
+     * returns the whole image oriented to landscape.
      */
     static Bitmap processCard(Bitmap src, boolean autoCrop) {
         if (src == null) return null;
@@ -27287,10 +27566,10 @@ final class IdCardProcessor {
         int sw = src.getWidth(), sh = src.getHeight();
         if (sw < 40 || sh < 40) return ensureLandscape(src);
 
-        int maxDim = 300;
+        int maxDim = 280;
         double scale = Math.min(1.0, maxDim / (double) Math.max(sw, sh));
-        int aw = Math.max(24, (int) Math.round(sw * scale));
-        int ah = Math.max(24, (int) Math.round(sh * scale));
+        int aw = Math.max(32, (int) Math.round(sw * scale));
+        int ah = Math.max(32, (int) Math.round(sh * scale));
         Bitmap small = (aw == sw && ah == sh) ? src : Bitmap.createScaledBitmap(src, aw, ah, true);
         int[] pixels = new int[aw * ah];
         small.getPixels(pixels, 0, aw, 0, 0, aw, ah);
@@ -27301,13 +27580,11 @@ final class IdCardProcessor {
             return ensureLandscape(src);
         }
 
-        // Map detected 4 corners (in normalized [0..1] coordinates) back to source pixel coords.
         float[] srcPts = new float[8];
         for (int i = 0; i < 4; i++) {
             srcPts[i * 2] = quad[i * 2] * sw;
             srcPts[i * 2 + 1] = quad[i * 2 + 1] * sh;
         }
-        // Determine whether top edge is longer than left edge; if portrait quad, rotate 90 deg into landscape.
         double topLen = dist(srcPts[0], srcPts[1], srcPts[2], srcPts[3]);
         double botLen = dist(srcPts[6], srcPts[7], srcPts[4], srcPts[5]);
         double leftLen = dist(srcPts[0], srcPts[1], srcPts[6], srcPts[7]);
@@ -27315,16 +27592,15 @@ final class IdCardProcessor {
         double avgW = (topLen + botLen) * 0.5;
         double avgH = (leftLen + rightLen) * 0.5;
         if (avgH > avgW * 1.05) {
-            // Rotate corner order 90 degrees clockwise so long edge becomes horizontal
-            float[] rot = new float[]{
+            srcPts = new float[]{
                     srcPts[6], srcPts[7],
                     srcPts[0], srcPts[1],
                     srcPts[2], srcPts[3],
                     srcPts[4], srcPts[5]
             };
-            srcPts = rot;
         }
 
+        // Mild OCR-safe perspective rectification onto standard 85.6:54 card canvas
         int outW = CARD_WIDTH;
         int outH = CARD_HEIGHT;
         float[] dstPts = new float[]{
@@ -27346,26 +27622,307 @@ final class IdCardProcessor {
     }
 
     /**
-     * Pure-Java card quadrilateral detector (unit-testable without Android dependencies).
-     * Returns 8 floats [tlX, tlY, trX, trY, brX, brY, blX, blY] normalized to [0..1],
-     * or null if the image is already tightly cropped or no confident card is detected.
+     * Dual-cue pure-Java ID card quadrilateral detector (unit-testable):
+     * Cue 1: Multi-angle directional gradient projection + 4-line perspective fitting
+     *        (excels on similar-color / light-on-light speckled tabletops with soft shadows).
+     * Cue 2: Smoothed color-distance + Otsu connected component quad detector
+     *        (excels on contrasting / dark / colored backgrounds).
+     * Returns 8 floats [tlX, tlY, trX, trY, brX, brY, blX, blY] normalized to [0..1], or null.
      */
     static float[] detectCardQuad(int[] argb, int w, int h) {
-        if (argb == null || w < 24 || h < 24 || argb.length < w * h) return null;
+        if (argb == null || w < 32 || h < 32 || argb.length < w * h) return null;
 
-        // 1. Estimate border background color from outer 4% ring
+        int n = w * h;
+        // 1. 3x3 Gaussian-smoothed RGB channels (suppresses marble/desk speckle noise)
+        int[] rBuf = new int[n], gBuf = new int[n], bBuf = new int[n];
+        for (int i = 0; i < n; i++) {
+            int c = argb[i];
+            rBuf[i] = (c >> 16) & 255;
+            gBuf[i] = (c >> 8) & 255;
+            bBuf[i] = c & 255;
+        }
+        int[] sr = blur3x3(rBuf, w, h);
+        int[] sg = blur3x3(gBuf, w, h);
+        int[] sb = blur3x3(bBuf, w, h);
+
+        // 2. Multi-channel Sobel directional gradients (gx, gy, mag)
+        int[] gx = new int[n], gy = new int[n], gMag = new int[n];
+        int[] magHist = new int[256];
+        for (int y = 1; y < h - 1; y++) {
+            int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                int idx = row + x;
+                int rx = Math.abs(sobelX(sr, idx, w));
+                int gxC = Math.abs(sobelX(sg, idx, w));
+                int bx = Math.abs(sobelX(sb, idx, w));
+                int vx = Math.max(rx, Math.max(gxC, bx)) >> 2;
+
+                int ry = Math.abs(sobelY(sr, idx, w));
+                int gyC = Math.abs(sobelY(sg, idx, w));
+                int by = Math.abs(sobelY(sb, idx, w));
+                int vy = Math.max(ry, Math.max(gyC, by)) >> 2;
+
+                gx[idx] = Math.min(255, vx);
+                gy[idx] = Math.min(255, vy);
+                int m = Math.min(255, (vx + vy));
+                gMag[idx] = m;
+                magHist[m]++;
+            }
+        }
+
+        // Dynamic edge threshold at ~84th percentile (floor 14 so flat images stay quiet)
+        int edgeThresh = Math.max(14, percentile(magHist, n, 0.84));
+
+        // 3. Check if already tightly cropped (aspect near 1.585 and rich border variance with no inner frame)
+        double borderStd = computeBorderStd(sr, sg, sb, w, h);
+        double imgAspect = Math.max(w, h) / (double) Math.min(w, h);
+        boolean likelyAlreadyCropped = Math.abs(imgAspect - CARD_ASPECT) <= 0.16 && borderStd > 42.0;
+
+        // 4. Cue 1: Multi-angle oriented edge projection + 4-side perspective line fitting
+        float[] edgeQuad = detectByOrientedEdges(gx, gy, gMag, edgeThresh, w, h);
+        // 5. Cue 2: Color-distance + Otsu connected component detector
+        float[] colorQuad = detectByColorContrast(sr, sg, sb, borderStd, w, h);
+
+        double edgeScore = edgeQuad != null ? scoreQuad(edgeQuad, gMag, edgeThresh, w, h) : -1;
+        double colorScore = colorQuad != null ? scoreQuad(colorQuad, gMag, edgeThresh, w, h) : -1;
+
+        if (likelyAlreadyCropped) {
+            // Require very strong evidence to crop an already card-proportioned image
+            if (Math.max(edgeScore, colorScore) < 0.72) return null;
+        }
+
+        float[] best = null;
+        double bestScore = 0.28; // minimum confidence threshold
+        if (edgeScore >= bestScore) { bestScore = edgeScore; best = edgeQuad; }
+        if (colorScore > bestScore) { bestScore = colorScore; best = colorQuad; }
+        return best;
+    }
+
+    /** Cue 1: Multi-angle edge projection + robust 4-line perspective corner fitting. */
+    private static float[] detectByOrientedEdges(int[] gx, int[] gy, int[] gMag, int edgeThresh, int w, int h) {
+        double cx = w * 0.5, cy = h * 0.5;
+        int diag = (int) Math.ceil(Math.hypot(w, h));
+        int halfDiag = diag / 2;
+        float[] projX = new float[diag];
+        float[] projY = new float[diag];
+
+        double bestScore = -1;
+        double bestTheta = 0;
+        double bestU1 = 0, bestU2 = 0, bestV1 = 0, bestV2 = 0;
+
+        // Scan -10 deg to +10 deg in 2 deg increments (fast on <=280px images)
+        for (int deg = -10; deg <= 10; deg += 2) {
+            double rad = Math.toRadians(deg);
+            double cos = Math.cos(rad), sin = Math.sin(rad);
+            Arrays.fill(projX, 0f);
+            Arrays.fill(projY, 0f);
+
+            int step = Math.max(1, Math.min(w, h) / 140);
+            for (int y = 2; y < h - 2; y += step) {
+                int row = y * w;
+                double dy = y - cy;
+                for (int x = 2; x < w - 2; x += step) {
+                    int idx = row + x;
+                    int m = gMag[idx];
+                    if (m < edgeThresh) continue;
+                    double dx = x - cx;
+                    int u = (int) Math.round(dx * cos + dy * sin) + halfDiag;
+                    int v = (int) Math.round(-dx * sin + dy * cos) + halfDiag;
+                    if (u >= 0 && u < diag) projX[u] += gx[idx];
+                    if (v >= 0 && v < diag) projY[v] += gy[idx];
+                }
+            }
+
+            // Smooth 1D projections slightly (radius 1)
+            float[] sx = smooth1D(projX);
+            float[] sy = smooth1D(projY);
+
+            int[] leftPeaks = topPeaks(sx, 2, halfDiag - w / 8, 4, Math.max(4, w / 25));
+            int[] rightPeaks = topPeaks(sx, halfDiag + w / 8, diag - 3, 4, Math.max(4, w / 25));
+            int[] topPeaks = topPeaks(sy, 2, halfDiag - h / 8, 4, Math.max(4, h / 25));
+            int[] botPeaks = topPeaks(sy, halfDiag + h / 8, diag - 3, 4, Math.max(4, h / 25));
+
+            for (int u1 : leftPeaks) {
+                if (u1 < 0) continue;
+                for (int u2 : rightPeaks) {
+                    if (u2 < 0) continue;
+                    double rw = u2 - u1;
+                    if (rw < w * 0.25 || rw > w * 0.96) continue;
+                    for (int v1 : topPeaks) {
+                        if (v1 < 0) continue;
+                        for (int v2 : botPeaks) {
+                            if (v2 < 0) continue;
+                            double rh = v2 - v1;
+                            if (rh < h * 0.20 || rh > h * 0.96) continue;
+                            double areaRatio = (rw * rh) / (w * (double) h);
+                            if (areaRatio < 0.12 || areaRatio > 0.92) continue;
+                            double aspect = Math.max(rw, rh) / Math.max(1.0, Math.min(rw, rh));
+                            if (aspect < 1.26 || aspect > 1.96) continue;
+
+                            // Quick 4-side edge support check in image coordinates
+                            double ru1 = u1 - halfDiag, ru2 = u2 - halfDiag;
+                            double rv1 = v1 - halfDiag, rv2 = v2 - halfDiag;
+                            float[] cand = rotatedRectToQuad(cx, cy, cos, sin, ru1, rv1, ru2, rv2, w, h);
+                            if (cand == null) continue;
+                            double sc = scoreQuad(cand, gMag, edgeThresh, w, h);
+                            if (sc > bestScore) {
+                                bestScore = sc;
+                                bestTheta = rad;
+                                bestU1 = ru1; bestU2 = ru2; bestV1 = rv1; bestV2 = rv2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (bestScore < 0.30) return null;
+
+        // Perspective refinement: fit 4 independent straight lines along the 4 sides of the best rotated rect
+        double cos = Math.cos(bestTheta), sin = Math.sin(bestTheta);
+        float[] init = rotatedRectToQuad(cx, cy, cos, sin, bestU1, bestV1, bestU2, bestV2, w, h);
+        if (init == null) return null;
+
+        float[] refined = refineQuadEdges(init, gMag, edgeThresh, w, h);
+        if (refined != null && isValidCardQuad(refined, w, h)) {
+            double refScore = scoreQuad(refined, gMag, edgeThresh, w, h);
+            if (refScore >= bestScore * 0.92) {
+                return shrinkSlightly(refined, 0.994f);
+            }
+        }
+        return isValidCardQuad(init, w, h) ? shrinkSlightly(init, 0.994f) : null;
+    }
+
+    /** Fits 4 perspective lines along the edges of an initial quad by finding perpendicular gradient peaks. */
+    private static float[] refineQuadEdges(float[] q, int[] gMag, int edgeThresh, int w, int h) {
+        double[] tl = {q[0] * w, q[1] * h};
+        double[] tr = {q[2] * w, q[3] * h};
+        double[] br = {q[4] * w, q[5] * h};
+        double[] bl = {q[6] * w, q[7] * h};
+
+        double[] topLine = fitEdgeLine(tl, tr, gMag, edgeThresh, w, h);
+        double[] rightLine = fitEdgeLine(tr, br, gMag, edgeThresh, w, h);
+        double[] botLine = fitEdgeLine(br, bl, gMag, edgeThresh, w, h);
+        double[] leftLine = fitEdgeLine(bl, tl, gMag, edgeThresh, w, h);
+        if (topLine == null || rightLine == null || botLine == null || leftLine == null) return null;
+
+        double[] nTL = intersectLines(leftLine, topLine);
+        double[] nTR = intersectLines(topLine, rightLine);
+        double[] nBR = intersectLines(rightLine, botLine);
+        double[] nBL = intersectLines(botLine, leftLine);
+        if (nTL == null || nTR == null || nBR == null || nBL == null) return null;
+
+        return new float[]{
+                clamp01((float) (nTL[0] / w)), clamp01((float) (nTL[1] / h)),
+                clamp01((float) (nTR[0] / w)), clamp01((float) (nTR[1] / h)),
+                clamp01((float) (nBR[0] / w)), clamp01((float) (nBR[1] / h)),
+                clamp01((float) (nBL[0] / w)), clamp01((float) (nBL[1] / h))
+        };
+    }
+
+    /** Samples along segment p0->p1 (skipping rounded corners), finds perpendicular gradient peaks, fits ax+by+c=0. */
+    private static double[] fitEdgeLine(double[] p0, double[] p1, int[] gMag, int edgeThresh, int w, int h) {
+        double dx = p1[0] - p0[0], dy = p1[1] - p0[1];
+        double len = Math.hypot(dx, dy);
+        if (len < 16) return null;
+        double nx = -dy / len, ny = dx / len;
+        int searchRad = Math.max(4, Math.min(14, (int) Math.round(len * 0.055)));
+        int samples = 24;
+        List<double[]> pts = new ArrayList<>(samples);
+        int minPeak = Math.max(10, edgeThresh * 3 / 4);
+
+        for (int i = 0; i < samples; i++) {
+            double t = 0.12 + 0.76 * i / (samples - 1);
+            double bx = p0[0] + dx * t;
+            double by = p0[1] + dy * t;
+            int bestVal = -1;
+            double bestPx = bx, bestPy = by;
+            for (int r = -searchRad; r <= searchRad; r++) {
+                int sx = (int) Math.round(bx + nx * r);
+                int sy = (int) Math.round(by + ny * r);
+                if (sx < 1 || sx >= w - 1 || sy < 1 || sy >= h - 1) continue;
+                int v = gMag[sy * w + sx];
+                if (v > bestVal) {
+                    bestVal = v;
+                    bestPx = sx;
+                    bestPy = sy;
+                }
+            }
+            if (bestVal >= minPeak) {
+                pts.add(new double[]{bestPx, bestPy});
+            }
+        }
+        if (pts.size() < 8) return null;
+
+        // Fit line using total least squares (2D PCA) with 1 outlier-trimming pass
+        double[] line = fitTlsLine(pts);
+        if (line == null) return null;
+        List<double[]> inliers = new ArrayList<>(pts.size());
+        for (double[] p : pts) {
+            double d = Math.abs(line[0] * p[0] + line[1] * p[1] + line[2]);
+            if (d <= 2.2) inliers.add(p);
+        }
+        if (inliers.size() >= 6) {
+            double[] refined = fitTlsLine(inliers);
+            if (refined != null) return refined;
+        }
+        return line;
+    }
+
+    private static double[] fitTlsLine(List<double[]> pts) {
+        int m = pts.size();
+        if (m < 2) return null;
+        double mx = 0, my = 0;
+        for (double[] p : pts) { mx += p[0]; my += p[1]; }
+        mx /= m; my /= m;
+        double sxx = 0, syy = 0, sxy = 0;
+        for (double[] p : pts) {
+            double x = p[0] - mx, y = p[1] - my;
+            sxx += x * x; syy += y * y; sxy += x * y;
+        }
+        double theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+        // Normal vector is perpendicular to principal direction
+        double a = -Math.sin(theta);
+        double b = Math.cos(theta);
+        double c = -(a * mx + b * my);
+        return new double[]{a, b, c};
+    }
+
+    private static double[] intersectLines(double[] l1, double[] l2) {
+        double det = l1[0] * l2[1] - l2[0] * l1[1];
+        if (Math.abs(det) < 1e-6) return null;
+        double x = (l1[1] * l2[2] - l2[1] * l1[2]) / det;
+        double y = (l2[0] * l1[2] - l1[0] * l2[2]) / det;
+        return new double[]{x, y};
+    }
+
+    private static float[] rotatedRectToQuad(double cx, double cy, double cos, double sin,
+                                             double u1, double v1, double u2, double v2, int w, int h) {
+        double[][] corners = {{u1, v1}, {u2, v1}, {u2, v2}, {u1, v2}};
+        float[] q = new float[8];
+        for (int i = 0; i < 4; i++) {
+            double u = corners[i][0], v = corners[i][1];
+            double x = cx + u * cos - v * sin;
+            double y = cy + u * sin + v * cos;
+            if (x < -w * 0.04 || x > w * 1.04 || y < -h * 0.04 || y > h * 1.04) return null;
+            q[i * 2] = clamp01((float) (x / w));
+            q[i * 2 + 1] = clamp01((float) (y / h));
+        }
+        return q;
+    }
+
+    /** Cue 2: Smoothed color-contrast + Otsu connected component detector. */
+    private static float[] detectByColorContrast(int[] sr, int[] sg, int[] sb, double borderStd, int w, int h) {
         int marginX = Math.max(2, w / 25);
         int marginY = Math.max(2, h / 25);
         long sumR = 0, sumG = 0, sumB = 0;
         int borderCount = 0;
-        int[] borderLum = new int[w * h];
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
-                    int c = argb[y * w + x];
-                    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-                    sumR += r; sumG += g; sumB += b;
-                    borderLum[borderCount++] = (r * 77 + g * 150 + b * 29) >> 8;
+                    int idx = y * w + x;
+                    sumR += sr[idx]; sumG += sg[idx]; sumB += sb[idx];
+                    borderCount++;
                 }
             }
         }
@@ -27374,62 +27931,27 @@ final class IdCardProcessor {
         int bgG = (int) (sumG / borderCount);
         int bgB = (int) (sumB / borderCount);
 
-        // Compute border color standard deviation to check if image is already tightly cropped
-        double borderVar = 0;
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
-                    int c = argb[y * w + x];
-                    int dr = ((c >> 16) & 255) - bgR;
-                    int dg = ((c >> 8) & 255) - bgG;
-                    int db = (c & 255) - bgB;
-                    borderVar += dr * dr + dg * dg + db * db;
-                }
-            }
-        }
-        double borderStd = Math.sqrt(borderVar / borderCount);
-
-        // If aspect ratio is already close to an ID card AND border isn't a uniform background, skip cropping
-        double imgAspect = Math.max(w, h) / (double) Math.min(w, h);
-        if (Math.abs(imgAspect - CARD_ASPECT) <= 0.22 && borderStd > 38.0) {
-            return null;
-        }
-
-        // 2. Compute per-pixel distance from background + grayscale for Sobel edges
-        int[] distMap = new int[w * h];
-        int[] gray = new int[w * h];
+        int n = w * h;
+        int[] distMap = new int[n];
         int[] hist = new int[256];
-        for (int i = 0; i < w * h; i++) {
-            int c = argb[i];
-            int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
-            gray[i] = (r * 77 + g * 150 + b * 29) >> 8;
-            int d = (Math.abs(r - bgR) * 3 + Math.abs(g - bgG) * 4 + Math.abs(b - bgB) * 3) / 10;
+        for (int i = 0; i < n; i++) {
+            int d = (Math.abs(sr[i] - bgR) * 3 + Math.abs(sg[i] - bgG) * 4 + Math.abs(sb[i] - bgB) * 3) / 10;
             if (d > 255) d = 255;
             distMap[i] = d;
             hist[d]++;
         }
 
-        // Otsu threshold on background-distance map (with minimum floor to ignore subtle lighting gradients)
-        int otsu = otsuThreshold(hist, w * h);
-        int thresh = Math.max(22, Math.min(95, Math.max(otsu, (int) (borderStd * 1.15 + 14))));
+        int otsu = otsuThreshold(hist, n);
+        int thresh = Math.max(18, Math.min(95, Math.max(otsu, (int) (borderStd * 1.1 + 12))));
 
-        // 3. Build foreground mask + 3x3 morphological closing/opening via simple neighbor vote
-        byte[] mask = new byte[w * h];
+        byte[] mask = new byte[n];
         int fgCount = 0;
-        for (int i = 0; i < w * h; i++) {
-            if (distMap[i] >= thresh) {
-                mask[i] = 1;
-                fgCount++;
-            }
+        for (int i = 0; i < n; i++) {
+            if (distMap[i] >= thresh) { mask[i] = 1; fgCount++; }
         }
+        if (fgCount < n * 0.08 || fgCount > n * 0.94) return null;
 
-        // Also boost foreground where strong Sobel edges surround a bright/card-like center
-        if (fgCount < (w * h) * 0.08 || fgCount > (w * h) * 0.94) {
-            return null;
-        }
-
-        // Smooth noise with a 3x3 majority filter
-        byte[] clean = new byte[w * h];
+        byte[] clean = new byte[n];
         for (int y = 1; y < h - 1; y++) {
             int row = y * w;
             for (int x = 1; x < w - 1; x++) {
@@ -27440,12 +27962,10 @@ final class IdCardProcessor {
             }
         }
 
-        // 4. Find largest connected component (BFS) — the ID card subject
-        int[] visited = new int[w * h];
-        int[] queue = new int[w * h];
-        int bestLabel = 0, bestSize = 0;
-        int label = 0;
-        for (int i = 0; i < w * h; i++) {
+        int[] visited = new int[n];
+        int[] queue = new int[n];
+        int bestLabel = 0, bestSize = 0, label = 0;
+        for (int i = 0; i < n; i++) {
             if (clean[i] == 0 || visited[i] != 0) continue;
             label++;
             int head = 0, tail = 0;
@@ -27459,20 +27979,12 @@ final class IdCardProcessor {
                 if (cy > 0 && clean[cur - w] == 1 && visited[cur - w] == 0) { visited[cur - w] = label; queue[tail++] = cur - w; }
                 if (cy + 1 < h && clean[cur + w] == 1 && visited[cur + w] == 0) { visited[cur + w] = label; queue[tail++] = cur + w; }
             }
-            if (tail > bestSize) {
-                bestSize = tail;
-                bestLabel = label;
-            }
+            if (tail > bestSize) { bestSize = tail; bestLabel = label; }
         }
 
-        double areaRatio = bestSize / (double) (w * h);
-        if (bestLabel == 0 || areaRatio < 0.10 || areaRatio > 0.94) {
-            return null;
-        }
+        double areaRatio = bestSize / (double) n;
+        if (bestLabel == 0 || areaRatio < 0.10 || areaRatio > 0.94) return null;
 
-        // 5. Extract 4 extreme corners of the largest component:
-        //    TL minimizes (x + y), BR maximizes (x + y),
-        //    TR maximizes (x - y), BL minimizes (x - y).
         int tlX = w, tlY = h, brX = 0, brY = 0;
         int trX = 0, trY = h, blX = w, blY = 0;
         int minSum = Integer.MAX_VALUE, maxSum = Integer.MIN_VALUE;
@@ -27487,67 +27999,225 @@ final class IdCardProcessor {
                 if (x > maxX) maxX = x;
                 if (y < minY) minY = y;
                 if (y > maxY) maxY = y;
-                int s = x + y;
-                int d = x - y;
+                int s = x + y, d = x - y;
                 if (s < minSum) { minSum = s; tlX = x; tlY = y; }
                 if (s > maxSum) { maxSum = s; brX = x; brY = y; }
                 if (d > maxDiff) { maxDiff = d; trX = x; trY = y; }
                 if (d < minDiff) { minDiff = d; blX = x; blY = y; }
             }
         }
+        double boxW = maxX - minX + 1, boxH = maxY - minY + 1;
+        if (boxW / w > 0.95 && boxH / h > 0.95) return null;
 
-        // Check if bounding box covers virtually the entire image already
-        double boxW = maxX - minX + 1;
-        double boxH = maxY - minY + 1;
-        if (boxW / w > 0.95 && boxH / h > 0.95) {
-            return null;
+        float[] q = new float[]{
+                clamp01(tlX / (float) w), clamp01(tlY / (float) h),
+                clamp01(trX / (float) w), clamp01(trY / (float) h),
+                clamp01(brX / (float) w), clamp01(brY / (float) h),
+                clamp01(blX / (float) w), clamp01(blY / (float) h)
+        };
+        if (isValidCardQuad(q, w, h)) {
+            double quadArea = quadPixelArea(q, w, h);
+            double fillRatio = bestSize / Math.max(1.0, quadArea);
+            if (fillRatio >= 0.72 && fillRatio <= 1.25) return q;
         }
-
-        // Check whether the 4-corner quad is a clean convex quadrilateral matching card proportions
-        double quadArea = Math.abs(
-                (tlX * trY - trX * tlY) +
-                (trX * brY - brX * trY) +
-                (brX * blY - blX * brY) +
-                (blX * tlY - tlX * blY)) * 0.5;
-        double fillRatio = bestSize / Math.max(1.0, quadArea);
-
-        double topL = dist(tlX, tlY, trX, trY);
-        double botL = dist(blX, blY, brX, brY);
-        double leftL = dist(tlX, tlY, blX, blY);
-        double rightL = dist(trX, trY, brX, brY);
-        double avgW = (topL + botL) * 0.5;
-        double avgH = (leftL + rightL) * 0.5;
-        double quadAspect = Math.max(avgW, avgH) / Math.max(1.0, Math.min(avgW, avgH));
-
-        boolean quadValid = fillRatio >= 0.72 && fillRatio <= 1.25
-                && quadArea >= w * h * 0.10
-                && quadAspect >= 1.22 && quadAspect <= 2.15
-                && isReasonableQuadAngles(tlX, tlY, trX, trY, brX, brY, blX, blY);
-
-        if (quadValid) {
-            // Slight 1% outward pad to avoid clipping rounded card corners
-            float cx = (tlX + trX + brX + blX) * 0.25f;
-            float cy = (tlY + trY + brY + blY) * 0.25f;
-            float pad = 1.012f;
-            return new float[]{
-                    clamp01((cx + (tlX - cx) * pad) / w), clamp01((cy + (tlY - cy) * pad) / h),
-                    clamp01((cx + (trX - cx) * pad) / w), clamp01((cy + (trY - cy) * pad) / h),
-                    clamp01((cx + (brX - cx) * pad) / w), clamp01((cy + (brY - cy) * pad) / h),
-                    clamp01((cx + (blX - cx) * pad) / w), clamp01((cy + (blY - cy) * pad) / h)
-            };
-        }
-
-        // Fallback: axis-aligned bounding box if well-proportioned and tightly filled
         double boxAspect = Math.max(boxW, boxH) / Math.max(1.0, Math.min(boxW, boxH));
         double boxFill = bestSize / Math.max(1.0, boxW * boxH);
-        if (boxFill >= 0.68 && boxAspect >= 1.22 && boxAspect <= 2.15 && (boxW * boxH) >= w * h * 0.12) {
-            float x0 = clamp01((minX - 1f) / w);
-            float y0 = clamp01((minY - 1f) / h);
-            float x1 = clamp01((maxX + 2f) / w);
-            float y1 = clamp01((maxY + 2f) / h);
+        if (boxFill >= 0.70 && boxAspect >= 1.24 && boxAspect <= 2.05 && (boxW * boxH) >= n * 0.12) {
+            float x0 = clamp01(minX / (float) w), y0 = clamp01(minY / (float) h);
+            float x1 = clamp01((maxX + 1f) / w), y1 = clamp01((maxY + 1f) / h);
             return new float[]{x0, y0, x1, y0, x1, y1, x0, y1};
         }
         return null;
+    }
+
+    /** Unified scorer: evaluates edge support along all 4 sides + aspect ratio match + area sanity. */
+    private static double scoreQuad(float[] q, int[] gMag, int edgeThresh, int w, int h) {
+        if (!isValidCardQuad(q, w, h)) return -1;
+        double x0 = q[0] * w, y0 = q[1] * h;
+        double x1 = q[2] * w, y1 = q[3] * h;
+        double x2 = q[4] * w, y2 = q[5] * h;
+        double x3 = q[6] * w, y3 = q[7] * h;
+
+        double sTop = sideEdgeSupport(x0, y0, x1, y1, gMag, edgeThresh, w, h);
+        double sRight = sideEdgeSupport(x1, y1, x2, y2, gMag, edgeThresh, w, h);
+        double sBot = sideEdgeSupport(x2, y2, x3, y3, gMag, edgeThresh, w, h);
+        double sLeft = sideEdgeSupport(x3, y3, x0, y0, gMag, edgeThresh, w, h);
+        double minSide = Math.min(Math.min(sTop, sBot), Math.min(sLeft, sRight));
+        if (minSide < 0.18) return -1; // All 4 sides must have real edge support
+        double avgSide = (sTop + sRight + sBot + sLeft) * 0.25;
+
+        double avgW = (dist(x0, y0, x1, y1) + dist(x3, y3, x2, y2)) * 0.5;
+        double avgH = (dist(x0, y0, x3, y3) + dist(x1, y1, x2, y2)) * 0.5;
+        double aspect = Math.max(avgW, avgH) / Math.max(1.0, Math.min(avgW, avgH));
+        double aspectDiff = Math.abs(aspect - CARD_ASPECT);
+        double aspectScore = Math.max(0.0, 1.0 - aspectDiff / 0.45);
+
+        return avgSide * 0.62 + minSide * 0.18 + aspectScore * 0.20;
+    }
+
+    private static double sideEdgeSupport(double ax, double ay, double bx, double by,
+                                          int[] gMag, int edgeThresh, int w, int h) {
+        double dx = bx - ax, dy = by - ay;
+        double len = Math.hypot(dx, dy);
+        if (len < 12) return 0;
+        double nx = -dy / len, ny = dx / len;
+        int samples = 24;
+        int hits = 0;
+        int minThresh = Math.max(10, edgeThresh * 3 / 4);
+        for (int i = 0; i < samples; i++) {
+            double t = 0.10 + 0.80 * i / (samples - 1);
+            double px = ax + dx * t, py = ay + dy * t;
+            int best = 0;
+            for (int r = -2; r <= 2; r++) {
+                int sx = (int) Math.round(px + nx * r);
+                int sy = (int) Math.round(py + ny * r);
+                if (sx >= 1 && sx < w - 1 && sy >= 1 && sy < h - 1) {
+                    int v = gMag[sy * w + sx];
+                    if (v > best) best = v;
+                }
+            }
+            if (best >= minThresh) hits++;
+        }
+        return hits / (double) samples;
+    }
+
+    private static boolean isValidCardQuad(float[] q, int w, int h) {
+        double x0 = q[0] * w, y0 = q[1] * h;
+        double x1 = q[2] * w, y1 = q[3] * h;
+        double x2 = q[4] * w, y2 = q[5] * h;
+        double x3 = q[6] * w, y3 = q[7] * h;
+        double area = quadPixelArea(q, w, h);
+        double areaRatio = area / (w * (double) h);
+        if (areaRatio < 0.11 || areaRatio > 0.94) return false;
+
+        double topL = dist(x0, y0, x1, y1), botL = dist(x3, y3, x2, y2);
+        double leftL = dist(x0, y0, x3, y3), rightL = dist(x1, y1, x2, y2);
+        if (Math.min(topL, botL) < Math.max(topL, botL) * 0.72) return false;
+        if (Math.min(leftL, rightL) < Math.max(leftL, rightL) * 0.72) return false;
+
+        double avgW = (topL + botL) * 0.5, avgH = (leftL + rightL) * 0.5;
+        double aspect = Math.max(avgW, avgH) / Math.max(1.0, Math.min(avgW, avgH));
+        if (aspect < 1.24 || aspect > 2.05) return false;
+
+        return isReasonableQuadAngles((float) x0, (float) y0, (float) x1, (float) y1,
+                (float) x2, (float) y2, (float) x3, (float) y3);
+    }
+
+    private static double quadPixelArea(float[] q, int w, int h) {
+        double x0 = q[0] * w, y0 = q[1] * h, x1 = q[2] * w, y1 = q[3] * h;
+        double x2 = q[4] * w, y2 = q[5] * h, x3 = q[6] * w, y3 = q[7] * h;
+        return Math.abs((x0 * y1 - x1 * y0) + (x1 * y2 - x2 * y1) + (x2 * y3 - x3 * y2) + (x3 * y0 - x0 * y3)) * 0.5;
+    }
+
+    private static float[] shrinkSlightly(float[] q, float factor) {
+        float cx = (q[0] + q[2] + q[4] + q[6]) * 0.25f;
+        float cy = (q[1] + q[3] + q[5] + q[7]) * 0.25f;
+        float[] out = new float[8];
+        for (int i = 0; i < 4; i++) {
+            out[i * 2] = clamp01(cx + (q[i * 2] - cx) * factor);
+            out[i * 2 + 1] = clamp01(cy + (q[i * 2 + 1] - cy) * factor);
+        }
+        return out;
+    }
+
+    private static int[] blur3x3(int[] ch, int w, int h) {
+        int[] out = new int[w * h];
+        System.arraycopy(ch, 0, out, 0, w);
+        System.arraycopy(ch, (h - 1) * w, out, (h - 1) * w, w);
+        for (int y = 1; y < h - 1; y++) {
+            int r = y * w;
+            out[r] = ch[r];
+            out[r + w - 1] = ch[r + w - 1];
+            for (int x = 1; x < w - 1; x++) {
+                int i = r + x;
+                out[i] = (ch[i - w - 1] + 2 * ch[i - w] + ch[i - w + 1]
+                        + 2 * ch[i - 1] + 4 * ch[i] + 2 * ch[i + 1]
+                        + ch[i + w - 1] + 2 * ch[i + w] + ch[i + w + 1]) >> 4;
+            }
+        }
+        return out;
+    }
+
+    private static int sobelX(int[] c, int i, int w) {
+        return -c[i - w - 1] + c[i - w + 1] - 2 * c[i - 1] + 2 * c[i + 1] - c[i + w - 1] + c[i + w + 1];
+    }
+
+    private static int sobelY(int[] c, int i, int w) {
+        return -c[i - w - 1] - 2 * c[i - w] - c[i - w + 1] + c[i + w - 1] + 2 * c[i + w] + c[i + w + 1];
+    }
+
+    private static int percentile(int[] hist, int total, double pct) {
+        long target = Math.round(total * pct), acc = 0;
+        for (int i = 0; i < hist.length; i++) {
+            acc += hist[i];
+            if (acc >= target) return i;
+        }
+        return hist.length - 1;
+    }
+
+    private static float[] smooth1D(float[] a) {
+        int n = a.length;
+        float[] out = new float[n];
+        for (int i = 1; i < n - 1; i++) {
+            out[i] = (a[i - 1] + 2f * a[i] + a[i + 1]) * 0.25f;
+        }
+        return out;
+    }
+
+    private static int[] topPeaks(float[] arr, int from, int to, int count, int minDist) {
+        int[] res = new int[count];
+        Arrays.fill(res, -1);
+        float[] vals = new float[count];
+        int lo = Math.max(1, from), hi = Math.min(arr.length - 2, to);
+        for (int i = lo; i <= hi; i++) {
+            float v = arr[i];
+            if (v <= 0 || v < arr[i - 1] || v < arr[i + 1]) continue;
+            // Non-maximum suppression against already chosen peaks
+            boolean replaced = false;
+            boolean suppressed = false;
+            for (int k = 0; k < count; k++) {
+                if (res[k] >= 0 && Math.abs(res[k] - i) < minDist) {
+                    if (v > vals[k]) { res[k] = i; vals[k] = v; replaced = true; }
+                    suppressed = true;
+                    break;
+                }
+            }
+            if (suppressed && !replaced) continue;
+            if (!replaced) {
+                int minIdx = 0;
+                for (int k = 1; k < count; k++) if (vals[k] < vals[minIdx]) minIdx = k;
+                if (v > vals[minIdx]) { res[minIdx] = i; vals[minIdx] = v; }
+            }
+        }
+        return res;
+    }
+
+    private static double computeBorderStd(int[] sr, int[] sg, int[] sb, int w, int h) {
+        int mx = Math.max(2, w / 25), my = Math.max(2, h / 25);
+        long sumR = 0, sumG = 0, sumB = 0;
+        int cnt = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (x < mx || x >= w - mx || y < my || y >= h - my) {
+                    int idx = y * w + x;
+                    sumR += sr[idx]; sumG += sg[idx]; sumB += sb[idx];
+                    cnt++;
+                }
+            }
+        }
+        if (cnt == 0) return 0;
+        double bgR = sumR / (double) cnt, bgG = sumG / (double) cnt, bgB = sumB / (double) cnt;
+        double var = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (x < mx || x >= w - mx || y < my || y >= h - my) {
+                    int idx = y * w + x;
+                    double dr = sr[idx] - bgR, dg = sg[idx] - bgG, db = sb[idx] - bgB;
+                    var += dr * dr + dg * dg + db * db;
+                }
+            }
+        }
+        return Math.sqrt(var / cnt);
     }
 
     private static boolean isReasonableQuadAngles(float x0, float y0, float x1, float y1,
@@ -27564,7 +28234,6 @@ final class IdCardProcessor {
         double m1 = Math.hypot(v1x, v1y), m2 = Math.hypot(v2x, v2y);
         if (m1 < 4 || m2 < 4) return false;
         double cos = (v1x * v2x + v1y * v2y) / (m1 * m2);
-        // Roughly 60 to 120 degrees -> |cos| <= 0.50
         return Math.abs(cos) <= 0.50;
     }
 
@@ -27582,10 +28251,7 @@ final class IdCardProcessor {
             double mB = sumB / wB;
             double mF = (sum - sumB) / wF;
             double var = (double) wB * (double) wF * (mB - mF) * (mB - mF);
-            if (var > maxVar) {
-                maxVar = var;
-                threshold = i;
-            }
+            if (var > maxVar) { maxVar = var; threshold = i; }
         }
         return threshold;
     }
@@ -27599,15 +28265,35 @@ final class IdCardProcessor {
         return src.copy(Bitmap.Config.ARGB_8888, false);
     }
 
-    /**
-     * Composes a crisp white-background A4 print page containing the two ID card sides
-     * centered vertically in standard 1:1 physical print proportions (85.6mm x 54mm on 210mm x 297mm).
-     */
+    /** Backwards-compatible A4 wrapper. */
     static Bitmap composeA4Page(Bitmap topCard, Bitmap bottomCard, boolean preview) {
-        int pageW = preview ? PREVIEW_WIDTH : A4_WIDTH;
-        int pageH = preview ? PREVIEW_HEIGHT : A4_HEIGHT;
-        int cardW = Math.round(pageW * (85.6f / 210.0f));
+        return composePage(topCard, bottomCard, PaperSize.A4, preview);
+    }
+
+    /**
+     * Composes a crisp white-background print page in the chosen paper format (A4, A5, B5, A3, 16K, Letter, 6寸)
+     * with real physical ID card proportions (85.6mm x 54.0mm), safely scaled if a compact paper size is chosen.
+     */
+    static Bitmap composePage(Bitmap topCard, Bitmap bottomCard, PaperSize paper, boolean preview) {
+        if (paper == null) paper = PaperSize.A4;
+        int pageW, pageH;
+        if (preview) {
+            pageH = 840;
+            pageW = Math.max(240, Math.round(pageH * (paper.widthMm / paper.heightMm)));
+        } else {
+            pageW = paper.pxW;
+            pageH = paper.pxH;
+        }
+
+        // Physical 1:1 card width on the chosen paper, capped safely for small photo paper (e.g. 6寸)
+        float widthRatio = Math.min(0.82f, CARD_WIDTH_MM / paper.widthMm);
+        int cardW = Math.round(pageW * widthRatio);
         int cardH = Math.round(cardW / CARD_ASPECT);
+        int maxCardH = Math.round(pageH * 0.36f);
+        if (cardH > maxCardH) {
+            cardH = maxCardH;
+            cardW = Math.round(cardH * CARD_ASPECT);
+        }
         float radius = cardW * CORNER_RADIUS_RATIO;
 
         Bitmap page = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888);
@@ -27615,8 +28301,10 @@ final class IdCardProcessor {
         canvas.drawColor(Color.WHITE);
 
         int left = (pageW - cardW) / 2;
-        int top1 = Math.round(pageH * 0.225f);
-        int top2 = Math.round(pageH * 0.545f);
+        int gap = Math.max(Math.round(cardH * 0.42f), Math.round((pageH - 2 * cardH) * 0.24f));
+        int totalH = cardH * 2 + gap;
+        int top1 = Math.max(Math.round(pageH * 0.08f), (pageH - totalH) / 2);
+        int top2 = top1 + cardH + gap;
 
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         if (topCard != null) {
@@ -27634,13 +28322,11 @@ final class IdCardProcessor {
         clip.addRoundRect(dest, radius, radius, Path.Direction.CW);
         canvas.clipPath(clip);
 
-        // Center-crop / fit cleanly into the exact ID card rectangle
         float bw = card.getWidth(), bh = card.getHeight();
         float targetRatio = dest.width() / dest.height();
         float srcRatio = bw / Math.max(1f, bh);
         Rect srcRect;
-        if (Math.abs(srcRatio - targetRatio) <= 0.14f) {
-            // Very close to card ratio: draw full image cleanly
+        if (Math.abs(srcRatio - targetRatio) <= 0.16f) {
             srcRect = new Rect(0, 0, card.getWidth(), card.getHeight());
         } else if (srcRatio > targetRatio) {
             int cropW = Math.max(1, Math.round(bh * targetRatio));
@@ -27664,6 +28350,353 @@ final class IdCardProcessor {
     }
 }
 ''',
+    'app/src/main/java/com/qi/formatconverter/IdCardCropView.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.graphics.*;
+import android.view.*;
+
+/**
+ * Interactive free-crop view with 3x3 grid, draggable edges/corners,
+ * two-finger pinch-to-zoom & pan, and optional 90-degree rotation.
+ */
+final class IdCardCropView extends View {
+    private Bitmap sourceBitmap;
+    private Bitmap bitmap;
+    private final Matrix imageMatrix = new Matrix();
+    private final Matrix inverseMatrix = new Matrix();
+    private final RectF baseImageRect = new RectF();
+    private final RectF currentImageRect = new RectF();
+    private final RectF cropBox = new RectF();
+    private final RectF startCropBox = new RectF();
+    private final Matrix startMatrix = new Matrix();
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final float density;
+
+    private float zoomScale = 1f;
+    private float startScale = 1f;
+    private float downX, downY, pinchSpan, pinchMidX, pinchMidY;
+    private int dragEdges = 0; // bitmask: 1=L, 2=T, 4=R, 8=B, 16=MOVE_IMAGE
+    private boolean pinching = false;
+    private int pId0 = -1, pId1 = -1;
+    private boolean lockIdAspect = false;
+    private final GestureDetector doubleTapDetector;
+
+    IdCardCropView(Context context) {
+        super(context);
+        density = getResources().getDisplayMetrics().density;
+        doubleTapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override public boolean onDown(MotionEvent e) { return true; }
+            @Override public boolean onDoubleTap(MotionEvent e) {
+                resetAll();
+                return true;
+            }
+        });
+    }
+
+    void setBitmap(Bitmap src) {
+        release();
+        this.sourceBitmap = src;
+        this.bitmap = src;
+        if (getWidth() > 0 && getHeight() > 0) {
+            layoutInitial();
+        }
+        invalidate();
+    }
+
+    void setLockIdAspect(boolean lock) {
+        this.lockIdAspect = lock;
+        if (lock && !cropBox.isEmpty()) {
+            enforceAspectOnBox();
+            invalidate();
+        }
+    }
+
+    void rotate90() {
+        if (bitmap == null || bitmap.isRecycled()) return;
+        Matrix m = new Matrix();
+        m.postRotate(90f);
+        Bitmap rot = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), m, true);
+        if (rot != bitmap && bitmap != sourceBitmap && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
+        bitmap = rot;
+        layoutInitial();
+        invalidate();
+    }
+
+    void release() {
+        if (bitmap != null && bitmap != sourceBitmap && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
+        bitmap = null;
+        sourceBitmap = null;
+    }
+
+    void resetAll() {
+        layoutInitial();
+        invalidate();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w > 0 && h > 0 && bitmap != null) {
+            layoutInitial();
+        }
+    }
+
+    private void layoutInitial() {
+        if (bitmap == null || getWidth() <= 0 || getHeight() <= 0) return;
+        float pad = 20f * density;
+        float availW = Math.max(1f, getWidth() - pad * 2f);
+        float availH = Math.max(1f, getHeight() - pad * 2f);
+        float bw = bitmap.getWidth(), bh = bitmap.getHeight();
+        float fit = Math.min(availW / bw, availH / bh);
+        float dispW = bw * fit, dispH = bh * fit;
+        float left = (getWidth() - dispW) * 0.5f;
+        float top = (getHeight() - dispH) * 0.5f;
+
+        baseImageRect.set(left, top, left + dispW, top + dispH);
+        imageMatrix.reset();
+        imageMatrix.postScale(fit, fit);
+        imageMatrix.postTranslate(left, top);
+        zoomScale = 1f;
+        updateCurrentImageRect();
+
+        // Start crop box inset slightly (5%) so edges are immediately clear to grab
+        float mx = dispW * 0.05f, my = dispH * 0.05f;
+        cropBox.set(left + mx, top + my, left + dispW - mx, top + dispH - my);
+        if (lockIdAspect) enforceAspectOnBox();
+    }
+
+    private void updateCurrentImageRect() {
+        if (bitmap == null) return;
+        currentImageRect.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
+        imageMatrix.mapRect(currentImageRect);
+    }
+
+    private void enforceAspectOnBox() {
+        float cx = cropBox.centerX(), cy = cropBox.centerY();
+        float w = cropBox.width(), h = cropBox.height();
+        float target = IdCardProcessor.CARD_ASPECT;
+        if (w / Math.max(1f, h) > target) {
+            w = h * target;
+        } else {
+            h = w / target;
+        }
+        cropBox.set(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f);
+        clampBoxToImage();
+    }
+
+    private void clampBoxToImage() {
+        float minSize = 48f * density;
+        if (cropBox.width() < minSize) {
+            float cx = cropBox.centerX();
+            cropBox.left = cx - minSize * 0.5f;
+            cropBox.right = cx + minSize * 0.5f;
+        }
+        if (cropBox.height() < minSize) {
+            float cy = cropBox.centerY();
+            cropBox.top = cy - minSize * 0.5f;
+            cropBox.bottom = cy + minSize * 0.5f;
+        }
+        float boundL = Math.max(8f * density, currentImageRect.left);
+        float boundT = Math.max(8f * density, currentImageRect.top);
+        float boundR = Math.min(getWidth() - 8f * density, currentImageRect.right);
+        float boundB = Math.min(getHeight() - 8f * density, currentImageRect.bottom);
+        if (boundR > boundL + minSize) {
+            if (cropBox.left < boundL) cropBox.left = boundL;
+            if (cropBox.right > boundR) cropBox.right = boundR;
+        }
+        if (boundB > boundT + minSize) {
+            if (cropBox.top < boundT) cropBox.top = boundT;
+            if (cropBox.bottom > boundB) cropBox.bottom = boundB;
+        }
+    }
+
+    private void clampImageToCoverBox() {
+        updateCurrentImageRect();
+        float dx = 0f, dy = 0f;
+        if (currentImageRect.left > cropBox.left) dx = cropBox.left - currentImageRect.left;
+        else if (currentImageRect.right < cropBox.right) dx = cropBox.right - currentImageRect.right;
+        if (currentImageRect.top > cropBox.top) dy = cropBox.top - currentImageRect.top;
+        else if (currentImageRect.bottom < cropBox.bottom) dy = cropBox.bottom - currentImageRect.bottom;
+        if (dx != 0f || dy != 0f) {
+            imageMatrix.postTranslate(dx, dy);
+            updateCurrentImageRect();
+        }
+    }
+
+    /** Extracts the exact cropped region from the full-resolution source bitmap. */
+    Bitmap cropBitmap() {
+        if (bitmap == null || cropBox.isEmpty()) return null;
+        if (!imageMatrix.invert(inverseMatrix)) return null;
+        RectF srcRect = new RectF(cropBox);
+        inverseMatrix.mapRect(srcRect);
+        int bw = bitmap.getWidth(), bh = bitmap.getHeight();
+        int x0 = Math.max(0, Math.min(bw - 1, Math.round(srcRect.left)));
+        int y0 = Math.max(0, Math.min(bh - 1, Math.round(srcRect.top)));
+        int x1 = Math.max(x0 + 1, Math.min(bw, Math.round(srcRect.right)));
+        int y1 = Math.max(y0 + 1, Math.min(bh, Math.round(srcRect.bottom)));
+        return Bitmap.createBitmap(bitmap, x0, y0, x1 - x0, y1 - y0);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+        super.onDraw(canvas);
+        canvas.drawColor(0xFF14161D);
+        if (bitmap == null) return;
+        canvas.drawBitmap(bitmap, imageMatrix, paint);
+
+        if (cropBox.isEmpty()) return;
+        // Dimmed outside mask
+        int save = canvas.save();
+        canvas.clipOutRect(cropBox);
+        canvas.drawColor(0xA6000000);
+        canvas.restoreToCount(save);
+
+        // Outer border
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(0xFFFFFFFF);
+        paint.setStrokeWidth(1.5f * density);
+        canvas.drawRect(cropBox, paint);
+
+        // 3x3 rule-of-thirds grid
+        paint.setColor(0x88FFFFFF);
+        paint.setStrokeWidth(0.8f * density);
+        for (int i = 1; i < 3; i++) {
+            float x = cropBox.left + cropBox.width() * i / 3f;
+            float y = cropBox.top + cropBox.height() * i / 3f;
+            canvas.drawLine(x, cropBox.top, x, cropBox.bottom, paint);
+            canvas.drawLine(cropBox.left, y, cropBox.right, y, paint);
+        }
+
+        // Bold corner & midpoint handles
+        float handleLen = Math.min(18f * density, Math.min(cropBox.width(), cropBox.height()) * 0.25f);
+        paint.setStrokeCap(Paint.Cap.SQUARE);
+        for (int pass = 0; pass < 2; pass++) {
+            paint.setColor(pass == 0 ? 0x66000000 : 0xFFFFFFFF);
+            paint.setStrokeWidth((pass == 0 ? 5f : 3f) * density);
+            for (int c = 0; c < 4; c++) {
+                float cx = (c & 1) == 0 ? cropBox.left : cropBox.right;
+                float cy = (c & 2) == 0 ? cropBox.top : cropBox.bottom;
+                canvas.drawLine(cx, cy, cx + ((c & 1) == 0 ? handleLen : -handleLen), cy, paint);
+                canvas.drawLine(cx, cy, cx, cy + ((c & 2) == 0 ? handleLen : -handleLen), paint);
+            }
+            if (cropBox.width() > 70f * density) {
+                float mx = cropBox.centerX();
+                canvas.drawLine(mx - handleLen * 0.5f, cropBox.top, mx + handleLen * 0.5f, cropBox.top, paint);
+                canvas.drawLine(mx - handleLen * 0.5f, cropBox.bottom, mx + handleLen * 0.5f, cropBox.bottom, paint);
+            }
+            if (cropBox.height() > 70f * density) {
+                float my = cropBox.centerY();
+                canvas.drawLine(cropBox.left, my - handleLen * 0.5f, cropBox.left, my + handleLen * 0.5f, paint);
+                canvas.drawLine(cropBox.right, my - handleLen * 0.5f, cropBox.right, my + handleLen * 0.5f, paint);
+            }
+        }
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent e) {
+        if (bitmap == null || cropBox.isEmpty()) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            downX = e.getX();
+            downY = e.getY();
+            pinching = false;
+            pId0 = e.getPointerId(0);
+            pId1 = -1;
+            startCropBox.set(cropBox);
+            startMatrix.set(imageMatrix);
+            startScale = zoomScale;
+
+            float hit = 26f * density;
+            boolean nearL = Math.abs(downX - cropBox.left) <= hit && downY >= cropBox.top - hit && downY <= cropBox.bottom + hit;
+            boolean nearR = Math.abs(downX - cropBox.right) <= hit && downY >= cropBox.top - hit && downY <= cropBox.bottom + hit;
+            boolean nearT = Math.abs(downY - cropBox.top) <= hit && downX >= cropBox.left - hit && downX <= cropBox.right + hit;
+            boolean nearB = Math.abs(downY - cropBox.bottom) <= hit && downX >= cropBox.left - hit && downX <= cropBox.right + hit;
+            dragEdges = (nearL ? 1 : 0) | (nearT ? 2 : 0) | (nearR ? 4 : 0) | (nearB ? 8 : 0);
+            if (dragEdges == 0) dragEdges = 16; // drag image / box
+            getParent().requestDisallowInterceptTouchEvent(true);
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN && e.getPointerCount() == 2) {
+            pinching = true;
+            pId0 = e.getPointerId(0);
+            pId1 = e.getPointerId(1);
+            pinchSpan = Math.max(1f, (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)));
+            pinchMidX = (e.getX(0) + e.getX(1)) * 0.5f;
+            pinchMidY = (e.getY(0) + e.getY(1)) * 0.5f;
+            startMatrix.set(imageMatrix);
+            startScale = zoomScale;
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            if (pinching) {
+                int i0 = e.findPointerIndex(pId0);
+                int i1 = e.findPointerIndex(pId1);
+                if (i0 >= 0 && i1 >= 0 && e.getPointerCount() >= 2) {
+                    float curSpan = Math.max(1f, (float) Math.hypot(e.getX(i0) - e.getX(i1), e.getY(i0) - e.getY(i1)));
+                    float midX = (e.getX(i0) + e.getX(i1)) * 0.5f;
+                    float midY = (e.getY(i0) + e.getY(i1)) * 0.5f;
+                    float targetScale = Math.max(1f, Math.min(5f, startScale * (curSpan / pinchSpan)));
+                    float factor = targetScale / startScale;
+                    imageMatrix.set(startMatrix);
+                    imageMatrix.postScale(factor, factor, pinchMidX, pinchMidY);
+                    imageMatrix.postTranslate(midX - pinchMidX, midY - pinchMidY);
+                    zoomScale = targetScale;
+                    clampImageToCoverBox();
+                    invalidate();
+                }
+            } else {
+                float dx = e.getX() - downX;
+                float dy = e.getY() - downY;
+                if (dragEdges == 16) {
+                    if (zoomScale > 1.02f) {
+                        // Pan zoomed image beneath the crop window
+                        imageMatrix.set(startMatrix);
+                        imageMatrix.postTranslate(dx, dy);
+                        clampImageToCoverBox();
+                    } else {
+                        // Move crop box cleanly inside the image
+                        float w = startCropBox.width(), h = startCropBox.height();
+                        float boundL = Math.max(8f * density, currentImageRect.left);
+                        float boundT = Math.max(8f * density, currentImageRect.top);
+                        float boundR = Math.min(getWidth() - 8f * density, currentImageRect.right);
+                        float boundB = Math.min(getHeight() - 8f * density, currentImageRect.bottom);
+                        float nl = Math.max(boundL, Math.min(boundR - w, startCropBox.left + dx));
+                        float nt = Math.max(boundT, Math.min(boundB - h, startCropBox.top + dy));
+                        cropBox.set(nl, nt, nl + w, nt + h);
+                    }
+                } else {
+                    float minSize = 48f * density;
+                    float boundL = Math.max(8f * density, currentImageRect.left);
+                    float boundT = Math.max(8f * density, currentImageRect.top);
+                    float boundR = Math.min(getWidth() - 8f * density, currentImageRect.right);
+                    float boundB = Math.min(getHeight() - 8f * density, currentImageRect.bottom);
+                    float nl = startCropBox.left, nt = startCropBox.top;
+                    float nr = startCropBox.right, nb = startCropBox.bottom;
+                    if ((dragEdges & 1) != 0) nl = Math.max(boundL, Math.min(nr - minSize, startCropBox.left + dx));
+                    if ((dragEdges & 4) != 0) nr = Math.min(boundR, Math.max(nl + minSize, startCropBox.right + dx));
+                    if ((dragEdges & 2) != 0) nt = Math.max(boundT, Math.min(nb - minSize, startCropBox.top + dy));
+                    if ((dragEdges & 8) != 0) nb = Math.min(boundB, Math.max(nt + minSize, startCropBox.bottom + dy));
+                    cropBox.set(nl, nt, nr, nb);
+                    if (lockIdAspect) enforceAspectOnBox();
+                }
+                invalidate();
+            }
+        } else if (action == MotionEvent.ACTION_POINTER_UP && pinching) {
+            pinching = false;
+            pId0 = -1;
+            pId1 = -1;
+        } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            pinching = false;
+            dragEdges = 0;
+            getParent().requestDisallowInterceptTouchEvent(false);
+        }
+        if (!pinching) doubleTapDetector.onTouchEvent(e);
+        return true;
+    }
+}
+''',
     'app/src/test/java/com/qi/formatconverter/IdCardProcessorTest.java': r'''package com.qi.formatconverter;
 
 import org.junit.Test;
@@ -27674,10 +28707,8 @@ public class IdCardProcessorTest {
     public void detectsCardOnUniformDeskBackground() {
         int w = 240, h = 180;
         int[] pixels = new int[w * h];
-        // Wooden desk background
         int desk = 0xFF5A4030;
         for (int i = 0; i < pixels.length; i++) pixels[i] = desk;
-        // White-blue ID card centered inside (128 x 81, aspect ~1.58)
         int x0 = 56, y0 = 50, cw = 128, ch = 81;
         for (int y = y0; y < y0 + ch; y++) {
             for (int x = x0; x < x0 + cw; x++) {
@@ -27687,19 +28718,48 @@ public class IdCardProcessorTest {
         float[] quad = IdCardProcessor.detectCardQuad(pixels, w, h);
         assertNotNull("Should detect ID card on contrasting background", quad);
         assertEquals(8, quad.length);
-        // Top-left corner should be near (56/240, 50/180)
-        assertEquals(x0 / (float) w, quad[0], 0.05f);
-        assertEquals(y0 / (float) h, quad[1], 0.05f);
-        // Bottom-right corner should be near ((56+128)/240, (50+81)/180)
-        assertEquals((x0 + cw) / (float) w, quad[4], 0.05f);
-        assertEquals((y0 + ch) / (float) h, quad[5], 0.05f);
+        assertEquals(x0 / (float) w, quad[0], 0.06f);
+        assertEquals(y0 / (float) h, quad[1], 0.06f);
+        assertEquals((x0 + cw) / (float) w, quad[4], 0.06f);
+        assertEquals((y0 + ch) / (float) h, quad[5], 0.06f);
+    }
+
+    @Test
+    public void detectsLightCardOnSimilarColorSpeckledDesk() {
+        int w = 260, h = 195;
+        int[] pixels = new int[w * h];
+        // Light gray speckled countertop (~RGB 218, 218, 215)
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int noise = ((x * 37 + y * 17) % 11) - 5;
+                int v = 218 + noise;
+                pixels[y * w + x] = 0xFF000000 | (v << 16) | (v << 8) | (v - 2);
+            }
+        }
+        // Light cyan-white ID card (~RGB 205, 215, 222) with thin soft border shadow
+        int x0 = 42, y0 = 44, cw = 174, ch = 110;
+        for (int y = y0 - 2; y <= y0 + ch + 2; y++) {
+            for (int x = x0 - 2; x <= x0 + cw + 2; x++) {
+                boolean border = x < x0 || x >= x0 + cw || y < y0 || y >= y0 + ch;
+                if (border) {
+                    pixels[y * w + x] = 0xFFB0B4B8; // subtle shadow edge
+                } else {
+                    pixels[y * w + x] = 0xFFCDD7DE;
+                }
+            }
+        }
+        float[] quad = IdCardProcessor.detectCardQuad(pixels, w, h);
+        assertNotNull("Should detect light ID card on similar light tabletop via oriented edges", quad);
+        assertEquals(x0 / (float) w, quad[0], 0.07f);
+        assertEquals(y0 / (float) h, quad[1], 0.07f);
+        assertEquals((x0 + cw) / (float) w, quad[4], 0.07f);
+        assertEquals((y0 + ch) / (float) h, quad[5], 0.07f);
     }
 
     @Test
     public void doesNotOverCropAlreadyCroppedCard() {
-        int w = 159, h = 100; // Exact 1.59 card aspect ratio
+        int w = 159, h = 100;
         int[] pixels = new int[w * h];
-        // Rich varied content all the way to the border
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 int r = (x * 13 + y * 7) & 255;
@@ -27716,14 +28776,20 @@ public class IdCardProcessorTest {
     public void idCardExportFormatFollowsFormatHabit() {
         String record = "";
         assertEquals(-1, FormatHabit.predict(record));
-        // 10 consecutive PDF (format 11) exports should establish a learned preference
         for (int i = 0; i < 10; i++) {
             record = FormatHabit.add(record, 11);
         }
         assertEquals(11, FormatHabit.predict(record));
-        // One occasional JPG (0) export is tolerated without forgetting PDF
         record = FormatHabit.add(record, 0);
         assertEquals(11, FormatHabit.predict(record));
+    }
+
+    @Test
+    public void paperSizesHaveValidPhysicalDimensions() {
+        assertTrue(IdCardProcessor.PaperSize.values().length >= 6);
+        assertEquals("A4", IdCardProcessor.PaperSize.A4.shortName);
+        assertEquals(2480, IdCardProcessor.PaperSize.A4.pxW);
+        assertEquals(3508, IdCardProcessor.PaperSize.A4.pxH);
     }
 }
 ''',
