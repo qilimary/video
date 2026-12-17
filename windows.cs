@@ -5966,6 +5966,8 @@ sealed class Studio {
         Visible("audioRow",video&&Active!=null&&Active.Audio&&!Active.Detached);
         Visible("musicRows",video);Visible("poster",video);Visible("detach",video);
         Get<System.Windows.Controls.Primitives.UniformGrid>("layersRow").Columns=video?3:2;
+        bool sameCategory=Output=="raw"||(video&&project.Clips.Count>0&&project.Clips.All(c=>!c.Still))||(Output=="gif"&&project.Clips.Count>0&&project.Clips.All(c=>Routes.Format(c.FileName)=="gif"))||(Output=="pdf"&&kind=="pdf");
+        Check("separate").Content=sameCategory?"批量导出":"批量转换";
         Visible("separate",editing||Output=="pdf"&&kind=="media"&&project.Clips.Count>1);
         Visible("quality",video);Visible("forever",!video);
         Get<Grid>("shell").RowDefinitions[2].Height=new GridLength(editing?188:0);
@@ -6001,7 +6003,7 @@ sealed class Studio {
         T("filesNote").Text=pages?"每页生成一张图片，按页码顺序保存。":
             pdf&&key=="pdf"?"保留 PDF 格式。可压缩内嵌图像，保留可选文字。":
             pdf?"从 PDF 提取正文。扫描件没有文字层时，请改选图片格式。":
-            kind=="media"&&option=="pdf"?"按导入顺序生成多页 PDF。勾选批量导出可每张单独保存。":
+            kind=="media"&&option=="pdf"?"按导入顺序生成多页 PDF。勾选批量转换可每张单独保存。":
             option=="raw"?"按原格式逐个保存。未调整大小时直接复制原文件。":
             kind=="media"&&Routes.In(Routes.Still,key)?"每个素材输出一张图片。GIF 取首帧。":
             kind=="text"?"按正文转换，复杂版式可能改变。":"逐个转换源文件。";

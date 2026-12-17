@@ -5978,6 +5978,7 @@ public class MainActivity extends Activity {
     private CheckBox archiveBox,batchBox;
     private Button planButton;
     private TextView sizeEstimate;
+    private long lastSingleEstimate=-1;
     private SizePlan sourcePlan,activePlan;
     private List<SizePlan> sourcePlans=new ArrayList<>();
     private List<SelectedItem> sourcePlanItems=new ArrayList<>();
@@ -6085,6 +6086,7 @@ public class MainActivity extends Activity {
             planFormat=f;planSeparate=split;sourcePlan=null;
         }
         boolean many=selectedItems.size()>1;
+        batchBox.setText(allSameFormatCategory(f)?"批量导出":"批量转换");
         batchBox.setVisibility(many&&f!=ORIGINAL&&((f>=3&&f<=6)||f==11)?View.VISIBLE:View.GONE);
         planButton.setVisibility(!selectedItems.isEmpty()&&canPlan(f)&&
                 !(isStaticOutputFormat(f)&&selectedItems.get(0).sourceFormat==SourceFormat.PDF)?View.VISIBLE:View.GONE);
@@ -6097,7 +6099,13 @@ public class MainActivity extends Activity {
         }
     }
     private void showEstimate(long bytes){
-        if(bytes<0){sizeEstimate.setText("");return;}
+        boolean changed=lastSingleEstimate!=bytes;
+        lastSingleEstimate=bytes;
+        if(bytes<0){
+            sizeEstimate.setText("");
+            if(changed&&!busy&&convertButton!=null)updateActionState();
+            return;
+        }
         String label=SizePlan.mb(bytes);
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(label);
         if(ManualParameterPolicy.warn(planTier,byteLimit,bytes)){
@@ -6105,6 +6113,7 @@ public class MainActivity extends Activity {
             value.setSpan(new android.text.style.ForegroundColorSpan(0xffc93030),label.length(),value.length(),33);
         }
         sizeEstimate.setText(value);
+        if(changed&&!busy&&convertButton!=null)updateActionState();
     }
     private String ratioRange(List<Long> bytes,List<SelectedItem> items){
         double lo=Double.POSITIVE_INFINITY,hi=0;
@@ -6116,12 +6125,14 @@ public class MainActivity extends Activity {
     private String percent(double p){return p>0&&p<1?String.format(Locale.ROOT,"%.2f",p):String.format(Locale.ROOT,"%.0f",p);}
     private long targetFor(SizePlan model,long fallback,int tier){return tier>=0&&tier<4&&model!=null?model.suggested(tier):fallback;}
     private void showAdaptiveBatch(List<Long> bytes,List<SelectedItem> items,List<SizePlan> models){
+        lastSingleEstimate=-1;
         android.text.SpannableStringBuilder value=new android.text.SpannableStringBuilder(ratioRange(bytes,items));
         boolean over=false;for(int i=0;i<bytes.size();i++)over|=ManualParameterPolicy.warn(planTier,byteLimit,bytes.get(i));
         if(over){int start=value.length();value.append("（部分超过目标）");value.setSpan(new android.text.style.ForegroundColorSpan(0xffc93030),start,value.length(),33);}
         sizeEstimate.setText(value);
     }
     private void showBatchEstimate(List<Long> bytes,int count){
+        lastSingleEstimate=-1;
         StringBuilder label=new StringBuilder();
         boolean over=false;
         for(int i=0;i<bytes.size();i++){
@@ -7373,7 +7384,18 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if(requestCode==REQUEST_ID_CARD_PICK){if(idCardDialog!=null)idCardDialog.onImagePicked(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
+        if(requestCode==REQUEST_ID_CARD_PICK){
+            if(idCardDialog!=null){
+                List<Uri> uris=new ArrayList<>();
+                if(resultCode==RESULT_OK&&data!=null){
+                    ClipData clips=data.getClipData();
+                    if(clips!=null){for(int i=0;i<clips.getItemCount();i++){Uri u=clips.getItemAt(i).getUri();if(u!=null)uris.add(u);}}
+                    else if(data.getData()!=null)uris.add(data.getData());
+                }
+                idCardDialog.onImagesPicked(uris);
+            }
+            return;
+        }
         if(requestCode==REQUEST_ID_CARD_CAMERA){if(idCardDialog!=null)idCardDialog.onCameraCaptured(resultCode==RESULT_OK);return;}
         if(requestCode==REQUEST_PHOTO_SAVE){if(photos!=null)photos.destination(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
         if(requestCode==REQUEST_PHOTOS){if(photos!=null)photos.receive(resultCode==RESULT_OK?data:null);return;}
@@ -11686,7 +11708,7 @@ public class MainActivity extends Activity {
             format.setSelection(Math.max(0,ids.indexOf(previous>=4 && previous<=6&&ids.contains(previous)?previous:video?preferredVideoFormat():3)));
             options.addView(format,matchWrap());
             CheckBox zip=new CheckBox(MainActivity.this);zip.setText("ZIP 压缩");zip.setChecked(archiveBox.isChecked());
-            CheckBox batch=new CheckBox(MainActivity.this);batch.setText("批量导出");
+            CheckBox batch=new CheckBox(MainActivity.this);batch.setText(allSameFormatCategory(selectedOutputFormat())?"批量导出":"批量转换");
             List<SelectedItem> groups=grouped(clips);
             batch.setChecked(groups.size()>1&&batchBox.isChecked());
             LinearLayout flags=horizontalRow();flags.addView(zip);if(groups.size()>1)flags.addView(batch);
@@ -14608,6 +14630,48 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean allSameFormatCategory(int format) {
+        if (selectedItems.isEmpty()) return false;
+        if (format == ORIGINAL) return true;
+        if (format >= 4 && format <= 6) {
+            for (SelectedItem item : selectedItems) if (!item.isVideo()) return false;
+            return true;
+        }
+        if (format == 3) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.GIF) return false;
+            return true;
+        }
+        if (format == 11) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.PDF) return false;
+            return true;
+        }
+        if (format == 0) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.JPEG) return false;
+            return true;
+        }
+        if (format == 1) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.PNG) return false;
+            return true;
+        }
+        if (format == 2) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.BMP) return false;
+            return true;
+        }
+        if (format == 7 || format == 8) {
+            for (SelectedItem item : selectedItems) if (item.sourceFormat != SourceFormat.WEBP) return false;
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isEstimatedSmallerThanSource() {
+        if (selectedItems.size() != 1) return false;
+        long orig = selectedItems.get(0).size;
+        if (orig <= 0) return false;
+        long est = lastSingleEstimate > 0 ? lastSingleEstimate : (byteLimit > 0 ? byteLimit : -1);
+        return est > 0 && est < orig;
+    }
+
     private ActionState evaluateActionState() {
         if (selectedItems.isEmpty()) {
             return ActionState.disabled("请先添加图片、GIF、PDF、视频或文本文件。");
@@ -14619,7 +14683,7 @@ public class MainActivity extends Activity {
         if(format==ORIGINAL)return ActionState.enabled(selectedItems.size()>1?"批量导出原格式":"导出原格式","按源文件保存");
         if(selectedItems.size()>1&&isOutputFormatCompatible(format)&&
                 (separate()||format==9||format==10||format==27||isStaticOutputFormat(format)))
-            return ActionState.enabled("批量导出（"+selectedItems.size()+" 个）","");
+            return ActionState.enabled((allSameFormatCategory(format)?"批量导出":"批量转换")+"（"+selectedItems.size()+" 个）","");
         int videoCount = 0;
         int pdfCount = 0;
         int textCount = 0;
@@ -14678,7 +14742,12 @@ public class MainActivity extends Activity {
                 return ActionState.disabled("PDF 输出不能包含视频，请移除视频文件。");
             }
             if (pdfCount > 0) {
-                if(pdfCount==1&&selectedItems.size()==1)return ActionState.enabled("压缩 PDF","");
+                if(pdfCount==1&&selectedItems.size()==1){
+                    long origPdf=selectedItems.get(0).size;
+                    boolean sameSize=origPdf>0&&lastSingleEstimate>0&&lastSingleEstimate==origPdf;
+                    if(sameSize&&!archiveBox.isChecked())return ActionState.disabled("预估体积与原 PDF 一致，无需重复转换。");
+                    return ActionState.enabled(isEstimatedSmallerThanSource()?"压缩 PDF":"导出 PDF","");
+                }
                 if (pdfCount != selectedItems.size() || pdfCount < 2) return ActionState.disabled("合并 PDF 请选择至少两个 PDF；图片与 PDF 请分开处理。");
                 return ActionState.enabled("合并 " + pdfCount + " 个 PDF", "按列表顺序合并，保留原页面内容；签名不会延续。");
             }
@@ -14764,7 +14833,18 @@ public class MainActivity extends Activity {
         }
 
         if (selectedItems.size() == 1) {
-            return ActionState.enabled("转换为 " + staticFormatName(format),
+            String fmtName = staticFormatName(format);
+            if (allSameFormatCategory(format)) {
+                long origBytes = selectedItems.get(0).size;
+                if (origBytes > 0 && lastSingleEstimate > 0 && lastSingleEstimate == origBytes && !archiveBox.isChecked()) {
+                    return ActionState.disabled("预估体积与原图一致，无需重复转换。");
+                }
+                if (isEstimatedSmallerThanSource()) {
+                    return ActionState.enabled("压缩 " + fmtName, "预估体积小于原图，可以开始压缩。");
+                }
+                return ActionState.enabled("导出 " + fmtName, "参数有效，可以开始导出。");
+            }
+            return ActionState.enabled("转换为 " + fmtName,
                     "参数有效，可以开始转换。");
         }
         String batchReason="";
@@ -16673,13 +16753,48 @@ public class MainActivity extends Activity {
                                 GradientDrawable normal = roundRect(0xFFF7F8FC, 14);
                                 normal.setStroke(dp(1), 0xFFDADCE5);
                                 card.setBackground(normal);
-                                card.animate()
-                                        .scaleX(1f).scaleY(1f).alpha(1f)
-                                        .translationX(0f).translationY(0f).translationZ(0f)
-                                        .setDuration(160).start();
-                                otherCard.animate().translationY(0f).setDuration(160).start();
+                                card.animate().cancel();
+                                otherCard.animate().cancel();
                                 if (doSwap) {
+                                    float step = card.getHeight() + dp(12);
+                                    float curTx = card.getTranslationX();
+                                    float curTy = card.getTranslationY();
+                                    float curScale = card.getScaleX();
+                                    float curAlpha = card.getAlpha();
+                                    float curZ = card.getTranslationZ();
+                                    float otherTy = otherCard.getTranslationY();
+                                    float targetOffset = slotIndex == 0 ? step : -step;
+                                    float draggedRemainY = curTy - targetOffset;
+                                    float otherRemainY = otherTy + targetOffset;
+
                                     swapSlots();
+
+                                    card.setScaleX(1f);
+                                    card.setScaleY(1f);
+                                    card.setAlpha(1f);
+                                    card.setTranslationX(0f);
+                                    card.setTranslationZ(0f);
+                                    card.setTranslationY(otherRemainY);
+                                    if (Math.abs(otherRemainY) > 0.5f) {
+                                        card.animate().translationY(0f).setDuration(120).start();
+                                    }
+
+                                    otherCard.setTranslationX(curTx);
+                                    otherCard.setTranslationY(draggedRemainY);
+                                    otherCard.setScaleX(curScale);
+                                    otherCard.setScaleY(curScale);
+                                    otherCard.setAlpha(curAlpha);
+                                    otherCard.setTranslationZ(curZ);
+                                    otherCard.animate()
+                                            .scaleX(1f).scaleY(1f).alpha(1f)
+                                            .translationX(0f).translationY(0f).translationZ(0f)
+                                            .setDuration(130).start();
+                                } else {
+                                    card.animate()
+                                            .scaleX(1f).scaleY(1f).alpha(1f)
+                                            .translationX(0f).translationY(0f).translationZ(0f)
+                                            .setDuration(160).start();
+                                    otherCard.animate().translationY(0f).setDuration(160).start();
                                 }
                                 return true;
                             }
@@ -16926,6 +17041,7 @@ public class MainActivity extends Activity {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("image/*");
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivityForResult(intent, REQUEST_ID_CARD_PICK);
             } catch (Exception e) {
@@ -16933,9 +17049,14 @@ public class MainActivity extends Activity {
             }
         }
 
-        void onImagePicked(Uri uri) {
-            if (uri == null || pendingSlot < 0 || pendingSlot > 1) return;
-            loadSlotImage(pendingSlot,uri,null);
+        void onImagesPicked(List<Uri> uris) {
+            if (uris == null || uris.isEmpty() || pendingSlot < 0 || pendingSlot > 1) return;
+            if (uris.size() == 1) {
+                loadSlotImages(new int[]{pendingSlot}, new Uri[]{uris.get(0)}, null);
+            } else {
+                if (uris.size() > 2) toast("最多同时导入 2 张，已按顺序载入前 2 张");
+                loadSlotImages(new int[]{0, 1}, new Uri[]{uris.get(0), uris.get(1)}, null);
+            }
         }
 
         void onCameraCaptured(boolean ok) {
@@ -16947,23 +17068,32 @@ public class MainActivity extends Activity {
             }
             File capture=pendingCameraFile;
             pendingCameraFile=null;
-            loadSlotImage(pendingSlot,Uri.fromFile(capture),capture);
+            loadSlotImages(new int[]{pendingSlot},new Uri[]{Uri.fromFile(capture)},capture);
         }
 
-        private void loadSlotImage(int index,Uri uri,File capture){
+        private void loadSlotImages(int[] indices,Uri[] uris,File capture){
             if(loading){if(capture!=null)capture.delete();return;}
             loading=true;refreshPreview();
             executor.submit(()->{
+                int count=indices.length;
+                Bitmap[] raws=new Bitmap[count],results=new Bitmap[count];
+                double[][] quads=new double[count][];
                 try{
-                    Bitmap raw=IdCardProcessor.decodeOrientedBitmap(MainActivity.this,uri,2200);
-                    if(raw==null)throw new IOException("无法解码图片");
-                    double[] q=IdCardProcessor.find(raw);
-                    Bitmap result=IdCardProcessor.warp(raw,q);
+                    for(int k=0;k<count;k++){
+                        Bitmap raw=IdCardProcessor.decodeOrientedBitmap(MainActivity.this,uris[k],2200);
+                        if(raw==null)throw new IOException("无法解码图片");
+                        double[] q=IdCardProcessor.find(raw);
+                        raws[k]=raw;quads[k]=q;results[k]=IdCardProcessor.warp(raw,q);
+                    }
                     runOnUiThread(()->{
                         loading=false;if(!dialog.isShowing())return;
-                        recycleSlot(index);slotUris[index]=uri;
-                        rawBitmaps[index]=raw;detected[index]=q;autoCards[index]=result;
-                        manualCropped[index]=false;reprocessAllSlots();
+                        for(int k=0;k<count;k++){
+                            int idx=indices[k];
+                            recycleSlot(idx);slotUris[idx]=uris[k];
+                            rawBitmaps[idx]=raws[k];detected[idx]=quads[k];autoCards[idx]=results[k];
+                            manualCropped[idx]=false;
+                        }
+                        reprocessAllSlots();
                     });
                 }catch(Exception|OutOfMemoryError e){
                     runOnUiThread(()->{
