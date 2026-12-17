@@ -7733,7 +7733,7 @@ public class MainActivity extends Activity {
             lettering.closeMark.remove=()->{if(chosenWord!=null)deleteWord(chosenWord);};
             lettering.setVisibility(View.GONE);deck.addView(lettering,-1,-1);
             TextView reset=zoomReset();
-            zoom=new ZoomPane(deck,reset,()->(tool==-1||tool==0||tool==8&&chosenWord==null||(tool==6||tool==7)&&!spotSelected&&!photoBrush)&&!moving&&!saving,()->(tool==7&&photoBrush||tool==9)&&!moving&&!saving);
+            zoom=new ZoomPane(deck,reset,()->(tool==-1||tool==0||tool==8&&chosenWord==null||(tool==6||tool==7)&&!spotSelected&&!photoBrush)&&!moving&&!saving,()->(tool==7&&photoBrush||tool==9||tool==10)&&!moving&&!saving);
             imageArea.addView(zoom,new LinearLayout.LayoutParams(-1,0,1));
             
             imageArea.addView(strip,new LinearLayout.LayoutParams(-1,dp(68)));
@@ -7777,6 +7777,73 @@ public class MainActivity extends Activity {
         final Button focus=option("模糊",Kind.FOCUS,()->toggle(6)),pixelate=option("马赛克",Kind.PIXELS,()->toggle(7));
         final Button textTool=option("文字",Kind.LETTER,()->{if(tool==8)select(-1);else{if(!words.empty())chosenWord=words.cues.get(words.cues.size()-1);select(8);if(words.empty())editWord(null);}});
         final Button doodleTool=option("涂鸦",Kind.DOODLE,()->toggle(9));
+        final Button liquifyTool=option("P图",Kind.LIQUIFY,()->toggle(10));
+        final ArrayList<LiquifyWarp> liquifies=new ArrayList<>();
+        final java.util.ArrayDeque<ArrayList<LiquifyWarp>> liquifyPast=new java.util.ArrayDeque<>(),liquifyFuture=new java.util.ArrayDeque<>();
+        LiquifyWarp.Builder activeLiquify;
+        boolean liquifyGesture,liquifyStarted;
+        int liquifyBrushRadius=12,liquifyPower=55;
+        final LinearLayout liquifyPanel=column();
+        final SeekBar liquifySizeBar=new SeekBar(dark),liquifyPowerBar=new SeekBar(dark);
+        final android.widget.ImageButton liquifyUndo=transportButton("撤销P图",Kind.UNDO,()->liquifyStep(false)),liquifyRedo=transportButton("重做P图",Kind.REDO,()->liquifyStep(true));
+        final Button clearLiquify=tool("清空",this::resetGroup);
+        ArrayList<LiquifyWarp> allLiquifies(){
+            ArrayList<LiquifyWarp> a=new ArrayList<>(liquifies);
+            if(activeLiquify!=null&&activeLiquify.hasMotion())a.add(activeLiquify.snapshot());
+            return a;
+        }
+        boolean drawPhotoLiquify(MotionEvent e){
+            int a=e.getActionMasked();RectF b=bounds();
+            if(a==MotionEvent.ACTION_DOWN){
+                liquifyGesture=b.contains(e.getX(),e.getY());liquifyStarted=false;activeLiquify=null;
+                brushX=e.getX();brushY=e.getY();
+                if(liquifyGesture){
+                    float rPx=(float)(Math.max(0.008,liquifyBrushRadius/100.0/zoom.zoomScale())*Math.min(b.width(),b.height()));
+                    guide.sizeHint(b,rPx,brushX,brushY);
+                }
+                return true;
+            }
+            if(a==MotionEvent.ACTION_POINTER_DOWN||a==MotionEvent.ACTION_CANCEL){
+                boolean had=liquifyStarted;
+                liquifyGesture=false;liquifyStarted=false;activeLiquify=null;
+                guide.sizeHint(null,0);if(had)render();
+                return true;
+            }
+            if(!liquifyGesture||e.getPointerCount()!=1)return true;
+            if(a==MotionEvent.ACTION_MOVE||a==MotionEvent.ACTION_UP){
+                float rNorm=(float)Math.max(0.008,liquifyBrushRadius/100.0/zoom.zoomScale());
+                float rPx=rNorm*Math.min(b.width(),b.height());
+                if(a==MotionEvent.ACTION_MOVE)guide.sizeHint(b,rPx,e.getX(),e.getY());
+                if(!liquifyStarted&&a==MotionEvent.ACTION_MOVE&&Math.hypot(e.getX()-brushX,e.getY()-brushY)*zoom.zoomScale()<touchSlop)return true;
+                if(!liquifyStarted){
+                    activeLiquify=new LiquifyWarp.Builder(rNorm,liquifyPower/100f);
+                    activeLiquify.append((brushX-b.left)/b.width(),(brushY-b.top)/b.height(),b.width(),b.height());
+                    liquifyStarted=true;
+                }
+                LiquifyWarp.Builder s=activeLiquify;
+                for(int j=0;j<e.getHistorySize();j++)s.append((e.getHistoricalX(j)-b.left)/b.width(),(e.getHistoricalY(j)-b.top)/b.height(),b.width(),b.height());
+                s.append((e.getX()-b.left)/b.width(),(e.getY()-b.top)/b.height(),b.width(),b.height());
+                if(a==MotionEvent.ACTION_UP){
+                    guide.sizeHint(null,0);
+                    if(activeLiquify!=null&&activeLiquify.hasMotion()){remember();liquifies.add(activeLiquify.finish());}
+                    activeLiquify=null;liquifyGesture=false;liquifyStarted=false;
+                    available(clearLiquify,!liquifies.isEmpty());
+                    render();
+                }else if(pending==null||pending.isDone()){
+                    render();
+                }
+            }
+            return true;
+        }
+        void liquifyStep(boolean forward){
+            java.util.ArrayDeque<ArrayList<LiquifyWarp>> src=forward?liquifyFuture:liquifyPast,dst=forward?liquifyPast:liquifyFuture;
+            if(src.isEmpty())return;
+            if(past.size()>=50)past.removeFirst();past.addLast(new Snapshot());future.clear();
+            dst.addLast(new ArrayList<>(liquifies));
+            ArrayList<LiquifyWarp> restored=src.removeLast();
+            liquifies.clear();liquifies.addAll(restored);activeLiquify=null;liquifyGesture=false;liquifyStarted=false;
+            historyButtons();available(clearLiquify,!liquifies.isEmpty());render();
+        }
         final DoodleStroke.Layer doodleLayer=new DoodleStroke.Layer(MainActivity.this);
         final ArrayList<DoodleStroke> doodles=new ArrayList<>();
         final java.util.ArrayDeque<ArrayList<DoodleStroke>> doodlePast=new java.util.ArrayDeque<>(),doodleFuture=new java.util.ArrayDeque<>();
@@ -7914,6 +7981,7 @@ public class MainActivity extends Activity {
             final ArrayList<CaptionTrack.Cue> regions=new ArrayList<>(storedPixels);final int slot=pixelSlot;
             final CaptionTrack letteringState=words;
             final ArrayList<DoodleStroke> doodleState=new ArrayList<>(doodles);
+            final ArrayList<LiquifyWarp> liquifyState=new ArrayList<>(liquifies);
             final CaptionTrack.Cue selectedWord=chosenWord;
             final int cropMode=cropId,rotateMode=rotateId,blurKind=blurShape,pixelKind=pixelShape;
             void apply(){
@@ -7924,18 +7992,19 @@ public class MainActivity extends Activity {
                 System.arraycopy(values,0,settings,0,values.length);
                 sx=look.blur.x;sy=look.blur.y;mx=mosaic.x;my=mosaic.y;
                 blurRadius=(int)Math.round(look.blur.radius*100);pixelRadius=(int)Math.round(mosaic.radius*100);photoFreeRadius=mosaic.radius;
-                blurShape=blurKind;pixelShape=pixelKind;photoPath=mosaic.path;storedPixels.clear();storedPixels.addAll(regions);pixelSlot=slot;words=letteringState;chosenWord=words.cues.contains(selectedWord)?selectedWord:null;doodles.clear();doodles.addAll(doodleState);activeDoodle=null;
+                blurShape=blurKind;pixelShape=pixelKind;photoPath=mosaic.path;storedPixels.clear();storedPixels.addAll(regions);pixelSlot=slot;words=letteringState;chosenWord=words.cues.contains(selectedWord)?selectedWord:null;doodles.clear();doodles.addAll(doodleState);activeDoodle=null;liquifies.clear();liquifies.addAll(liquifyState);activeLiquify=null;
             }
         }
         void remember(){
             if(syncing||saving||moving)return;
             if(tool==7){if(pixelPast.size()>=50)pixelPast.removeFirst();pixelPast.addLast(new Snapshot());pixelFuture.clear();}
             if(tool==9){if(doodlePast.size()>=50)doodlePast.removeFirst();doodlePast.addLast(new ArrayList<>(doodles));doodleFuture.clear();}
+            if(tool==10){if(liquifyPast.size()>=50)liquifyPast.removeFirst();liquifyPast.addLast(new ArrayList<>(liquifies));liquifyFuture.clear();}
             if(past.size()>=50)past.removeFirst();
             past.addLast(new Snapshot());future.clear();historyButtons();
         }
         void historyButtons(){
-            available(undo,!past.isEmpty());available(redo,!future.isEmpty());available(pixelUndo,!pixelPast.isEmpty());available(pixelRedo,!pixelFuture.isEmpty());available(doodleUndo,!doodlePast.isEmpty());available(doodleRedo,!doodleFuture.isEmpty());
+            available(undo,!past.isEmpty());available(redo,!future.isEmpty());available(pixelUndo,!pixelPast.isEmpty());available(pixelRedo,!pixelFuture.isEmpty());available(doodleUndo,!doodlePast.isEmpty());available(doodleRedo,!doodleFuture.isEmpty());available(liquifyUndo,!liquifyPast.isEmpty());available(liquifyRedo,!liquifyFuture.isEmpty());
         }
         void pixelStep(boolean forward){
             java.util.ArrayDeque<Snapshot> src=forward?pixelFuture:pixelPast,dst=forward?pixelPast:pixelFuture;if(src.isEmpty())return;
@@ -7946,9 +8015,10 @@ public class MainActivity extends Activity {
         void step(boolean forward){
             if(tool==7){pixelStep(forward);return;}
             if(tool==9){doodleStep(forward);return;}
+            if(tool==10){liquifyStep(forward);return;}
             java.util.ArrayDeque<Snapshot> src=forward?future:past,dst=forward?past:future;
             if(src.isEmpty())return;
-            pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();
+            pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();liquifyPast.clear();liquifyFuture.clear();
             dst.addLast(new Snapshot());src.removeLast().apply();historyButtons();
             select(inFrame()?frameTool():tool);
         }
@@ -7968,6 +8038,7 @@ public class MainActivity extends Activity {
             else if(tool==7){settings[7]=0;mx=my=.5;pixelRadius=14;photoPath=null;pixelSlot=-1;photoBrush=photoModeKind==5;pixelShape=photoModeKind;storedPixels.clear();}
             else if(tool==8){words=CaptionTrack.EMPTY;chosenWord=null;}
             else if(tool==9){doodles.clear();activeDoodle=null;}
+            else if(tool==10){liquifies.clear();activeLiquify=null;}
             else defaults();
             select(inFrame()?frameTool():tool);
         }
@@ -8089,7 +8160,9 @@ public class MainActivity extends Activity {
             doodlePanel.addView(shadeRow,matchWrap());
             doodlePanel.addView(brushControl(doodleSizeBar,1,25,doodleBrushRadius,n->{doodleBrushRadius=n;},n->{if(shown==null)return;RectF b=bounds();guide.sizeHint(n==0?null:b,(float)(Math.max(0.0015,n*0.002/zoom.zoomScale())*Math.min(b.width(),b.height())),Math.max(b.left,Math.min(b.right,zoom.centerX())),Math.max(b.top,Math.min(b.bottom,zoom.centerY())));if(n==0)syncGuide();}),matchWrap());
             updateDoodlePaletteUi();
-            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel})inner.addView(v,matchWrap());
+            liquifyPanel.addView(brushControl(liquifySizeBar,3,30,liquifyBrushRadius,n->{liquifyBrushRadius=n;},n->{if(shown==null)return;RectF b=bounds();guide.sizeHint(n==0?null:b,(float)(Math.max(0.008,n/100.0/zoom.zoomScale())*Math.min(b.width(),b.height())),Math.max(b.left,Math.min(b.right,zoom.centerX())),Math.max(b.top,Math.min(b.bottom,zoom.centerY())));if(n==0)syncGuide();}),matchWrap());
+            editorSlider(liquifyPanel,liquifyPowerBar,"力度",90,liquifyPower-10,10,()->{},(n,user)->{if(user&&!syncing&&!saving&&!moving)liquifyPower=n;},()->{});
+            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel,liquifyPanel})inner.addView(v,matchWrap());
             drawer.addView(inner);inspector.setPadding(dp(9),dp(3),dp(9),dp(6));inspector.setBackgroundColor(0xFF24252E);
             inspector.addView(drawer,new LinearLayout.LayoutParams(-1,0,1));
             controls.setPadding(0,0,0,0);controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -8108,13 +8181,18 @@ public class MainActivity extends Activity {
             controls.addView(doodleUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
             LinearLayout.LayoutParams dRedoParams=new LinearLayout.LayoutParams(dp(34),dp(30));dRedoParams.setMarginStart(dp(5));controls.addView(doodleRedo,dRedoParams);
             LinearLayout.LayoutParams dClearParams=new LinearLayout.LayoutParams(dp(56),dp(30));dClearParams.setMarginStart(dp(8));controls.addView(clearDoodle,dClearParams);
+            liquifyUndo.setImageDrawable(new EditorIcon(Kind.UNDO,ink,dp(21)));
+            liquifyRedo.setImageDrawable(new EditorIcon(Kind.REDO,ink,dp(21)));
+            controls.addView(liquifyUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
+            LinearLayout.LayoutParams lRedoParams=new LinearLayout.LayoutParams(dp(34),dp(30));lRedoParams.setMarginStart(dp(5));controls.addView(liquifyRedo,lRedoParams);
+            LinearLayout.LayoutParams lClearParams=new LinearLayout.LayoutParams(dp(56),dp(30));lClearParams.setMarginStart(dp(8));controls.addView(clearLiquify,lClearParams);
             controls.addView(actionSpace,new LinearLayout.LayoutParams(0,1,1));
 
             photoDone.setImageDrawable(new EditorIcon(Kind.DONE,ink,dp(21)));
             controls.addView(photoDone,new LinearLayout.LayoutParams(dp(44),dp(34)));
             inspector.addView(controls,new LinearLayout.LayoutParams(-1,dp(34)));
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
-            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,doodleTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
+            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,doodleTool,liquifyTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
             addRule(bottomPanel);
             Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->{if(returnAfterPhotoSave())close();else load(index);});else toast("尚无更改");});
             Button reset=actionButton("重置",false,this::resetGroup);
@@ -8133,12 +8211,12 @@ public class MainActivity extends Activity {
                 bottomPanel.setLayoutParams(landscape?new LinearLayout.LayoutParams(side,-1):matchWrap());
             }
             int bar=resizeRail(tools,landscape?side:w,h);
-            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?162:tool==7?142:126;
+            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?162:tool==10?122:tool==7?142:126;
             int height=h>0?Math.min(dp(desired),Math.max(dp(80),h-bar-dp(landscape?58:items.size()>1?242:182))):dp(desired);
             if(inspector.getLayoutParams().height!=height){inspector.getLayoutParams().height=height;inspector.requestLayout();}
         }
         void select(int id){
-            guide.sizeHint(null,0);spotGesture=false;brushGesture=false;doodleGesture=false;doodleStarted=false;activeDoodle=null;move(0);if(id!=tool){if(tool==7)parkPixel();if(inFrame()||id==-2||id==-3)zoom.clearZoom();}tool=id;if(id==7){if(settings[7]==0)pixelShape=photoModeKind;photoBrush=pixelShape==5;}spotSelected=(id==6||id==7)&&settings[id]>0;
+            guide.sizeHint(null,0);spotGesture=false;brushGesture=false;doodleGesture=false;doodleStarted=false;activeDoodle=null;liquifyGesture=false;liquifyStarted=false;activeLiquify=null;move(0);if(id!=tool){if(tool==7)parkPixel();if(inFrame()||id==-2||id==-3)zoom.clearZoom();}tool=id;if(id==7){if(settings[7]==0)pixelShape=photoModeKind;photoBrush=pixelShape==5;}spotSelected=(id==6||id==7)&&settings[id]>0;
             if(id!=8)chosenWord=null;
             crop.resetViewport();crop.setVisibility(View.GONE);
             syncing=true;
@@ -8157,21 +8235,23 @@ public class MainActivity extends Activity {
             pixelUndo.setVisibility(id==7?View.VISIBLE:View.GONE);pixelRedo.setVisibility(id==7?View.VISIBLE:View.GONE);
             doodleUndo.setVisibility(id==9?View.VISIBLE:View.GONE);doodleRedo.setVisibility(id==9?View.VISIBLE:View.GONE);
             clearDoodle.setVisibility(id==9?View.VISIBLE:View.GONE);
+            liquifyUndo.setVisibility(id==10?View.VISIBLE:View.GONE);liquifyRedo.setVisibility(id==10?View.VISIBLE:View.GONE);
+            clearLiquify.setVisibility(id==10?View.VISIBLE:View.GONE);available(clearLiquify,!liquifies.isEmpty());
             resetColor.setVisibility(id==0?View.VISIBLE:View.GONE);
             addWord.setVisibility(id==8?View.VISIBLE:View.GONE);changeWord.setVisibility(id==8?View.VISIBLE:View.GONE);
-            actionSpace.setVisibility(id==0||id==8||id==7||id==9?View.VISIBLE:View.GONE);
+            actionSpace.setVisibility(id==0||id==8||id==7||id==9||id==10?View.VISIBLE:View.GONE);
             drawer.setVisibility(id==8?View.GONE:View.VISIBLE);
             radius.setProgress(id==6?blurRadius:pixelRadius);
             ((View)bars[6].getParent()).setVisibility(id==6?View.VISIBLE:View.GONE);
             ((View)bars[7].getParent()).setVisibility(id==7?View.VISIBLE:View.GONE);
             geometry.setVisibility(inFrame()?View.VISIBLE:View.GONE);
-            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);doodlePanel.setVisibility(id==9?View.VISIBLE:View.GONE);
+            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);doodlePanel.setVisibility(id==9?View.VISIBLE:View.GONE);liquifyPanel.setVisibility(id==10?View.VISIBLE:View.GONE);
             controls.setVisibility(inFrame()?View.GONE:View.VISIBLE);
             controls.getLayoutParams().height=dp(id==7?30:34);
             photoDone.getLayoutParams().height=dp(id==7?30:34);
             inspector.setVisibility(id==-1?View.GONE:View.VISIBLE);
             icon(frame,Kind.FRAME,inFrame());icon(adjust,Kind.COLOR,id==0);
-            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);icon(doodleTool,Kind.DOODLE,id==9);
+            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);icon(doodleTool,Kind.DOODLE,id==9);icon(liquifyTool,Kind.LIQUIFY,id==10);liquifySizeBar.setProgress(liquifyBrushRadius);liquifyPowerBar.setProgress(liquifyPower-10);
             doodleShadeBar.setProgress(doodleShade);doodleSizeBar.setProgress(doodleBrushRadius);updateDoodlePaletteUi();
             syncWords();syncDoodles();
             syncing=false;drawer.scrollTo(0,0);workspace.requestLayout();render();
@@ -8235,18 +8315,18 @@ public class MainActivity extends Activity {
         void defaults(){
             cropId=rotateId=blurShape=0;pixelShape=2;blurRadius=17;pixelRadius=14;storedPixels.clear();photoPath=null;pixelSlot=-1;photoBrush=false;photoModeKind=2;photoPower=50;
             box=CropBox.FULL;flipX=flipY=false;angle=0;sx=sy=mx=my=.5;
-            java.util.Arrays.fill(settings,0);settings[2]=settings[3]=100;words=CaptionTrack.EMPTY;chosenWord=null;doodles.clear();activeDoodle=null;syncDoodles();
+            java.util.Arrays.fill(settings,0);settings[2]=settings[3]=100;words=CaptionTrack.EMPTY;chosenWord=null;doodles.clear();activeDoodle=null;liquifies.clear();activeLiquify=null;syncDoodles();
         }
         boolean dirty(){
             return angle!=0||flipX||flipY||cropId>0&&cropId<6||!box.full()||
-                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty();
+                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty()||!liquifies.isEmpty();
         }
         void refresh(){
             counter.setText(saving?"正在保存…":"图像编辑   "+(index+1)+" / "+items.size());
             strip.setVisibility(items.size()>1?View.VISIBLE:View.GONE);strip.reveal();
         }
         void load(int i){
-            past.clear();future.clear();pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();historyButtons();
+            past.clear();future.clear();pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();liquifyPast.clear();liquifyFuture.clear();historyButtons();
             index=i;defaults();zoom.clearZoom();raw=shown=null;move(0);next.setImageDrawable(null);current.setImageDrawable(null);
             select(-1);refresh();
             Bitmap hit=cache.get(items.get(i).uri);
@@ -8276,11 +8356,12 @@ public class MainActivity extends Activity {
             return new AnimationEdits(uncropped?0:!box.full()?6:cropId,angle,flipX,flipY,settings[1],settings[2],settings[3],box,settings[5],settings[4])
                 .withExposure(settings[0]).withBlur(new Spot(sx,sy,blurRadius/100.0,settings[6]));
         }
-        Bitmap paint(Bitmap source,AnimationEdits edits,ArrayList<CaptionTrack.Cue> pixels,int blurKind,CaptionTrack text,List<DoodleStroke> strokes){
+        Bitmap paint(Bitmap source,AnimationEdits edits,ArrayList<CaptionTrack.Cue> pixels,int blurKind,CaptionTrack text,List<DoodleStroke> strokes,List<LiquifyWarp> warps){
             int[] s=FrameEditor.editedSize(source.getWidth(),source.getHeight(),edits);
             Bitmap out=Bitmap.createBitmap(s[0],s[1],Bitmap.Config.ARGB_8888);
             android.graphics.Canvas canvas=new android.graphics.Canvas(out);
             FrameEditor.drawBitmap(canvas,source,Color.TRANSPARENT,edits,FrameEditor.createPaint(edits));
+            if(warps!=null&&!warps.isEmpty())LiquifyWarp.applyAll(out,warps);
             Spot.finish(out,source,blurKind==0?edits:edits.withBlur(Spot.BLUR));
             if(blurKind!=0&&edits.blur.power>0)Spot.mosaic(out,edits.blur,blurKind);
             for(CaptionTrack.Cue region:pixels)Spot.mosaic(out,region.region,region.shape);
@@ -8298,12 +8379,13 @@ public class MainActivity extends Activity {
             int ticket=++generation;
             if(pending!=null)pending.cancel(false);
             Bitmap source=raw;if(source==null)return;
-            if(!dirty()&&tool!=-2){shown=source;current.setImageBitmap(source);layoutImage();return;}
+            ArrayList<LiquifyWarp> warps=tool==-2?null:allLiquifies();
+            if(!dirty()&&(warps==null||warps.isEmpty())&&tool!=-2){shown=source;current.setImageBitmap(source);layoutImage();return;}
             AnimationEdits edits=edit(tool==-2);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=inFrame()?words:CaptionTrack.EMPTY;ArrayList<DoodleStroke> strokes=inFrame()?new ArrayList<>(doodles):null;
             pending=worker.submit(()->{
                 if(ticket!=generation)return;
                 try{
-                    Bitmap result=paint(source,edits,pixels,blurKind,text,strokes);
+                    Bitmap result=paint(source,edits,pixels,blurKind,text,strokes,warps);
                     runOnUiThread(()->{
                         if(ticket!=generation){result.recycle();return;}
                         shown=result;current.setImageBitmap(result);layoutImage();
@@ -8350,6 +8432,7 @@ public class MainActivity extends Activity {
             int a=e.getActionMasked(),slop=Math.max(1,Math.round(touchSlop/zoom.zoomScale()));
             if(tool==7&&photoBrush&&shown!=null)return drawPhotoBrush(e);
             if(tool==9&&shown!=null)return drawPhotoDoodle(e);
+            if(tool==10&&shown!=null)return drawPhotoLiquify(e);
             if(a==MotionEvent.ACTION_DOWN){
                 down=e.getX();spotDownX=down;spotDownY=e.getY();validPick=false;
                 photoTap.begin(e.getPointerId(0),down,spotDownY,e.getEventTime());
@@ -8479,10 +8562,10 @@ public class MainActivity extends Activity {
         void writeImage(Uri destination,Runnable then){
             SelectedItem source=items.get(index);String name=savedName();
             saving=true;refresh();lockPhotoControls(base,false);
-            AnimationEdits e=edit(false);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=words;ArrayList<DoodleStroke> strokes=new ArrayList<>(doodles);
+            AnimationEdits e=edit(false);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=words;ArrayList<DoodleStroke> strokes=new ArrayList<>(doodles);ArrayList<LiquifyWarp> warps=new ArrayList<>(liquifies);
             worker.execute(()->{File output=null;Bitmap full=null,result=null;
                 try{
-                    full=original(source.uri);result=paint(full,e,pixels,blurKind,text,strokes);
+                    full=original(source.uri);result=paint(full,e,pixels,blurKind,text,strokes,warps);
                     File dir=new File(getCacheDir(),"photo-edits");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("无法创建编辑缓存");
                     output=File.createTempFile("photo-",".png",dir);
                     try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)){if(!result.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("PNG 编码失败");}
@@ -16088,7 +16171,7 @@ public class MainActivity extends Activity {
         List<OtherFeatureItem> items = new ArrayList<>();
         items.add(new OtherFeatureItem(
                 "身份证复印件制作",
-                "正反面排版 · 自动裁切 · 白底 A4 打印页",
+                "正反面排版",
                 () -> {
                     if (idCardDialog != null) idCardDialog.dismiss();
                     idCardDialog = new IdCardCopyDialog();
@@ -16233,7 +16316,7 @@ public class MainActivity extends Activity {
             uploadPanel.setClipChildren(false);
             uploadPanel.setClipToPadding(false);
 
-            TextView guide = text("点按图片可调四角或旋转，长按拖动换序", 13, SECONDARY_TEXT, false);
+            TextView guide = text("点击图片可继续编辑；长按拖动换序", 13, SECONDARY_TEXT, false);
             guide.setPadding(0, 0, 0, dp(10));
             uploadPanel.addView(guide, matchWrap());
 
@@ -16577,20 +16660,15 @@ public class MainActivity extends Activity {
         private void showSlotActionDialog(int slotIndex, boolean isReplace) {
             if(loading||exporting)return;
             if (isReplace) {
-                String[] options={"四角校正","自由裁剪","向右旋转 90°","撤销手动调整","重新拍摄","重新上传"};
+                String[] options={"裁剪/校正","撤销手动调整","重新拍摄","重新上传"};
                 new AlertDialog.Builder(MainActivity.this)
                         .setTitle("修改身份证图片")
                         .setItems(options,(d,which)->{
                             int i=slotIndex;
-                            if(which==0)adjustCorners(i);
-                            if(which==1)openManualCropDialog(i);
-                            if(which==2){
-                                if(adjusted[i]!=null)adjusted[i]=CardEdges.shift(adjusted[i],6);
-                                setManual(i,IdCardProcessor.rotate(processedBitmaps[i]));
-                            }
-                            if(which==3){manualCropped[i]=false;adjusted[i]=null;reprocessAllSlots();}
-                            if(which==4)launchCamera(i);
-                            if(which==5)launchImagePicker(i);
+                            if(which==0)openCropAndCornerDialog(i);
+                            if(which==1){manualCropped[i]=false;adjusted[i]=null;reprocessAllSlots();}
+                            if(which==2)launchCamera(i);
+                            if(which==3)launchImagePicker(i);
                         }).show();
             } else {
                 String[] options = new String[]{"拍摄", "从相册上传"};
@@ -16609,42 +16687,12 @@ public class MainActivity extends Activity {
             processedBitmaps[index]=bitmap;manualCropped[index]=true;
             updateSlotUi(index);refreshPreview();
         }
-        private void adjustCorners(int i){
-            Bitmap src=rawBitmaps[i];if(src==null)return;
-            android.app.Dialog editor=new android.app.Dialog(MainActivity.this,android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-            LinearLayout panel=new LinearLayout(MainActivity.this);
-            panel.setOrientation(LinearLayout.VERTICAL);panel.setFitsSystemWindows(true);panel.setBackgroundColor(0xFF14161D);
-            TextView title=text("拖动四角贴合卡边，黄点对应成品左上角",14,Color.WHITE,false);
-            title.setGravity(Gravity.CENTER);title.setPadding(dp(8),dp(16),dp(8),dp(4));
-            panel.addView(title,matchWrap());
-            CornerView corners=new CornerView(MainActivity.this,src,adjusted[i]!=null?adjusted[i]:detected[i]);
-            panel.addView(corners,new LinearLayout.LayoutParams(-1,0,1));
-            LinearLayout tools=horizontalRow();
-            String[] labels={"取消","重置","转向","完成"};
-            for(int k=0;k<labels.length;k++){
-                int action=k;
-                TextView btn=text(labels[k],15,k==3?0xFF9FA6FF:Color.WHITE,k==3);
-                btn.setGravity(Gravity.CENTER);
-                tools.addView(btn,new LinearLayout.LayoutParams(0,dp(56),1));
-                btn.setOnClickListener(v->{
-                    if(action==0)editor.dismiss();
-                    if(action==1)corners.reset();
-                    if(action==2)corners.rotate();
-                    if(action==3){
-                        double[] q=corners.points();Bitmap result=IdCardProcessor.warp(src,q);
-                        if(result!=null){adjusted[i]=q;setManual(i,result);editor.dismiss();}
-                        else toast("请重新调整四角");
-                    }
-                });
-            }
-            panel.addView(tools,matchWrap());editor.setContentView(panel);editor.show();
-        }
 
-        private void openManualCropDialog(final int slotIndex) {
+        private void openCropAndCornerDialog(final int slotIndex) {
             final Bitmap source = rawBitmaps[slotIndex] != null ? rawBitmaps[slotIndex] : processedBitmaps[slotIndex];
             if (source == null || source.isRecycled()) return;
 
-            final android.app.Dialog cropDlg = new android.app.Dialog(
+            final android.app.Dialog editor = new android.app.Dialog(
                     MainActivity.this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
 
             LinearLayout container = new LinearLayout(MainActivity.this);
@@ -16652,79 +16700,128 @@ public class MainActivity extends Activity {
             container.setBackgroundColor(0xFF14161D);
             container.setFitsSystemWindows(true);
 
-            // Top bar
-            LinearLayout top = horizontalRow();
-            top.setGravity(Gravity.CENTER_VERTICAL);
-            top.setPadding(dp(12), dp(8), dp(12), dp(8));
-            TextView cancelBtn = text("取消", 15, 0xFFE2E5EE, false);
-            cancelBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-            cancelBtn.setOnClickListener(v -> cropDlg.dismiss());
-            top.addView(cancelBtn, new LinearLayout.LayoutParams(-2, -2));
+            // Top single-line hint
+            final TextView topHint = text("双指缩放旋转 · 拖动边角裁剪", 14, Color.WHITE, false);
+            topHint.setGravity(Gravity.CENTER);
+            topHint.setSingleLine(true);
+            topHint.setPadding(dp(12), dp(14), dp(12), dp(6));
+            container.addView(topHint, matchWrap());
 
-            TextView cropTitle = text("自由裁剪（双指缩放 · 拖动边角）", 14, 0xFFFFFFFF, true);
-            cropTitle.setGravity(Gravity.CENTER);
-            top.addView(cropTitle, new LinearLayout.LayoutParams(0, -2, 1));
-
-            TextView doneBtn = text("完成", 15, 0xFF8C8CFF, true);
-            doneBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-            top.addView(doneBtn, new LinearLayout.LayoutParams(-2, -2));
-            container.addView(top, matchWrap());
-
-            // Interactive crop canvas
+            // Center stage holding both crop view (default) and corner correction view
+            FrameLayout stage = new FrameLayout(MainActivity.this);
             final IdCardCropView cropView = new IdCardCropView(MainActivity.this);
             cropView.setBitmap(source);
-            container.addView(cropView, new LinearLayout.LayoutParams(-1, 0, 1));
+            final CornerView cornerView = new CornerView(
+                    MainActivity.this, source, adjusted[slotIndex] != null ? adjusted[slotIndex] : detected[slotIndex]);
+            cornerView.setVisibility(View.GONE);
+            stage.addView(cropView, new FrameLayout.LayoutParams(-1, -1));
+            stage.addView(cornerView, new FrameLayout.LayoutParams(-1, -1));
+            container.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
 
-            // Bottom toolbar: Ratio toggle, Rotate 90, Reset
-            LinearLayout bottom = horizontalRow();
-            bottom.setGravity(Gravity.CENTER);
-            bottom.setPadding(dp(16), dp(10), dp(16), dp(16));
+            // Mode & crop ratio row
+            LinearLayout modeRow = horizontalRow();
+            modeRow.setGravity(Gravity.CENTER);
+            modeRow.setPadding(dp(12), dp(8), dp(12), dp(4));
 
+            final boolean[] cornerMode = {false};
             final boolean[] locked = {false};
-            TextView ratioBtn = text("自由比例", 13, 0xFFFFFFFF, false);
+
+            final TextView cropTab = text("裁剪", 13, Color.WHITE, true);
+            cropTab.setPadding(dp(16), dp(8), dp(16), dp(8));
+            final TextView cornerTab = text("四角校正", 13, Color.WHITE, false);
+            cornerTab.setPadding(dp(16), dp(8), dp(16), dp(8));
+            final TextView ratioBtn = text("自由比例", 13, Color.WHITE, false);
             ratioBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
             ratioBtn.setBackground(roundRect(0xFF282C38, 12));
+
+            Runnable syncModeUi = () -> {
+                boolean isCorner = cornerMode[0];
+                topHint.setText(isCorner ? "拖动四角贴合边缘位置" : "双指缩放旋转 · 拖动边角裁剪");
+                cropView.setVisibility(isCorner ? View.GONE : View.VISIBLE);
+                cornerView.setVisibility(isCorner ? View.VISIBLE : View.GONE);
+                ratioBtn.setVisibility(isCorner ? View.GONE : View.VISIBLE);
+                cropTab.setBackground(roundRect(isCorner ? 0xFF282C38 : 0xFF5757D9, 12));
+                cornerTab.setBackground(roundRect(isCorner ? 0xFF5757D9 : 0xFF282C38, 12));
+                cropTab.setTypeface(null, isCorner ? android.graphics.Typeface.NORMAL : android.graphics.Typeface.BOLD);
+                cornerTab.setTypeface(null, isCorner ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+            };
+            cropTab.setOnClickListener(v -> {
+                if (cornerMode[0]) { cornerMode[0] = false; syncModeUi.run(); }
+            });
+            cornerTab.setOnClickListener(v -> {
+                if (!cornerMode[0]) { cornerMode[0] = true; syncModeUi.run(); }
+            });
             ratioBtn.setOnClickListener(v -> {
                 locked[0] = !locked[0];
                 cropView.setLockIdAspect(locked[0]);
                 ratioBtn.setText(locked[0] ? "身份证比例" : "自由比例");
             });
 
-            TextView rotateBtn = text("旋转 90°", 13, 0xFFFFFFFF, false);
-            rotateBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-            rotateBtn.setBackground(roundRect(0xFF282C38, 12));
-            rotateBtn.setOnClickListener(v -> cropView.rotate90());
+            LinearLayout.LayoutParams lpTab1 = new LinearLayout.LayoutParams(-2, -2);
+            lpTab1.setMarginEnd(dp(10));
+            modeRow.addView(cropTab, lpTab1);
+            LinearLayout.LayoutParams lpTab2 = new LinearLayout.LayoutParams(-2, -2);
+            lpTab2.setMarginEnd(dp(10));
+            modeRow.addView(cornerTab, lpTab2);
+            modeRow.addView(ratioBtn, new LinearLayout.LayoutParams(-2, -2));
+            container.addView(modeRow, matchWrap());
+            syncModeUi.run();
 
-            TextView resetBtn = text("重置", 13, 0xFFFFFFFF, false);
-            resetBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
-            resetBtn.setBackground(roundRect(0xFF282C38, 12));
-            resetBtn.setOnClickListener(v -> {
-                locked[0] = false;
-                ratioBtn.setText("自由比例");
-                cropView.setLockIdAspect(false);
-                cropView.resetAll();
+            // Shared bottom action bar: 取消, 重置, 旋转, 完成
+            LinearLayout actions = horizontalRow();
+            String[] labels = {"取消", "重置", "旋转", "完成"};
+            for (int k = 0; k < labels.length; k++) {
+                final int act = k;
+                TextView btn = text(labels[k], 15, k == 3 ? 0xFF9FA6FF : Color.WHITE, k == 3);
+                btn.setGravity(Gravity.CENTER);
+                actions.addView(btn, new LinearLayout.LayoutParams(0, dp(54), 1));
+                btn.setOnClickListener(v -> {
+                    if (act == 0) {
+                        editor.dismiss();
+                    } else if (act == 1) {
+                        if (cornerMode[0]) {
+                            cornerView.reset();
+                        } else {
+                            locked[0] = false;
+                            ratioBtn.setText("自由比例");
+                            cropView.setLockIdAspect(false);
+                            cropView.resetAll();
+                        }
+                    } else if (act == 2) {
+                        if (cornerMode[0]) cornerView.rotate90();
+                        else cropView.rotate90();
+                    } else if (act == 3) {
+                        if (cornerMode[0]) {
+                            double[] q = cornerView.points();
+                            Bitmap result = IdCardProcessor.warp(cornerView.currentBitmap(), q);
+                            if (result != null) {
+                                adjusted[slotIndex] = cornerView.isRotated() ? null : q;
+                                setManual(slotIndex, result);
+                                editor.dismiss();
+                            } else {
+                                toast("请重新调整四角");
+                            }
+                        } else {
+                            Bitmap cropped = cropView.cropBitmap();
+                            if (cropped != null) {
+                                adjusted[slotIndex] = null;
+                                setManual(slotIndex, cropped);
+                            }
+                            editor.dismiss();
+                        }
+                    }
+                });
+            }
+            container.addView(actions, matchWrap());
+
+            editor.setOnDismissListener(d -> {
+                cropView.release();
+                cornerView.release();
             });
-
-            LinearLayout.LayoutParams toolLp1 = new LinearLayout.LayoutParams(-2, -2);
-            toolLp1.setMarginEnd(dp(12));
-            bottom.addView(ratioBtn, toolLp1);
-            LinearLayout.LayoutParams toolLp2 = new LinearLayout.LayoutParams(-2, -2);
-            toolLp2.setMarginEnd(dp(12));
-            bottom.addView(rotateBtn, toolLp2);
-            bottom.addView(resetBtn, new LinearLayout.LayoutParams(-2, -2));
-            container.addView(bottom, matchWrap());
-
-            doneBtn.setOnClickListener(v -> {
-                Bitmap cropped = cropView.cropBitmap();
-                if(cropped!=null){adjusted[slotIndex]=null;setManual(slotIndex,cropped);}
-                cropDlg.dismiss();
-            });
-
-            cropDlg.setOnDismissListener(d -> cropView.release());
-            cropDlg.setContentView(container);
-            cropDlg.show();
-            if (cropDlg.getWindow() != null) {
-                cropDlg.getWindow().setLayout(
+            editor.setContentView(container);
+            editor.show();
+            if (editor.getWindow() != null) {
+                editor.getWindow().setLayout(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT);
             }
@@ -16864,7 +16961,7 @@ public class MainActivity extends Activity {
             boolean any = processedBitmaps[0] != null || processedBitmaps[1] != null;
             boolean missed=false;
             for(int i=0;i<2;i++)missed|=rawBitmaps[i]!=null&&!manualCropped[i]&&autoCards[i]==null;
-            String info=loading?"正在读取图片…":autoCropEnabled&&missed?"边缘不明确的图片已保留全图，可点按图片调整四角。":"";
+            String info=loading?"正在读取图片…":autoCropEnabled&&missed?"边缘不明确的图片已保留全图，可点击图片继续编辑。":"";
             cropInfo.setText(info);
             cropInfo.setVisibility(info.isEmpty()?View.GONE:View.VISIBLE);
             exportButton.setEnabled(any&&!exporting&&!loading);
@@ -24069,7 +24166,7 @@ import android.graphics.drawable.Drawable;
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
     enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, LETTER, OVERLAY,
-                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
+                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, LIQUIFY, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
     private final int extent;
@@ -24143,6 +24240,10 @@ final class EditorIcon extends Drawable {
                 p.moveTo(4,20);p.lineTo(6.5f,13.5f);p.lineTo(16.5f,3.5f);p.lineTo(20.5f,7.5f);p.lineTo(10.5f,17.5f);p.close();
                 line(14.5f,5.5f,18.5f,9.5f);
                 p.moveTo(13,20);p.cubicTo(15.5f,18,17.5f,22,20.5f,19.5f);break;
+            case LIQUIFY:
+                p.addCircle(12,12,9,Path.Direction.CW);
+                p.moveTo(7.5f,12);p.cubicTo(9.5f,8.5f,14.5f,15.5f,16.5f,12);
+                p.moveTo(14.5f,9.5f);p.lineTo(17,12);p.lineTo(14.5f,14.5f);break;
             case FOCUS:
                 p.addCircle(12,12,4,Path.Direction.CW);
                 for(int i=0;i<8;i++)p.addArc(2,2,22,22,45*i,28);
@@ -27417,6 +27518,283 @@ public class DoodleStrokeTest {
     }
 }
 ''',
+    'app/src/main/java/com/qi/formatconverter/LiquifyWarp.java': r'''package com.qi.formatconverter;
+
+import android.graphics.Bitmap;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Resolution-independent Photoshop-style Forward Warp (Liquify / P图) strokes.
+ * Stores normalized coordinates in [0, 1] and normalized radius relative to min(w, h).
+ * Applies inverse backward-mapping in reverse stroke order with single-pass bilinear
+ * sampling so repeated strokes never accumulate blur and work identically on preview
+ * and full-resolution export.
+ */
+final class LiquifyWarp {
+    final float radius;
+    final float strength;
+    final float[] points;
+
+    LiquifyWarp(float radius, float strength, float[] points) {
+        this.radius = (float) CropBox.clamp(radius, 0.008, 0.45);
+        this.strength = (float) CropBox.clamp(strength, 0.05, 1.0);
+        this.points = points == null ? new float[0] : points;
+    }
+
+    boolean hasMotion() {
+        return points.length >= 4;
+    }
+
+    static final class Builder {
+        final float radius;
+        final float strength;
+        private float[] data = new float[32];
+        private int size;
+
+        Builder(float radius, float strength) {
+            this.radius = (float) CropBox.clamp(radius, 0.008, 0.45);
+            this.strength = (float) CropBox.clamp(strength, 0.05, 1.0);
+        }
+
+        boolean hasMotion() {
+            return size >= 4;
+        }
+
+        void append(double px, double py, double viewW, double viewH) {
+            float nx = (float) CropBox.clamp(px, 0, 1);
+            float ny = (float) CropBox.clamp(py, 0, 1);
+            if (size >= 2) {
+                double minDist = Math.max(1.5, radius * Math.min(viewW, viewH) * 0.08);
+                if (Math.hypot((nx - data[size - 2]) * viewW, (ny - data[size - 1]) * viewH) < minDist) {
+                    return;
+                }
+            }
+            if (size + 2 > data.length) {
+                data = Arrays.copyOf(data, data.length * 2);
+            }
+            data[size++] = nx;
+            data[size++] = ny;
+        }
+
+        LiquifyWarp snapshot() {
+            return new LiquifyWarp(radius, strength, Arrays.copyOf(data, size));
+        }
+
+        LiquifyWarp finish() {
+            return snapshot();
+        }
+    }
+
+    private static final class CompiledStroke {
+        final float r2, invR2;
+        final float minX, minY, maxX, maxY;
+        final float[] steps; // [cx, cy, vx, vy] repeated
+        final int stepCount;
+
+        CompiledStroke(float r2, float invR2, float minX, float minY, float maxX, float maxY, float[] steps, int stepCount) {
+            this.r2 = r2;
+            this.invR2 = invR2;
+            this.minX = minX;
+            this.minY = minY;
+            this.maxX = maxX;
+            this.maxY = maxY;
+            this.steps = steps;
+            this.stepCount = stepCount;
+        }
+    }
+
+    static void applyAll(Bitmap bitmap, List<LiquifyWarp> warps) {
+        if (bitmap == null || bitmap.isRecycled() || warps == null || warps.isEmpty()) return;
+        int w = bitmap.getWidth(), h = bitmap.getHeight();
+        if (w < 2 || h < 2) return;
+        int[] pixels = new int[w * h];
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h);
+        if (applyPixels(pixels, w, h, warps)) {
+            bitmap.setPixels(pixels, 0, w, 0, 0, w, h);
+        }
+    }
+
+    static boolean applyPixels(int[] pixels, int w, int h, List<LiquifyWarp> warps) {
+        if (pixels == null || w < 2 || h < 2 || warps == null || warps.isEmpty()) return false;
+        int minSide = Math.min(w, h);
+        CompiledStroke[] compiled = new CompiledStroke[warps.size()];
+        int count = 0;
+        float dirtyMinX = w, dirtyMinY = h, dirtyMaxX = -1, dirtyMaxY = -1;
+
+        for (int i = 0; i < warps.size(); i++) {
+            LiquifyWarp warp = warps.get(i);
+            if (warp == null || !warp.hasMotion()) continue;
+            float rPx = Math.max(2f, warp.radius * minSide);
+            float r2 = rPx * rPx;
+            float invR2 = 1f / r2;
+            float effStrength = warp.strength * 0.72f;
+            float maxPush = rPx * 0.45f;
+            float stepLimit = Math.max(1f, rPx * 0.25f);
+
+            float[] buf = new float[64];
+            int stepCount = 0;
+            float sMinX = w, sMinY = h, sMaxX = -1, sMaxY = -1;
+            float[] pts = warp.points;
+            for (int p = 0; p + 3 < pts.length; p += 2) {
+                float ax = pts[p] * (w - 1);
+                float ay = pts[p + 1] * (h - 1);
+                float bx = pts[p + 2] * (w - 1);
+                float by = pts[p + 3] * (h - 1);
+                float segDx = bx - ax, segDy = by - ay;
+                float segLen = (float) Math.hypot(segDx, segDy);
+                if (segLen < 0.25f) continue;
+                int sub = Math.max(1, Math.min(64, (int) Math.ceil(segLen / stepLimit)));
+                float dx = segDx / sub, dy = segDy / sub;
+                float vx = dx * effStrength, vy = dy * effStrength;
+                float vLen = (float) Math.hypot(vx, vy);
+                if (vLen > maxPush && vLen > 0f) {
+                    float scale = maxPush / vLen;
+                    vx *= scale;
+                    vy *= scale;
+                }
+                for (int s = 1; s <= sub; s++) {
+                    float cx = ax + dx * s;
+                    float cy = ay + dy * s;
+                    int pos = stepCount * 4;
+                    if (pos + 4 > buf.length) buf = Arrays.copyOf(buf, buf.length * 2);
+                    buf[pos] = cx;
+                    buf[pos + 1] = cy;
+                    buf[pos + 2] = vx;
+                    buf[pos + 3] = vy;
+                    stepCount++;
+                    if (cx - rPx < sMinX) sMinX = cx - rPx;
+                    if (cy - rPx < sMinY) sMinY = cy - rPx;
+                    if (cx + rPx > sMaxX) sMaxX = cx + rPx;
+                    if (cy + rPx > sMaxY) sMaxY = cy + rPx;
+                }
+            }
+            if (stepCount == 0) continue;
+            compiled[count++] = new CompiledStroke(r2, invR2, sMinX, sMinY, sMaxX, sMaxY, buf, stepCount);
+            if (sMinX < dirtyMinX) dirtyMinX = sMinX;
+            if (sMinY < dirtyMinY) dirtyMinY = sMinY;
+            if (sMaxX > dirtyMaxX) dirtyMaxX = sMaxX;
+            if (sMaxY > dirtyMaxY) dirtyMaxY = sMaxY;
+        }
+        if (count == 0) return false;
+
+        int x0 = Math.max(0, (int) Math.floor(dirtyMinX));
+        int y0 = Math.max(0, (int) Math.floor(dirtyMinY));
+        int x1 = Math.min(w - 1, (int) Math.ceil(dirtyMaxX));
+        int y1 = Math.min(h - 1, (int) Math.ceil(dirtyMaxY));
+        if (x0 > x1 || y0 > y1) return false;
+
+        int[] src = pixels.clone();
+        int maxXIdx = w - 1, maxYIdx = h - 1;
+        for (int y = y0; y <= y1; y++) {
+            int rowOffset = y * w;
+            for (int x = x0; x <= x1; x++) {
+                float sx = x, sy = y;
+                boolean moved = false;
+                for (int k = count - 1; k >= 0; k--) {
+                    CompiledStroke st = compiled[k];
+                    if (sx < st.minX || sx > st.maxX || sy < st.minY || sy > st.maxY) continue;
+                    float r2 = st.r2, invR2 = st.invR2;
+                    float[] steps = st.steps;
+                    for (int s = (st.stepCount - 1) * 4; s >= 0; s -= 4) {
+                        float dx = sx - steps[s];
+                        float dy = sy - steps[s + 1];
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 < r2) {
+                            float u = 1f - d2 * invR2;
+                            float falloff = u * u;
+                            sx -= falloff * steps[s + 2];
+                            sy -= falloff * steps[s + 3];
+                            moved = true;
+                        }
+                    }
+                }
+                if (moved) {
+                    pixels[rowOffset + x] = sampleBilinear(src, w, maxXIdx, maxYIdx, sx, sy);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int sampleBilinear(int[] src, int w, int maxX, int maxY, float sx, float sy) {
+        if (sx < 0f) sx = 0f; else if (sx > maxX) sx = maxX;
+        if (sy < 0f) sy = 0f; else if (sy > maxY) sy = maxY;
+        int ix = (int) sx, iy = (int) sy;
+        int ix1 = ix < maxX ? ix + 1 : maxX;
+        int iy1 = iy < maxY ? iy + 1 : maxY;
+        float fx = sx - ix, fy = sy - iy;
+        float omx = 1f - fx, omy = 1f - fy;
+        float w00 = omx * omy, w10 = fx * omy, w01 = omx * fy, w11 = fx * fy;
+
+        int row0 = iy * w, row1 = iy1 * w;
+        int c00 = src[row0 + ix], c10 = src[row0 + ix1];
+        int c01 = src[row1 + ix], c11 = src[row1 + ix1];
+
+        int a = Math.round(((c00 >>> 24) & 255) * w00 + ((c10 >>> 24) & 255) * w10 + ((c01 >>> 24) & 255) * w01 + ((c11 >>> 24) & 255) * w11);
+        int r = Math.round(((c00 >>> 16) & 255) * w00 + ((c10 >>> 16) & 255) * w10 + ((c01 >>> 16) & 255) * w01 + ((c11 >>> 16) & 255) * w11);
+        int g = Math.round(((c00 >>> 8) & 255) * w00 + ((c10 >>> 8) & 255) * w10 + ((c01 >>> 8) & 255) * w01 + ((c11 >>> 8) & 255) * w11);
+        int b = Math.round((c00 & 255) * w00 + (c10 & 255) * w10 + (c01 & 255) * w01 + (c11 & 255) * w11);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/LiquifyWarpTest.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import java.util.Arrays;
+import java.util.Collections;
+import static org.junit.Assert.*;
+
+public class LiquifyWarpTest {
+    @Test public void pushingRightMovesFeatureRightAndLeavesOutsideUntouched() {
+        int w = 100, h = 100;
+        int[] pixels = new int[w * h];
+        Arrays.fill(pixels, 0xFF000000);
+        // Vertical white stripe at x = 40..44
+        for (int y = 0; y < h; y++) {
+            for (int x = 40; x <= 44; x++) pixels[y * w + x] = 0xFFFFFFFF;
+        }
+        // Push right from x=0.42 to x=0.52 at y=0.50 with radius 0.15
+        LiquifyWarp warp = new LiquifyWarp(0.15f, 0.8f, new float[]{0.42f, 0.50f, 0.52f, 0.50f});
+        assertTrue(LiquifyWarp.applyPixels(pixels, w, h, Collections.singletonList(warp)));
+        // Pixel at (48, 50) was black, now should have white pushed into it
+        int rPushed = (pixels[50 * w + 48] >>> 16) & 255;
+        assertTrue("Expected bright pixel pushed right, got " + rPushed, rPushed > 100);
+        // Far corner (5, 5) outside radius must remain untouched black
+        assertEquals(0xFF000000, pixels[5 * w + 5]);
+        // Stripe far away vertically (x=42, y=5) must remain untouched white
+        assertEquals(0xFFFFFFFF, pixels[5 * w + 42]);
+    }
+
+    @Test public void builderClampsAndDecimatesAndFreezesSnapshot() {
+        LiquifyWarp.Builder b = new LiquifyWarp.Builder(0.10f, 0.6f);
+        assertFalse(b.hasMotion());
+        b.append(-0.2, 1.3, 500, 500);
+        assertFalse(b.hasMotion());
+        b.append(0.0001, 0.9999, 500, 500);
+        assertFalse(b.hasMotion());
+        b.append(0.3, 0.7, 500, 500);
+        assertTrue(b.hasMotion());
+        LiquifyWarp snap = b.snapshot();
+        assertEquals(4, snap.points.length);
+        assertEquals(0f, snap.points[0], 1e-6f);
+        assertEquals(1f, snap.points[1], 1e-6f);
+        b.append(0.6, 0.4, 500, 500);
+        assertEquals(4, snap.points.length);
+    }
+
+    @Test public void handlesBoundaryDragAndEmptyInputSafely() {
+        int w = 64, h = 64;
+        int[] pixels = new int[w * h];
+        Arrays.fill(pixels, 0xFF336699);
+        assertFalse(LiquifyWarp.applyPixels(pixels, w, h, Collections.emptyList()));
+        LiquifyWarp edge = new LiquifyWarp(0.25f, 1.0f, new float[]{0f, 0f, 0.2f, 0.2f});
+        assertTrue(LiquifyWarp.applyPixels(pixels, w, h, Collections.singletonList(edge)));
+        assertEquals(0xFF336699, pixels[0]);
+    }
+}
+''',
     'app/src/main/java/com/qi/formatconverter/IdCardPhotoProvider.java': r'''package com.qi.formatconverter;
 
 import android.content.ContentProvider;
@@ -27810,6 +28188,8 @@ import android.view.*;
 // Drag points in source coordinates. Reject crossed or collapsed quads.
 final class CornerView extends View {
     private final Bitmap src;
+    private Bitmap work;
+    private int rotSteps;
     private final float density;
     private final RectF box=new RectF();
     private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
@@ -27818,28 +28198,47 @@ final class CornerView extends View {
     private double[] q;
     private int handle=-1;
     CornerView(Context context,Bitmap source,double[] initial){
-        super(context);density=getResources().getDisplayMetrics().density;src=source;
+        super(context);density=getResources().getDisplayMetrics().density;src=source;work=source;
         start=initial==null?new double[]{.04,.04,.96,.04,.96,.96,.04,.96}:initial.clone();
         reset();
     }
-    void reset(){q=start.clone();invalidate();}
-    void rotate(){q=CardEdges.shift(q,6);invalidate();}
+    Bitmap currentBitmap(){return work;}
+    boolean isRotated(){return (rotSteps&3)!=0;}
+    void reset(){
+        if(work!=null&&work!=src&&!work.isRecycled())work.recycle();
+        work=src;rotSteps=0;q=start.clone();invalidate();
+    }
+    void release(){
+        if(work!=null&&work!=src&&!work.isRecycled())work.recycle();
+        work=src;
+    }
+    void rotate90(){
+        if(work==null||work.isRecycled())return;
+        Bitmap rot=IdCardProcessor.rotate(work);
+        if(rot!=work&&work!=src&&!work.isRecycled())work.recycle();
+        work=rot;rotSteps=(rotSteps+1)&3;
+        double[] mapped=new double[8];
+        for(int i=0;i<8;i+=2){mapped[i]=1.0-q[i+1];mapped[i+1]=q[i];}
+        q=CardEdges.shift(mapped,6);
+        invalidate();
+    }
     double[] points(){return q.clone();}
     private float x(int i){return box.left+(float)q[i]*box.width();}
     private float y(int i){return box.top+(float)q[i+1]*box.height();}
     @Override protected void onDraw(Canvas c){
-        float fit=Math.min((getWidth()-44*density)/src.getWidth(),(getHeight()-44*density)/src.getHeight());
+        if(work==null||work.isRecycled())return;
+        float fit=Math.min((getWidth()-44*density)/work.getWidth(),(getHeight()-44*density)/work.getHeight());
         if(fit<=0)return;
-        float dx=src.getWidth()*fit*.5f,dy=src.getHeight()*fit*.5f;
+        float dx=work.getWidth()*fit*.5f,dy=work.getHeight()*fit*.5f;
         box.set(getWidth()*.5f-dx,getHeight()*.5f-dy,getWidth()*.5f+dx,getHeight()*.5f+dy);
-        paint.setColor(Color.WHITE);c.drawBitmap(src,null,box,paint);
+        paint.setColor(Color.WHITE);c.drawBitmap(work,null,box,paint);
         outline.rewind();outline.moveTo(x(0),y(0));
         for(int i=2;i<8;i+=2)outline.lineTo(x(i),y(i));
         outline.close();c.save();c.clipOutPath(outline);c.drawColor(0x74000000);c.restore();
         paint.setColor(0xFF65E0C3);paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(2*density);c.drawPath(outline,paint);paint.setStyle(Paint.Style.FILL);
         for(int i=0;i<8;i+=2){
-            paint.setColor(i==0?0xFFFFD060:0xFF65E0C3);
+            paint.setColor(0xFF65E0C3);
             c.drawCircle(x(i),y(i),(handle==i?11:8)*density,paint);
             paint.setColor(0xFF192339);c.drawCircle(x(i),y(i),3*density,paint);
         }
@@ -28064,8 +28463,12 @@ final class IdCardCropView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final float density;
 
+    private float baseFit = 1f;
     private float zoomScale = 1f;
     private float startScale = 1f;
+    private float freeAngle = 0f;
+    private float startFreeAngle = 0f;
+    private float pinchAngle = 0f;
     private float downX, downY, pinchSpan, pinchMidX, pinchMidY;
     private int dragEdges = 0; // bitmask: 1=L, 2=T, 4=R, 8=B, 16=MOVE_IMAGE
     private boolean pinching = false;
@@ -28149,11 +28552,13 @@ final class IdCardCropView extends View {
         float left = (getWidth() - dispW) * 0.5f;
         float top = (getHeight() - dispH) * 0.5f;
 
+        baseFit = fit;
         baseImageRect.set(left, top, left + dispW, top + dispH);
         imageMatrix.reset();
         imageMatrix.postScale(fit, fit);
         imageMatrix.postTranslate(left, top);
         zoomScale = 1f;
+        freeAngle = 0f;
         updateCurrentImageRect();
 
         cropBox.set(baseImageRect);
@@ -28205,32 +28610,47 @@ final class IdCardCropView extends View {
         }
     }
 
+    private static float normalizeAngle(float deg) {
+        while (deg > 180f) deg -= 360f;
+        while (deg < -180f) deg += 360f;
+        return deg;
+    }
+
     private void clampImageToCoverBox() {
         updateCurrentImageRect();
         float dx = 0f, dy = 0f;
-        if (currentImageRect.left > cropBox.left) dx = cropBox.left - currentImageRect.left;
-        else if (currentImageRect.right < cropBox.right) dx = cropBox.right - currentImageRect.right;
-        if (currentImageRect.top > cropBox.top) dy = cropBox.top - currentImageRect.top;
-        else if (currentImageRect.bottom < cropBox.bottom) dy = cropBox.bottom - currentImageRect.bottom;
+        if (Math.abs(freeAngle) < 0.01f && zoomScale >= 1f) {
+            if (currentImageRect.left > cropBox.left) dx = cropBox.left - currentImageRect.left;
+            else if (currentImageRect.right < cropBox.right) dx = cropBox.right - currentImageRect.right;
+            if (currentImageRect.top > cropBox.top) dy = cropBox.top - currentImageRect.top;
+            else if (currentImageRect.bottom < cropBox.bottom) dy = cropBox.bottom - currentImageRect.bottom;
+        } else {
+            float cx = currentImageRect.centerX(), cy = currentImageRect.centerY();
+            if (cx < cropBox.left) dx = cropBox.left - cx;
+            else if (cx > cropBox.right) dx = cropBox.right - cx;
+            if (cy < cropBox.top) dy = cropBox.top - cy;
+            else if (cy > cropBox.bottom) dy = cropBox.bottom - cy;
+        }
         if (dx != 0f || dy != 0f) {
             imageMatrix.postTranslate(dx, dy);
             updateCurrentImageRect();
         }
     }
 
-    /** Extracts the exact cropped region from the full-resolution source bitmap. */
+    /** Extracts the exact cropped region (including free rotation, zoom, and pan) from the source bitmap. */
     Bitmap cropBitmap() {
         if (bitmap == null || cropBox.isEmpty()) return null;
-        if (!imageMatrix.invert(inverseMatrix)) return null;
-        RectF srcRect = new RectF(cropBox);
-        inverseMatrix.mapRect(srcRect);
-        int bw = bitmap.getWidth(), bh = bitmap.getHeight();
-        int x0 = Math.max(0, Math.min(bw - 1, Math.round(srcRect.left)));
-        int y0 = Math.max(0, Math.min(bh - 1, Math.round(srcRect.top)));
-        int x1 = Math.max(x0 + 1, Math.min(bw, Math.round(srcRect.right)));
-        int y1 = Math.max(y0 + 1, Math.min(bh, Math.round(srcRect.bottom)));
-        Bitmap result=Bitmap.createBitmap(bitmap,x0,y0,x1-x0,y1-y0);
-        return result==bitmap?result.copy(Bitmap.Config.ARGB_8888,false):result;
+        float totalScale = Math.max(0.0001f, baseFit * zoomScale);
+        int outW = Math.max(1, Math.min(4096, Math.round(cropBox.width() / totalScale)));
+        int outH = Math.max(1, Math.min(4096, Math.round(cropBox.height() / totalScale)));
+        Bitmap result = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(result);
+        c.drawColor(Color.WHITE);
+        Matrix m = new Matrix(imageMatrix);
+        m.postTranslate(-cropBox.left, -cropBox.top);
+        m.postScale(outW / cropBox.width(), outH / cropBox.height());
+        c.drawBitmap(bitmap, m, new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG));
+        return result;
     }
 
     @Override
@@ -28287,6 +28707,18 @@ final class IdCardCropView extends View {
             }
         }
         paint.setStyle(Paint.Style.FILL);
+        if (Math.abs(freeAngle) >= 0.5f) {
+            String badge = String.format(java.util.Locale.US, "%+.1f°", freeAngle);
+            paint.setTextSize(12f * density);
+            paint.setTextAlign(Paint.Align.CENTER);
+            float tw = paint.measureText(badge);
+            float bx = getWidth() * 0.5f;
+            float by = 14f * density;
+            paint.setColor(0xAA14161D);
+            canvas.drawRoundRect(bx - tw * 0.5f - 10f * density, by, bx + tw * 0.5f + 10f * density, by + 24f * density, 12f * density, 12f * density, paint);
+            paint.setColor(0xFFFFFFFF);
+            canvas.drawText(badge, bx, by + 16.5f * density, paint);
+        }
     }
 
     @Override
@@ -28318,8 +28750,10 @@ final class IdCardCropView extends View {
             pinchSpan = Math.max(1f, (float) Math.hypot(e.getX(0) - e.getX(1), e.getY(0) - e.getY(1)));
             pinchMidX = (e.getX(0) + e.getX(1)) * 0.5f;
             pinchMidY = (e.getY(0) + e.getY(1)) * 0.5f;
+            pinchAngle = (float) Math.toDegrees(Math.atan2(e.getY(1) - e.getY(0), e.getX(1) - e.getX(0)));
             startMatrix.set(imageMatrix);
             startScale = zoomScale;
+            startFreeAngle = freeAngle;
         } else if (action == MotionEvent.ACTION_MOVE) {
             if (pinching) {
                 int i0 = e.findPointerIndex(pId0);
@@ -28328,12 +28762,16 @@ final class IdCardCropView extends View {
                     float curSpan = Math.max(1f, (float) Math.hypot(e.getX(i0) - e.getX(i1), e.getY(i0) - e.getY(i1)));
                     float midX = (e.getX(i0) + e.getX(i1)) * 0.5f;
                     float midY = (e.getY(i0) + e.getY(i1)) * 0.5f;
-                    float targetScale = Math.max(1f, Math.min(5f, startScale * (curSpan / pinchSpan)));
+                    float curAngle = (float) Math.toDegrees(Math.atan2(e.getY(i1) - e.getY(i0), e.getX(i1) - e.getX(i0)));
+                    float deltaAngle = normalizeAngle(curAngle - pinchAngle);
+                    float targetScale = Math.max(0.6f, Math.min(5f, startScale * (curSpan / pinchSpan)));
                     float factor = targetScale / startScale;
                     imageMatrix.set(startMatrix);
                     imageMatrix.postScale(factor, factor, pinchMidX, pinchMidY);
+                    imageMatrix.postRotate(deltaAngle, pinchMidX, pinchMidY);
                     imageMatrix.postTranslate(midX - pinchMidX, midY - pinchMidY);
                     zoomScale = targetScale;
+                    freeAngle = normalizeAngle(startFreeAngle + deltaAngle);
                     clampImageToCoverBox();
                     invalidate();
                 }
@@ -28341,7 +28779,7 @@ final class IdCardCropView extends View {
                 float dx = e.getX() - downX;
                 float dy = e.getY() - downY;
                 if (dragEdges == 16) {
-                    if (zoomScale > 1.02f) {
+                    if (zoomScale > 1.02f || Math.abs(freeAngle) >= 0.01f) {
                         // Pan zoomed image beneath the crop window
                         imageMatrix.set(startMatrix);
                         imageMatrix.postTranslate(dx, dy);
