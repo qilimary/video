@@ -14828,7 +14828,10 @@ public class MainActivity extends Activity {
         if (selectionSummary == null) return;
         if(!busy&&selectedItems.stream().noneMatch(row->row.parts!=null))collageFiles.removeIf(file->{
             Uri u=Uri.fromFile(file);
-            if(selectedItems.stream().anyMatch(item->item.uri.equals(u))||photos!=null&&photos.originals.stream().anyMatch(item->item.uri.equals(u)))return false;
+            if(selectedItems.stream().anyMatch(item->item.uri.equals(u))
+                    ||(photos!=null&&photos.originals.stream().anyMatch(item->item.uri.equals(u)))
+                    ||(docScanDialog!=null&&docScanDialog.usesUri(u))
+                    ||(movieEditor!=null&&movieEditor.clips.stream().anyMatch(c->c.uri.equals(u))))return false;
             thumbnailCache.remove(u.toString());return file.delete()||!file.exists();
         });
         // Invalidate parameters on a genuinely different selection, not on a rename or redraw.
@@ -16623,6 +16626,7 @@ public class MainActivity extends Activity {
                 "身份证复印件制作",
                 "正反面排版",
                 () -> {
+                    if (busy) { toast("正在转换中，请稍候"); return; }
                     if (idCardDialog != null) idCardDialog.dismiss();
                     idCardDialog = new IdCardCopyDialog();
                     idCardDialog.show();
@@ -16631,6 +16635,7 @@ public class MainActivity extends Activity {
                 "文档扫描",
                 "一键导出黑白文档",
                 () -> {
+                    if (busy) { toast("正在转换中，请稍候"); return; }
                     if (docScanDialog != null) docScanDialog.dismiss();
                     docScanDialog = new DocScanDialog();
                     docScanDialog.show();
@@ -16697,6 +16702,7 @@ public class MainActivity extends Activity {
     // Generated pages follow the normal import path, including editor preferences,
     // and use the same temporary-file lifetime as images from the collage tool.
     private void appendGeneratedImages(List<File> files, String title) {
+        if (busy) { toast("正在转换中，暂无法写入主界面"); return; }
         int first = selectedItems.size(), previous = selectedOutputFormat();
         for (int i=0; i<files.size(); i++) {
             File file = files.get(i);
@@ -16712,6 +16718,7 @@ public class MainActivity extends Activity {
         // manual edit on demand, one page at a time, even for multi-page exports.
         private final class Page {
             Uri uri;
+            AnimationEdits sourceVisual;
             File camera, edit;
             Bitmap thumb, plain;
             double[] detected;
@@ -16720,6 +16727,12 @@ public class MainActivity extends Activity {
                 if (edit != null) edit.delete();
                 thumb = plain = null;
             }
+        }
+
+        boolean usesUri(Uri u) {
+            if (u == null) return false;
+            for (Page p : pages) if (u.equals(p.uri)) return true;
+            return false;
         }
         private final android.app.Dialog dialog;
         private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -17160,14 +17173,210 @@ public class MainActivity extends Activity {
 
         private void showAddMenu() {
             if (closed || loading || exporting || dragging) return;
-            String[] opts = {"拍摄", "从相册上传", "水印"};
+            String[] opts = {"拍摄", "从相册上传", "从主界面选择", "水印"};
             new AlertDialog.Builder(MainActivity.this)
                     .setTitle("添加文档")
                     .setItems(opts, (d, which) -> {
                         if (which == 0) launchCamera();
                         else if (which == 1) launchPicker();
+                        else if (which == 2) showMainPicker();
                         else showWatermark();
                     }).show();
+        }
+
+        private boolean isEditedMainItem(SelectedItem item) {
+            if (item == null) return false;
+            if (item.visual != null && item.visual.hasVisualEdits()) return true;
+            String path = item.uri == null ? null : item.uri.getPath();
+            return path != null && path.contains("/photo-edits/");
+        }
+
+        private final class GreenCheckBox extends View {
+            private boolean checked;
+            private final Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF boxRect = new RectF();
+            private final Path tickPath = new Path();
+
+            GreenCheckBox() {
+                super(MainActivity.this);
+                tickPaint.setStyle(Paint.Style.STROKE);
+                tickPaint.setStrokeCap(Paint.Cap.ROUND);
+                tickPaint.setStrokeJoin(Paint.Join.ROUND);
+                tickPaint.setColor(0xFF16A34A);
+            }
+
+            void setChecked(boolean value) {
+                if (checked != value) {
+                    checked = value;
+                    invalidate();
+                }
+            }
+
+            @Override protected void onDraw(Canvas canvas) {
+                float w = getWidth(), h = getHeight();
+                float density = getResources().getDisplayMetrics().density;
+                float inset = density * 1.5f;
+                boxRect.set(inset, inset, w - inset, h - inset);
+                float r = dp(4);
+                boxPaint.setStyle(Paint.Style.FILL);
+                boxPaint.setColor(checked ? 0xFFECFDF5 : Color.WHITE);
+                canvas.drawRoundRect(boxRect, r, r, boxPaint);
+                boxPaint.setStyle(Paint.Style.STROKE);
+                boxPaint.setStrokeWidth(density * 1.8f);
+                boxPaint.setColor(checked ? 0xFF16A34A : 0xFFB0B5C4);
+                canvas.drawRoundRect(boxRect, r, r, boxPaint);
+                if (checked) {
+                    tickPaint.setStrokeWidth(density * 2.4f);
+                    tickPath.reset();
+                    tickPath.moveTo(w * 0.24f, h * 0.52f);
+                    tickPath.lineTo(w * 0.43f, h * 0.71f);
+                    tickPath.lineTo(w * 0.77f, h * 0.30f);
+                    canvas.drawPath(tickPath, tickPaint);
+                }
+            }
+        }
+
+        private void showMainPicker() {
+            if (closed || loading || exporting || dragging) return;
+            List<SelectedItem> candidates = new ArrayList<>();
+            for (SelectedItem item : selectedItems) {
+                if (item != null && item.still()) candidates.add(item);
+            }
+            if (candidates.isEmpty()) {
+                toast("主界面暂无可用于扫描的图片");
+                return;
+            }
+            final int total = candidates.size();
+            final boolean[] chosen = new boolean[total];
+            final LinearLayout[] rowViews = new LinearLayout[total];
+            final GreenCheckBox[] checkViews = new GreenCheckBox[total];
+
+            LinearLayout container = new LinearLayout(MainActivity.this);
+            container.setOrientation(LinearLayout.VERTICAL);
+            container.setPadding(dp(14), dp(8), dp(14), dp(4));
+
+            LinearLayout topRow = horizontalRow();
+            topRow.setPadding(dp(2), dp(2), dp(2), dp(8));
+            TextView summaryText = text("已选 0 / " + total + " 张", 13, SECONDARY_TEXT, false);
+            TextView selectAllBtn = text("全选", 13, 0xFF5757D9, true);
+            selectAllBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+            selectAllBtn.setBackground(roundRect(0xFFECEEF8, 12));
+            topRow.addView(summaryText, new LinearLayout.LayoutParams(0, -2, 1));
+            topRow.addView(selectAllBtn, wrapWrap());
+            container.addView(topRow, matchWrap());
+
+            ScrollView scroll = new ScrollView(MainActivity.this);
+            LinearLayout listLayout = new LinearLayout(MainActivity.this);
+            listLayout.setOrientation(LinearLayout.VERTICAL);
+            scroll.addView(listLayout, matchWrap());
+            LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, Math.min(dp(380), getResources().getDisplayMetrics().heightPixels / 2));
+            container.addView(scroll, scrollLp);
+
+            final AlertDialog pickerDialog = new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("从主界面选择")
+                    .setView(container)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认", null)
+                    .create();
+
+            final Runnable syncState = () -> {
+                int count = 0;
+                for (int i = 0; i < total; i++) {
+                    boolean on = chosen[i];
+                    if (on) count++;
+                    checkViews[i].setChecked(on);
+                    GradientDrawable bg = roundRect(on ? 0xFFEAF7EE : Color.WHITE, 10);
+                    bg.setStroke(dp(on ? 2 : 1), on ? 0xFF22C55E : 0xFFE2E5EE);
+                    rowViews[i].setBackground(bg);
+                }
+                summaryText.setText("已选 " + count + " / " + total + " 张");
+                selectAllBtn.setText(count == total ? "取消全选" : "全选");
+                Button ok = pickerDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (ok != null) {
+                    ok.setEnabled(count > 0);
+                    ok.setText(count > 0 ? "确认（" + count + "）" : "确认");
+                }
+            };
+
+            selectAllBtn.setOnClickListener(v -> {
+                boolean allSelected = true;
+                for (boolean b : chosen) if (!b) { allSelected = false; break; }
+                for (int i = 0; i < total; i++) chosen[i] = !allSelected;
+                syncState.run();
+            });
+
+            for (int i = 0; i < total; i++) {
+                final int idx = i;
+                final SelectedItem item = candidates.get(i);
+                LinearLayout row = horizontalRow();
+                row.setPadding(dp(10), dp(8), dp(10), dp(8));
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+                rowLp.bottomMargin = dp(8);
+
+                GreenCheckBox box = new GreenCheckBox();
+                LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+                boxLp.setMarginEnd(dp(10));
+                row.addView(box, boxLp);
+
+                ImageView thumb = new ImageView(MainActivity.this);
+                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                thumb.setBackground(roundRect(0xFFF0F2F7, 6));
+                thumb.setClipToOutline(true);
+                LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(dp(46), dp(46));
+                thumbLp.setMarginEnd(dp(10));
+                row.addView(thumb, thumbLp);
+
+                LinearLayout meta = new LinearLayout(MainActivity.this);
+                meta.setOrientation(LinearLayout.VERTICAL);
+                TextView titleView = text(item.name, 14, PRIMARY_TEXT, false);
+                titleView.setSingleLine(true);
+                titleView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+                String sub = item.size > 0 ? SizePlan.mb(item.size) : "图片";
+                if (isEditedMainItem(item)) sub += " · 已编辑";
+                TextView subView = text(sub, 12, isEditedMainItem(item) ? 0xFF16A34A : SECONDARY_TEXT, false);
+                subView.setSingleLine(true);
+                meta.addView(titleView, matchWrap());
+                meta.addView(subView, matchWrap());
+                row.addView(meta, new LinearLayout.LayoutParams(0, -2, 1));
+
+                View.OnClickListener toggle = v -> {
+                    chosen[idx] = !chosen[idx];
+                    syncState.run();
+                };
+                row.setOnClickListener(toggle);
+                box.setOnClickListener(toggle);
+
+                rowViews[i] = row;
+                checkViews[i] = box;
+                listLayout.addView(row, rowLp);
+
+                final AnimationEdits vis = item.visual != null && item.visual.hasVisualEdits() ? item.visual : null;
+                thumbnailExecutor.execute(() -> {
+                    try {
+                        Bitmap bmp = decodeSourceBitmap(item.uri, vis, 160);
+                        runOnUiThread(() -> {
+                            if (pickerDialog.isShowing()) thumb.setImageBitmap(bmp);
+                            else bmp.recycle();
+                        });
+                    } catch (Throwable ignored) { }
+                });
+            }
+
+            pickerDialog.setOnShowListener(d -> {
+                syncState.run();
+                Button ok = pickerDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                if (ok != null) {
+                    ok.setOnClickListener(v -> {
+                        List<SelectedItem> picked = new ArrayList<>();
+                        for (int i = 0; i < total; i++) if (chosen[i]) picked.add(candidates.get(i));
+                        if (picked.isEmpty()) return;
+                        pickerDialog.dismiss();
+                        loadMainItems(picked);
+                    });
+                }
+            });
+            pickerDialog.show();
         }
 
         private void launchCamera() {
@@ -17346,10 +17555,40 @@ public class MainActivity extends Activity {
             if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("已取消");
         }
 
+        private Bitmap decodeSourceBitmap(Uri uri, AnimationEdits visual, int maxEdge) throws IOException {
+            Bitmap raw;
+            try {
+                raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, uri, maxEdge);
+            } catch (Throwable ignored) {
+                raw = decodeBitmap(uri, maxEdge, maxEdge, 12_000_000L);
+            }
+            if (raw == null) throw new IOException("图片读取失败");
+            if (visual != null && visual.hasVisualEdits()) {
+                int[] outSize = FrameEditor.editedSize(raw.getWidth(), raw.getHeight(), visual);
+                int ow = Math.max(1, outSize[0]), oh = Math.max(1, outSize[1]);
+                double scale = Math.min(1.0, maxEdge / (double) Math.max(ow, oh));
+                ow = Math.max(1, (int) Math.round(ow * scale));
+                oh = Math.max(1, (int) Math.round(oh * scale));
+                Bitmap edited = Bitmap.createBitmap(ow, oh, Bitmap.Config.ARGB_8888);
+                try {
+                    Canvas c = new Canvas(edited);
+                    Paint p = FrameEditor.createPaint(visual);
+                    FrameEditor.drawBitmap(c, raw, Color.WHITE, visual, p);
+                    Spot.finish(edited, raw, visual);
+                    raw.recycle();
+                    raw = edited;
+                    edited = null;
+                } finally {
+                    if (edited != null) edited.recycle();
+                }
+            }
+            return raw;
+        }
+
         private Bitmap render(Page page, int mode, int strength, String mark, int style) throws IOException {
             checkOpen();
             Bitmap base = page.edit == null
-                    ? IdCardProcessor.decodeOrientedBitmap(MainActivity.this, page.uri, 2200)
+                    ? decodeSourceBitmap(page.uri, page.sourceVisual, 2200)
                     : IdCardProcessor.decodeOrientedBitmap(MainActivity.this, Uri.fromFile(page.edit), 4096);
             if (base == null) throw new IOException("图片读取失败");
             try {
@@ -17385,7 +17624,22 @@ public class MainActivity extends Activity {
             return thumb;
         }
 
+        private void loadMainItems(List<SelectedItem> items) {
+            if (items == null || items.isEmpty()) return;
+            List<Uri> uris = new ArrayList<>(items.size());
+            List<AnimationEdits> visuals = new ArrayList<>(items.size());
+            for (SelectedItem item : items) {
+                uris.add(item.uri);
+                visuals.add(item.visual != null && item.visual.hasVisualEdits() ? item.visual : null);
+            }
+            loadPages(uris, visuals, null);
+        }
+
         private void loadPages(List<Uri> uris, File capture) {
+            loadPages(uris, null, capture);
+        }
+
+        private void loadPages(List<Uri> uris, List<AnimationEdits> visuals, File capture) {
             if (closed || loading || exporting) { if (capture != null) capture.delete(); return; }
             loading = true;
             final int mode = filterMode;
@@ -17395,14 +17649,17 @@ public class MainActivity extends Activity {
                 final String[] problem = {null};
                 int workers = uris.size() > 1 ? Math.min(uris.size(), Math.min(3, batchImageWorkerCount())) : 1;
                 if (workers <= 1) {
-                    for (Uri u : uris) {
+                    for (int idx = 0; idx < uris.size(); idx++) {
                         if (closed) break;
+                        Uri u = uris.get(idx);
+                        AnimationEdits vis = visuals != null && idx < visuals.size() ? visuals.get(idx) : null;
                         Bitmap raw = null;
                         try {
                             Page p = new Page();
                             p.uri = u;
+                            p.sourceVisual = vis;
                             p.camera = capture;
-                            raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
+                            raw = decodeSourceBitmap(u, vis, 2200);
                             if (raw == null) throw new IOException("图片读取失败");
                             p.detected = DocumentScanner.detectDocument(raw);
                             if (p.detected != null) {
@@ -17423,16 +17680,19 @@ public class MainActivity extends Activity {
                     ExecutorService pool = Executors.newFixedThreadPool(workers);
                     ArrayDeque<Future<Page>> window = new ArrayDeque<>();
                     try {
-                        for (Uri u : uris) {
+                        for (int idx = 0; idx < uris.size(); idx++) {
                             if (closed) break;
+                            final Uri u = uris.get(idx);
+                            final AnimationEdits vis = visuals != null && idx < visuals.size() ? visuals.get(idx) : null;
                             window.addLast(pool.submit(() -> {
                                 if (closed) return null;
                                 Bitmap raw = null;
                                 try {
                                     Page p = new Page();
                                     p.uri = u;
+                                    p.sourceVisual = vis;
                                     p.camera = capture;
-                                    raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
+                                    raw = decodeSourceBitmap(u, vis, 2200);
                                     if (raw == null) throw new IOException("图片读取失败");
                                     p.detected = DocumentScanner.detectDocument(raw);
                                     if (p.detected != null) {
@@ -17597,14 +17857,18 @@ public class MainActivity extends Activity {
             executor.submit(() -> {
                 try {
                     checkOpen();
-                    Bitmap source = IdCardProcessor.decodeOrientedBitmap(MainActivity.this,p.uri,2200);
+                    Bitmap source = decodeSourceBitmap(p.uri, p.sourceVisual, 2200);
                     if (source == null) throw new IOException("图片读取失败");
                     Bitmap previous = p.edit == null ? null
                             : IdCardProcessor.decodeOrientedBitmap(MainActivity.this,Uri.fromFile(p.edit),4096);
                     IdCardProcessor.RectifiedCanvas rectified = previous == null && p.detected != null
                             ? DocumentScanner.warpDocumentWithMargins(source,p.detected) : null;
                     runOnUiThread(() -> {
-                        if (closed || !dialog.isShowing()) return;
+                        if (closed || !dialog.isShowing()) {
+                            source.recycle();
+                            if (previous != null) previous.recycle();
+                            return;
+                        }
                         loading = false;
                         refreshUi();
                         editPage(p,source,previous,rectified);
@@ -31115,18 +31379,19 @@ final class DocumentScanner {
     private DocumentScanner() {}
 
     // Page positions are evaluated against the current order, including after a drag.
-    static final String[] SCOPE_NAMES = {"应用于全部页面","仅应用首页","跳过首页",
-            "仅应用末页","仅应用奇数页","仅应用偶数页","跳过首尾页"};
+    static final String[] SCOPE_NAMES = {"应用于全部页面","仅应用首页","仅应用末页",
+            "仅应用奇数页","仅应用偶数页","跳过首页","跳过末页","跳过首尾页"};
     static boolean includesPage(int scope,int index,int count) {
         if (index<0 || index>=count) return false;
         switch (scope) {
             case 0: return true;
             case 1: return index==0;
-            case 2: return index>0;
-            case 3: return index==count-1;
-            case 4: return (index&1)==0;
-            case 5: return (index&1)!=0;
-            case 6: return index>0 && index<count-1;
+            case 2: return index==count-1;
+            case 3: return (index&1)==0;
+            case 4: return (index&1)!=0;
+            case 5: return index>0;
+            case 6: return index<count-1;
+            case 7: return index>0 && index<count-1;
             default: return false;
         }
     }
@@ -31814,9 +32079,9 @@ import org.junit.Test;
 public class DocumentScannerTest {
     @Test public void watermarkRangesFollowPositionsAndCurrentLength() {
         String[][] expected={
-            {"1","1","0","1","1","0","0"},
-            {"11","10","01","01","10","01","00"},
-            {"11111","10000","01111","00001","10101","01010","01110"}
+            {"1","1","1","1","0","0","0","0"},
+            {"11","10","01","10","01","01","10","00"},
+            {"11111","10000","00001","10101","01010","01111","11110","01110"}
         };
         for(String[] masks:expected){
             int n=masks[0].length();

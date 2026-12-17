@@ -2696,18 +2696,19 @@ internal static class CardRaster {
 
 internal static class DocScanEngine {
     // Page positions are evaluated against the current order, including after a drag.
-    internal static readonly string[] SCOPE_NAMES = {"应用于全部页面","仅应用首页","跳过首页",
-            "仅应用末页","仅应用奇数页","仅应用偶数页","跳过首尾页"};
+    internal static readonly string[] SCOPE_NAMES = {"应用于全部页面","仅应用首页","仅应用末页",
+            "仅应用奇数页","仅应用偶数页","跳过首页","跳过末页","跳过首尾页"};
     internal static bool IncludesPage(int scope,int index,int count) {
         if (index<0 || index>=count) return false;
         switch (scope) {
             case 0: return true;
             case 1: return index==0;
-            case 2: return index>0;
-            case 3: return index==count-1;
-            case 4: return (index&1)==0;
-            case 5: return (index&1)!=0;
-            case 6: return index>0 && index<count-1;
+            case 2: return index==count-1;
+            case 3: return (index&1)==0;
+            case 4: return (index&1)!=0;
+            case 5: return index>0;
+            case 6: return index<count-1;
+            case 7: return index>0 && index<count-1;
             default: return false;
         }
     }
@@ -4121,6 +4122,7 @@ sealed class DocScanWindow {
     readonly TextBlock status;readonly Button[] filterBtns=new Button[4];
     readonly Button btnEdit,btnUp,btnDel,btnPdf,btnImg;
     readonly EditArchive archive;
+    readonly List<Clip> mainImages;
     readonly List<Page> pages=new List<Page>();
     readonly CancellationTokenSource stop=new CancellationTokenSource();
     int filterMode=DocScanEngine.FilterEnhance;bool busy,closed;
@@ -4237,8 +4239,8 @@ sealed class DocScanWindow {
         var copy=new WriteableBitmap(small);copy.Freeze();return copy;
     }
 
-    internal DocScanWindow(Window owner,EditArchive history){
-        archive=history;filterMode=history.ScanFilter;
+    internal DocScanWindow(Window owner,EditArchive history,List<Clip> mainPhotos=null){
+        archive=history;mainImages=mainPhotos??new List<Clip>();filterMode=history.ScanFilter;
         win=new Window{Owner=owner,Title="文档扫描",Width=1040,Height=740,MinWidth=780,MinHeight=560,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Ink(28,35,50),Foreground=Brushes.White,
             FontFamily=new FontFamily("Microsoft YaHei UI")};
@@ -4253,6 +4255,7 @@ sealed class DocScanWindow {
         var leftDock=new DockPanel{Margin=new Thickness(0,0,12,0)};
         var addBar=new WrapPanel{Margin=new Thickness(0,0,0,8)};DockPanel.SetDock(addBar,Dock.Top);
         addBar.Children.Add(Btn("+ 添加照片",PickFiles,true));
+        addBar.Children.Add(Btn("从主界面选择",PickFromMain));
         addBar.Children.Add(Btn("粘贴",PasteImage));
         addBar.Children.Add(Btn("水印",Watermark));
         foreach(Button button in addBar.Children)button.Padding=new Thickness(8,6,8,6);
@@ -4503,6 +4506,153 @@ sealed class DocScanWindow {
             var b=Clipboard.GetImage();if(b==null){MessageBox.Show(win,"剪贴板中没有图片");return;}
             b=BitmapFrame.Create(b);b.Freeze();LoadFiles(new string[]{null},b);
         }catch(Exception e){MessageBox.Show(win,e.Message,"无法粘贴");}
+    }
+    static bool IsEditedClip(Clip c){
+        if(c==null)return false;
+        if(!c.VideoIntact)return true;
+        return !string.IsNullOrEmpty(c.FileName)&&c.FileName.IndexOf("PhotoEdits",StringComparison.OrdinalIgnoreCase)>=0;
+    }
+    static Border MakeGreenCheckBox(bool isChecked){
+        var border=new Border{Width=22,Height=22,CornerRadius=new CornerRadius(4),
+            BorderThickness=new Thickness(1.8),Margin=new Thickness(0,0,10,0),VerticalAlignment=VerticalAlignment.Center,
+            Background=isChecked?Ink(236,253,245):Brushes.White,
+            BorderBrush=isChecked?Ink(22,163,74):Ink(176,181,196),Cursor=Cursors.Hand};
+        if(isChecked){
+            var path=new System.Windows.Shapes.Path{
+                Data=Geometry.Parse("M 4,11 L 9,16 L 18,5"),
+                Stroke=Ink(22,163,74),StrokeThickness=2.4,
+                StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round
+            };
+            border.Child=path;
+        }
+        return border;
+    }
+    void PickFromMain(){
+        if(busy||closed)return;
+        if(mainImages==null||mainImages.Count==0){
+            MessageBox.Show(win,"主界面暂无可用于扫描的图片。","从主界面选择",MessageBoxButton.OK,MessageBoxImage.Information);
+            return;
+        }
+        int total=mainImages.Count;
+        var chosen=new bool[total];
+        var rows=new Border[total];
+        var checks=new ContentControl[total];
+
+        var dlg=new Window{Owner=win,Title="从主界面选择",Width=520,Height=540,MinWidth=420,MinHeight=380,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Ink(28,35,50),Foreground=Brushes.White,
+            FontFamily=new FontFamily("Microsoft YaHei UI")};
+        var body=new DockPanel{Margin=new Thickness(14)};dlg.Content=body;
+
+        var top=new DockPanel{Margin=new Thickness(0,0,0,10)};DockPanel.SetDock(top,Dock.Top);
+        var summary=new TextBlock{Text="已选 0 / "+total+" 张",Foreground=Ink(195,205,222),VerticalAlignment=VerticalAlignment.Center,FontSize=13};
+        var btnAll=Btn("全选",()=>{});DockPanel.SetDock(btnAll,Dock.Right);
+        top.Children.Add(btnAll);top.Children.Add(summary);body.Children.Add(top);
+
+        var bottom=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,10,0,0)};
+        DockPanel.SetDock(bottom,Dock.Bottom);
+        var btnCancel=Btn("取消",()=>{dlg.DialogResult=false;dlg.Close();});
+        var btnOk=Btn("确认",()=>{dlg.DialogResult=true;dlg.Close();},true);
+        btnOk.IsEnabled=false;
+        bottom.Children.Add(btnCancel);bottom.Children.Add(btnOk);body.Children.Add(bottom);
+
+        var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+        var stack=new StackPanel();scroll.Content=stack;body.Children.Add(scroll);
+
+        Action sync=()=>{
+            int count=0;
+            for(int i=0;i<total;i++){
+                bool on=chosen[i];if(on)count++;
+                checks[i].Content=MakeGreenCheckBox(on);
+                rows[i].Background=on?Ink(36,68,52):Ink(40,48,66);
+                rows[i].BorderBrush=on?Ink(34,197,94):Ink(64,74,96);
+            }
+            summary.Text="已选 "+count+" / "+total+" 张";
+            btnAll.Content=count==total?"取消全选":"全选";
+            btnOk.IsEnabled=count>0;
+            btnOk.Content=count>0?"确认（"+count+"）":"确认";
+        };
+        btnAll.Click+=(s,e)=>{
+            bool all=chosen.All(x=>x);
+            for(int i=0;i<total;i++)chosen[i]=!all;
+            sync();
+        };
+
+        var cts=new CancellationTokenSource();
+        dlg.Closed+=(s,e)=>{cts.Cancel();cts.Dispose();};
+
+        for(int i=0;i<total;i++){
+            int idx=i;var clip=mainImages[i];
+            var row=new Border{CornerRadius=new CornerRadius(8),BorderThickness=new Thickness(1.5),
+                Padding=new Thickness(10,8,10,8),Margin=new Thickness(0,0,0,8),Cursor=Cursors.Hand};
+            var grid=new Grid();
+            grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+            grid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+            grid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+
+            var chkHost=new ContentControl{VerticalAlignment=VerticalAlignment.Center};
+            Grid.SetColumn(chkHost,0);grid.Children.Add(chkHost);
+
+            var thumbBox=new Border{Width=46,Height=46,CornerRadius=new CornerRadius(6),Background=Ink(24,30,44),
+                Margin=new Thickness(0,0,10,0),ClipToBounds=true};
+            var thumbImg=new Image{Stretch=Stretch.UniformToFill};thumbBox.Child=thumbImg;
+            Grid.SetColumn(thumbBox,1);grid.Children.Add(thumbBox);
+
+            var meta=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+            string name=clip.OriginalName??Path.GetFileName(clip.FileName);
+            meta.Children.Add(new TextBlock{Text=name,Foreground=Brushes.White,FontSize=13.5,TextTrimming=TextTrimming.CharacterEllipsis});
+            string sub=(clip.W>0&&clip.H>0?(clip.W+" × "+clip.H):"图片")+(IsEditedClip(clip)?"  ·  已编辑":"");
+            meta.Children.Add(new TextBlock{Text=sub,Foreground=IsEditedClip(clip)?Ink(74,222,128):Ink(165,176,196),FontSize=11.5,Margin=new Thickness(0,2,0,0)});
+            Grid.SetColumn(meta,2);grid.Children.Add(meta);
+
+            row.Child=grid;
+            MouseButtonEventHandler toggle=(s,e)=>{chosen[idx]=!chosen[idx];sync();e.Handled=true;};
+            row.MouseLeftButtonUp+=toggle;
+            chkHost.MouseLeftButtonUp+=toggle;
+
+            rows[i]=row;checks[i]=chkHost;stack.Children.Add(row);
+
+            var token=cts.Token;
+            Task.Run(()=>{
+                try{
+                    var bmp=!clip.VideoIntact?Studio.Gallery.PreviewSource(clip,140,token):CollageWindow.Read(clip.FileName,140,token);
+                    if(!token.IsCancellationRequested)dlg.Dispatcher.BeginInvoke(new Action(()=>{if(!token.IsCancellationRequested)thumbImg.Source=bmp;}));
+                }catch(Exception){}
+            },token);
+        }
+        sync();
+        if(dlg.ShowDialog()==true){
+            var picked=new List<Clip>();
+            for(int i=0;i<total;i++)if(chosen[i])picked.Add(mainImages[i]);
+            if(picked.Count>0)LoadClips(picked);
+        }
+    }
+    async void LoadClips(List<Clip> clips){
+        if(busy||closed||clips==null||clips.Count==0)return;
+        busy=true;root.IsEnabled=false;status.Text="正在扫描处理…";
+        int mode=filterMode;
+        try{
+            var added=await Task.Run(()=>{
+                var res=new Page[clips.Count];
+                int workers=clips.Count>1?Math.Max(2,Math.Min(4,Environment.ProcessorCount)):1;
+                Parallel.For(0,clips.Count,new ParallelOptions{CancellationToken=stop.Token,MaxDegreeOfParallelism=workers},idx=>{
+                    stop.Token.ThrowIfCancellationRequested();
+                    var c=clips[idx];
+                    var src=!c.VideoIntact?Studio.Gallery.PreviewSource(c,2200,stop.Token):CollageWindow.Read(c.FileName,2200,stop.Token);
+                    var raw=Scaled(src,2200);
+                    var thumb=Scaled(raw,384);
+                    var q=DocScanEngine.LocateDocument(Pixels(thumb),thumb.PixelWidth,thumb.PixelHeight);
+                    var warped=q!=null?WarpDoc(raw,q):raw;
+                    var plain=PagePreview(warped);
+                    res[idx]=new Page{Raw=raw,Detected=q,Plain=plain,
+                        Rendered=mode==DocScanEngine.FilterOriginal?plain:PagePreview(RenderFilter(warped,mode))};
+                });
+                return res.ToList();
+            });
+            if(closed)return;
+            int first=pages.Count;pages.AddRange(added);
+            RebuildList(first);
+        }catch(Exception e){if(!closed)MessageBox.Show(win,e.Message,"读取失败");}
+        finally{busy=false;if(!closed){root.IsEnabled=true;RefreshPreview();}}
     }
     async void LoadFiles(string[] files,BitmapSource pasted=null){
         if(busy||closed)return;
@@ -4773,11 +4923,12 @@ sealed class Studio {
         return Limit(value,-edge,edge);
     }
     static double ViewScale(double n){return double.IsNaN(n)||Math.Abs(n-1)<.025?1:Limit(n,.5,8);}
-    sealed class Gallery {
+    internal sealed class Gallery {
         readonly Window dialog;
         readonly Studio host;
         readonly List<Clip> files;
         readonly List<string> outputs=new List<string>();
+        readonly Dictionary<string,string> outputNames=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         readonly Grid deck=new Grid{ClipToBounds=true,Background=ColorOf("#151B29")};
         readonly Image front=new Image(),behind=new Image();
         readonly Canvas overlay=new Canvas{IsHitTestVisible=false};
@@ -4978,7 +5129,7 @@ sealed class Studio {
             int initial=host.items.SelectedIndex;
             int first=initial>=0&&initial<host.library.Count?Math.Max(0,files.IndexOf(host.library[initial])):0;
             dialog.Loaded+=(s,e)=>Load(first);dialog.Closed+=(s,e)=>{if(photoFlashTimer!=null)photoFlashTimer.Stop();};dialog.ShowDialog();
-            if(outputs.Count>0)host.Accept(outputs.Distinct().ToArray());
+            if(outputs.Count>0)host.Accept(outputs.Distinct().ToArray(),outputNames);
         }
         bool AppendFiles(Window owner){
             var picker=new OpenFileDialog{Filter="静态图片|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff;*.avif;*.jxl;*.tga;*.ico;*.ppm;*.pgm;*.jfif;*.jp2;*.pam;*.pbm;*.heic",Multiselect=true};
@@ -5090,7 +5241,7 @@ sealed class Studio {
                 }finally{readers.Release();}
             }catch(Exception){if(Equals(img.Tag,path))img.ToolTip="缩略图不可用";}
         }
-        static BitmapSource PreviewSource(Clip c,int limit,CancellationToken ct,Spot mask=default(Spot),int blurKind=0,int pixelKind=2,List<Caption> titles=null,List<RegionCue> masks=null){
+        internal static BitmapSource PreviewSource(Clip c,int limit,CancellationToken ct,Spot mask=default(Spot),int blurKind=0,int pixelKind=2,List<Caption> titles=null,List<RegionCue> masks=null){
             var copy=c.W==0?Engine.Probe(c.FileName,ct):c;
             string p=Path.Combine(Path.GetTempPath(),"fc-photo-"+Guid.NewGuid().ToString("N")+".png");
             try{Engine.RenderPhoto(copy,mask,p,limit,ct,blurKind,pixelKind,titles,masks);return ReadPhoto(File.ReadAllBytes(p));}finally{File.Delete(p);}
@@ -5465,7 +5616,7 @@ sealed class Studio {
                     if(drawing!=null)drawing.Bake(tmp);
                 }),lifetime.Token);
                 var saved=await Task.Run(()=>Engine.Probe(output,lifetime.Token));
-                saved.OriginalName=Path.GetFileNameWithoutExtension(edit.OriginalName??edit.FileName)+"_编辑.png";outputs.Remove(files[at].FileName);files[at]=saved;outputs.Add(output);
+                saved.OriginalName=Path.GetFileNameWithoutExtension(edit.OriginalName??edit.FileName)+"_编辑.png";outputNames[output]=saved.OriginalName;outputs.Remove(files[at].FileName);files[at]=saved;outputs.Add(output);
             }catch(Exception ex){MessageBox.Show(dialog,ex.Message);Slide(0);return;}
             finally{locked=false;((FrameworkElement)dialog.Content).IsEnabled=true;}
             done();
@@ -6096,7 +6247,13 @@ sealed class Studio {
             Pause();new Gallery(this,library.Where(c=>c.Photo).ToList()).Show();
         });
         Bind("idCard",()=>{if(job!=null)return;Pause();var tool=new CardWindow(win,archive);tool.Show(win);if(tool.Generated!=null)Accept(tool.Generated);});
-        Bind("docScan",()=>{if(job!=null)return;Pause();var tool=new DocScanWindow(win,archive);tool.Show(win);if(tool.Generated!=null)Accept(tool.Generated);});
+        Bind("docScan",()=>{
+            if(job!=null)return;Pause();
+            var mainPhotos=new List<Clip>();
+            var editedMap=project.Clips.Where(c=>c.Photo&&!c.VideoIntact).GroupBy(c=>c.FileName,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.Last(),StringComparer.OrdinalIgnoreCase);
+            foreach(var c in library){if(!c.Photo)continue;Clip ed;mainPhotos.Add(editedMap.TryGetValue(c.FileName,out ed)?ed.Clone():c.Clone());}
+            var tool=new DocScanWindow(win,archive,mainPhotos);tool.Show(win);if(tool.Generated!=null)Accept(tool.Generated);
+        });
         Bind("collage",()=>{if(job!=null)return;Pause();new CollageWindow(win,(items.SelectedItems.Count>1?items.SelectedItems.Cast<object>().Select(x=>library[items.Items.IndexOf(x)]):library).Where(c=>c.Photo||c.Gif).Select(c=>c.FileName)).Show();});Bind("cancel",()=>job?.Cancel());
         Bind("play",Toggle);Bind("prev",()=>Step(-1));Bind("next",()=>Step(1));
         WireRail(Get<ScrollViewer>("videoTools"));
@@ -7523,7 +7680,7 @@ sealed class Studio {
             Get<StackPanel>("filesOptions").IsEnabled=true;Inspector();
         }
     }
-    async void Accept(string[] paths){
+    async void Accept(string[] paths,Dictionary<string,string> names=null){
         if(job!=null||paths.Length==0)return;
         if(paths.Length==1&&Same(Path.GetExtension(paths[0]),".fcproj")){
             if(!Confirm())return;Project p=null;
@@ -7541,7 +7698,7 @@ sealed class Studio {
         await Work("读取素材",(ct,pr)=>{
             Parallel.For(0,paths.Length,new ParallelOptions{MaxDegreeOfParallelism=Math.Max(2,Math.Min(6,Environment.ProcessorCount)),CancellationToken=ct},i=>{
                 try{
-                    Clip value;results[i]=cache.TryGetValue(paths[i],out value)?value:Engine.Probe(Path.GetFullPath(paths[i]),ct);
+                    Clip value;results[i]=cache.TryGetValue(paths[i],out value)?value:Engine.Probe(Path.GetFullPath(paths[i]),ct);string dn;if(names!=null&&results[i]!=null&&names.TryGetValue(paths[i],out dn))results[i].OriginalName=dn;
                 }catch(Exception ex){ct.ThrowIfCancellationRequested();errors[i]=Path.GetFileName(paths[i])+"  "+ex.Message;}
                 pr((double)Interlocked.Increment(ref done)/paths.Length);
             });
