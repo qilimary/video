@@ -2598,6 +2598,60 @@ internal static class CardRaster {
         }
         return output;
     }
+    internal sealed class RectifiedResult {
+        internal int[] Pixels;internal int Width,Height;internal double Left,Top,Right,Bottom;
+    }
+    internal static RectifiedResult WarpWithMargins(int[] input,int w,int h,double[] p){
+        if(!CardEdges.convex(p))return null;
+        double ax=p[2]-p[4],bx=p[6]-p[4],ay=p[3]-p[5],by=p[7]-p[5];
+        double cx=p[0]-p[2]+p[4]-p[6],cy=p[1]-p[3]+p[5]-p[7];
+        double den=ax*by-bx*ay;if(Math.Abs(den)<1e-12)return null;
+        double g=(cx*by-bx*cy)/den,k=(ax*cy-cx*ay)/den;
+        double a=p[2]*(1+g)-p[0],b=p[6]*(1+k)-p[0],d=p[3]*(1+g)-p[1],e=p[7]*(1+k)-p[1];
+        // Invert 3x3 homography H = [[a, b, p0], [d, e, p1], [g, k, 1]] to map source corners into (u,v)
+        double m00=e-p[1]*k, m01=p[0]*k-b, m02=b*p[1]-p[0]*e;
+        double m10=p[1]*g-d, m11=a-p[0]*g, m12=p[0]*d-a*p[1];
+        double m20=d*k-e*g,  m21=b*g-a*k,  m22=a*e-b*d;
+        double minU=0,minV=0,maxU=1,maxV=1;
+        double[] cs={0,0, 1,0, 1,1, 0,1};
+        for(int i=0;i<8;i+=2){
+            double x=cs[i],y=cs[i+1],zz=m20*x+m21*y+m22;
+            if(Math.Abs(zz)>1e-6){
+                double u=(m00*x+m01*y+m02)/zz,v=(m10*x+m11*y+m12)/zz;
+                if(!double.IsNaN(u)&&!double.IsInfinity(u)&&!double.IsNaN(v)&&!double.IsInfinity(v)){
+                    minU=Math.Min(minU,u);maxU=Math.Max(maxU,u);
+                    minV=Math.Min(minV,v);maxV=Math.Max(maxV,v);
+                }
+            }
+        }
+        minU=Math.Max(-0.85,minU);maxU=Math.Min(1.85,maxU);
+        minV=Math.Max(-0.85,minV);maxV=Math.Min(1.85,maxV);
+        double spanU=Math.Max(1,maxU-minU),spanV=Math.Max(1,maxV-minV);
+        double rawW=Width*spanU,rawH=Height*spanV;
+        double sc=Math.Min(1.0,1800.0/Math.Max(rawW,rawH));
+        int outW=Math.Max(1,(int)Math.Round(rawW*sc)),outH=Math.Max(1,(int)Math.Round(rawH*sc));
+        var output=new int[outW*outH];
+        int bg=unchecked((int)0xff1a202e);
+        for(int y=0;y<outH;y++){
+            double v=minV+(y+.5)/outH*spanV;
+            for(int x=0;x<outW;x++){
+                double u=minU+(x+.5)/outW*spanU,z=1+g*u+k*v;
+                if(Math.Abs(z)<1e-6){output[y*outW+x]=bg;continue;}
+                double sx=(a*u+b*v+p[0])*w/z-.5,sy=(d*u+e*v+p[1])*h/z-.5;
+                if(sx<0||sy<0||sx>w-1||sy>h-1){output[y*outW+x]=bg;continue;}
+                int l=(int)sx,t=(int)sy,r=Math.Min(l+1,w-1),bot=Math.Min(t+1,h-1);
+                double fx=sx-l,fy=sy-t;
+                int color=unchecked((int)0xff000000);
+                for(int n=0;n<24;n+=8){
+                    double up=((input[t*w+l]>>n)&255)*(1-fx)+((input[t*w+r]>>n)&255)*fx;
+                    double down=((input[bot*w+l]>>n)&255)*(1-fx)+((input[bot*w+r]>>n)&255)*fx;
+                    color|=(int)(up*(1-fy)+down*fy+.5)<<n;
+                }
+                output[y*outW+x]=color;
+            }
+        }
+        return new RectifiedResult{Pixels=output,Width=outW,Height=outH,Left=(-minU)/spanU,Top=(-minV)/spanV,Right=(1-minU)/spanU,Bottom=(1-minV)/spanV};
+    }
     internal static void Check(){
         int[] pixels=new int[400*240];
         for(int y=0;y<240;y++)for(int x=105;x<295;x++){
@@ -2933,6 +2987,13 @@ sealed class CardWindow {
         var result=BitmapSource.Create(CardRaster.Width,CardRaster.Height,96,96,PixelFormats.Bgra32,null,output,CardRaster.Width*4);
         result.Freeze();return result;
     }
+    static Tuple<BitmapSource,Rect> WarpWithMargins(BitmapSource src,double[] q){
+        var res=CardRaster.WarpWithMargins(Pixels(src),src.PixelWidth,src.PixelHeight,q);
+        if(res==null)return null;
+        var bmp=BitmapSource.Create(res.Width,res.Height,96,96,PixelFormats.Bgra32,null,res.Pixels,res.Width*4);
+        bmp.Freeze();
+        return Tuple.Create((BitmapSource)bmp,new Rect(res.Left,res.Top,Math.Max(.01,res.Right-res.Left),Math.Max(.01,res.Bottom-res.Top)));
+    }
     static Side Analyze(string file,BitmapSource pasted,CancellationToken token){
         var raw=Scaled(pasted??CollageWindow.Read(file,2200,token),2200);
         var thumb=Scaled(raw,512);
@@ -2972,40 +3033,58 @@ sealed class CardWindow {
         var info=Label("拖动边角裁剪 · 滚轮缩放 · 支持自由旋转",15);info.HorizontalAlignment=HorizontalAlignment.Center;
         DockPanel.SetDock(info,Dock.Top);body.Children.Add(info);
         var bottomBox=new StackPanel{Margin=new Thickness(0,8,0,0)};DockPanel.SetDock(bottomBox,Dock.Bottom);body.Children.Add(bottomBox);
-        var modeRow=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,6)};
+        var angleRow=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,4)};
+        var modeGrid=new Grid{Margin=new Thickness(0,0,0,6)};
+        modeGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        modeGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        modeGrid.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         var controls=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center};
-        bottomBox.Children.Add(modeRow);bottomBox.Children.Add(controls);
+        bottomBox.Children.Add(angleRow);bottomBox.Children.Add(modeGrid);bottomBox.Children.Add(controls);
 
         var stage=new Canvas{Background=Brushes.Transparent,ClipToBounds=true};body.Children.Add(stage);
-        BitmapSource work=src;int rotSteps=0;bool cornerMode=false,lockAspect=false;
+        double[] activeQuad=side.Adjusted??(auto.IsChecked==true?side.Detected:null);
+        var rectified=activeQuad!=null?WarpWithMargins(src,activeQuad):null;
+        BitmapSource initCropBmp=rectified!=null?rectified.Item1:src;
+        Rect initCropNorm=rectified!=null?rectified.Item2:Rect.Empty;
+        BitmapSource work=initCropBmp,cornerWork=src;
+        int rotSteps=0;bool cornerMode=false,lockAspect=false,interacting=false;
         double freeAngle=0,zoom=1,panX=0,panY=0;
         Rect cropBox=Rect.Empty;
 
         var image=new Image{Source=work,Stretch=Stretch.Fill};stage.Children.Add(image);
+        var outsideMask=new System.Windows.Shapes.Path{IsHitTestVisible=false,Fill=Ink(26,32,46)};stage.Children.Add(outsideMask);
         var ring=new Polygon{Stroke=Brushes.Turquoise,StrokeThickness=2,Fill=new SolidColorBrush(Color.FromArgb(45,90,155,210)),Visibility=Visibility.Collapsed};stage.Children.Add(ring);
         var dots=new Ellipse[4];
         for(int k=0;k<4;k++){dots[k]=new Ellipse{Width=17,Height=17,Stroke=Brushes.White,StrokeThickness=2,Fill=Brushes.Turquoise,Cursor=Cursors.Hand,Visibility=Visibility.Collapsed};stage.Children.Add(dots[k]);}
-        var cropRect=new Rectangle{Stroke=Brushes.White,StrokeThickness=2,Fill=new SolidColorBrush(Color.FromArgb(24,255,255,255))};stage.Children.Add(cropRect);
+        var cropRect=new Rectangle{Stroke=Brushes.White,StrokeThickness=2,Fill=Brushes.Transparent};stage.Children.Add(cropRect);
 
         double[] start=side.Adjusted??side.Detected??new[]{.04,.04,.96,.04,.96,.96,.04,.96};
         double[] q=(double[])start.Clone();
         double left=0,top=0,w=1,h=1,baseFit=1;
 
+        var origBtn=ButtonFor("原始图片",()=>{});origBtn.HorizontalAlignment=HorizontalAlignment.Left;
         var cropBtn=ButtonFor("裁剪",()=>{});var cornerBtn=ButtonFor("四角校正",()=>{});
-        var ratioBtn=ButtonFor("自由比例",()=>{});
-        var angleText=Label("自由旋转 0°",13);angleText.Margin=new Thickness(10,0,4,0);
-        var angleSlider=new Slider{Minimum=-45,Maximum=45,Value=0,Width=130,VerticalAlignment=VerticalAlignment.Center};
-        modeRow.Children.Add(cropBtn);modeRow.Children.Add(cornerBtn);modeRow.Children.Add(ratioBtn);modeRow.Children.Add(angleText);modeRow.Children.Add(angleSlider);
+        var centerTabs=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+        centerTabs.Children.Add(cropBtn);centerTabs.Children.Add(cornerBtn);
+        var ratioBtn=ButtonFor("自由比例",()=>{});ratioBtn.HorizontalAlignment=HorizontalAlignment.Right;
+        Grid.SetColumn(origBtn,0);Grid.SetColumn(centerTabs,1);Grid.SetColumn(ratioBtn,2);
+        modeGrid.Children.Add(origBtn);modeGrid.Children.Add(centerTabs);modeGrid.Children.Add(ratioBtn);
+
+        var angleText=Label("自由旋转 0°",13);angleText.Margin=new Thickness(0,0,6,0);
+        var angleSlider=new Slider{Minimum=-45,Maximum=45,Value=0,Width=150,VerticalAlignment=VerticalAlignment.Center};
+        angleRow.Children.Add(angleText);angleRow.Children.Add(angleSlider);
 
         Action paint=()=>{
             double sw=stage.ActualWidth,sh=stage.ActualHeight;if(sw<10||sh<10)return;
-            baseFit=Math.Max(.0001,Math.Min((sw-44)/work.PixelWidth,(sh-44)/work.PixelHeight));
-            w=baseFit*work.PixelWidth;h=baseFit*work.PixelHeight;
+            BitmapSource activeBmp=cornerMode?cornerWork:work;
+            baseFit=Math.Max(.0001,Math.Min((sw-44)/activeBmp.PixelWidth,(sh-44)/activeBmp.PixelHeight));
+            w=baseFit*activeBmp.PixelWidth;h=baseFit*activeBmp.PixelHeight;
             left=(sw-w)/2;top=(sh-h)/2;
-            image.Source=work;image.Width=w;image.Height=h;
+            image.Source=activeBmp;image.Width=w;image.Height=h;
             Canvas.SetLeft(image,left);Canvas.SetTop(image,top);
             if(cornerMode){
                 image.RenderTransform=Transform.Identity;
+                outsideMask.Visibility=Visibility.Collapsed;
                 var points=new PointCollection();
                 for(int k=0;k<4;k++){
                     var p=new Point(left+w*q[k*2],top+h*q[k*2+1]);
@@ -3013,21 +3092,37 @@ sealed class CardWindow {
                 }
                 ring.Points=points;
             }else{
+                if(cropBox.IsEmpty){
+                    if(!initCropNorm.IsEmpty&&work==initCropBmp){
+                        double cw=Math.Max(1,initCropNorm.Width*w),ch=Math.Max(1,initCropNorm.Height*h);
+                        double sFit=Math.Min((sw-44)/cw,(sh-44)/ch);
+                        zoom=Math.Max(.6,Math.Min(5,sFit));
+                        double normCx=(initCropNorm.Left+initCropNorm.Width/2-.5)*w;
+                        double normCy=(initCropNorm.Top+initCropNorm.Height/2-.5)*h;
+                        panX=-normCx*zoom;panY=-normCy*zoom;
+                        double dispW=cw*zoom,dispH=ch*zoom;
+                        cropBox=new Rect((sw-dispW)/2,(sh-dispH)/2,dispW,dispH);
+                    }else{
+                        cropBox=new Rect(left,top,w,h);
+                    }
+                }
                 var tg=new TransformGroup();
                 tg.Children.Add(new ScaleTransform(zoom,zoom,w/2,h/2));
                 tg.Children.Add(new RotateTransform(freeAngle,w/2,h/2));
                 tg.Children.Add(new TranslateTransform(panX,panY));
                 image.RenderTransform=tg;
-                if(cropBox.IsEmpty)cropBox=new Rect(left,top,w,h);
                 Canvas.SetLeft(cropRect,cropBox.Left);Canvas.SetTop(cropRect,cropBox.Top);
                 cropRect.Width=Math.Max(1,cropBox.Width);cropRect.Height=Math.Max(1,cropBox.Height);
+                outsideMask.Visibility=Visibility.Visible;
+                outsideMask.Fill=interacting?new SolidColorBrush(Color.FromArgb(166,0,0,0)):Ink(26,32,46);
+                outsideMask.Data=new CombinedGeometry(GeometryCombineMode.Exclude,new RectangleGeometry(new Rect(0,0,sw,sh)),new RectangleGeometry(cropBox));
             }
         };
         Action syncMode=()=>{
             info.Text=cornerMode?"拖动四角贴合边缘位置":"拖动边角裁剪 · 滚轮缩放 · 支持自由旋转";
             cropBtn.Background=cornerMode?Ink(70,81,105):Ink(98,89,174);
             cornerBtn.Background=cornerMode?Ink(98,89,174):Ink(70,81,105);
-            ratioBtn.Visibility=angleText.Visibility=angleSlider.Visibility=cornerMode?Visibility.Collapsed:Visibility.Visible;
+            origBtn.Visibility=ratioBtn.Visibility=angleRow.Visibility=cornerMode?Visibility.Hidden:Visibility.Visible;
             cropRect.Visibility=cornerMode?Visibility.Collapsed:Visibility.Visible;
             ring.Visibility=cornerMode?Visibility.Visible:Visibility.Collapsed;
             foreach(var d in dots)d.Visibility=cornerMode?Visibility.Visible:Visibility.Collapsed;
@@ -3035,6 +3130,10 @@ sealed class CardWindow {
         };
         cropBtn.Click+=(s,e)=>{if(cornerMode){cornerMode=false;syncMode();}};
         cornerBtn.Click+=(s,e)=>{if(!cornerMode){cornerMode=true;syncMode();}};
+        origBtn.Click+=(s,e)=>{
+            work=src;initCropNorm=Rect.Empty;freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;
+            lockAspect=false;ratioBtn.Content="自由比例";cropBox=Rect.Empty;interacting=false;paint();
+        };
         ratioBtn.Click+=(s,e)=>{
             lockAspect=!lockAspect;ratioBtn.Content=lockAspect?"身份证比例":"自由比例";
             if(lockAspect&&!cropBox.IsEmpty){
@@ -3047,7 +3146,8 @@ sealed class CardWindow {
         stage.SizeChanged+=(s,e)=>{cropBox=Rect.Empty;paint();};
         stage.PreviewMouseWheel+=(s,e)=>{
             if(cornerMode)return;
-            zoom=Math.Max(.6,Math.Min(5,zoom*(e.Delta>0?1.12:1/1.12)));paint();e.Handled=true;
+            interacting=true;
+            zoom=Math.Max(.4,Math.Min(6,zoom*(e.Delta>0?1.12:1/1.12)));paint();e.Handled=true;
         };
 
         int handle=-1,dragMode=0;Point downPt=new Point();Rect startCrop=Rect.Empty;double startPanX=0,startPanY=0;
@@ -3058,13 +3158,14 @@ sealed class CardWindow {
                 for(int k=0;k<ring.Points.Count;k++){double delta=(pt-ring.Points[k]).Length;if(delta<best){best=delta;handle=2*k;}}
                 if(handle>=0)stage.CaptureMouse();
             }else if(!cropBox.IsEmpty){
+                interacting=true;
                 double hit=18;startCrop=cropBox;startPanX=panX;startPanY=panY;
                 bool nL=Math.Abs(pt.X-cropBox.Left)<=hit&&pt.Y>=cropBox.Top-hit&&pt.Y<=cropBox.Bottom+hit;
                 bool nR=Math.Abs(pt.X-cropBox.Right)<=hit&&pt.Y>=cropBox.Top-hit&&pt.Y<=cropBox.Bottom+hit;
                 bool nT=Math.Abs(pt.Y-cropBox.Top)<=hit&&pt.X>=cropBox.Left-hit&&pt.X<=cropBox.Right+hit;
                 bool nB=Math.Abs(pt.Y-cropBox.Bottom)<=hit&&pt.X>=cropBox.Left-hit&&pt.X<=cropBox.Right+hit;
                 dragMode=(nL?1:0)|(nT?2:0)|(nR?4:0)|(nB?8:0);if(dragMode==0)dragMode=16;
-                stage.CaptureMouse();
+                stage.CaptureMouse();paint();
             }
         };
         stage.MouseMove+=(s,e)=>{
@@ -3100,24 +3201,29 @@ sealed class CardWindow {
                 paint();
             }
         };
-        stage.MouseLeftButtonUp+=(s,e)=>{handle=-1;dragMode=0;stage.ReleaseMouseCapture();};
-        stage.LostMouseCapture+=(s,e)=>{handle=-1;dragMode=0;};
+        stage.MouseLeftButtonUp+=(s,e)=>{handle=-1;dragMode=0;interacting=false;stage.ReleaseMouseCapture();paint();};
+        stage.LostMouseCapture+=(s,e)=>{handle=-1;dragMode=0;interacting=false;paint();};
 
         controls.Children.Add(ButtonFor("取消",editor.Close));
         controls.Children.Add(ButtonFor("重置",()=>{
-            work=src;rotSteps=0;q=(double[])start.Clone();
-            freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;lockAspect=false;ratioBtn.Content="自由比例";cropBox=Rect.Empty;paint();
+            work=initCropBmp;cornerWork=src;initCropNorm=rectified!=null?rectified.Item2:Rect.Empty;rotSteps=0;q=(double[])start.Clone();
+            freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;lockAspect=false;ratioBtn.Content="自由比例";cropBox=Rect.Empty;interacting=false;paint();
         }));
         controls.Children.Add(ButtonFor("旋转",()=>{
-            var rotated=new TransformedBitmap(work,new RotateTransform(90));rotated.Freeze();work=rotated;rotSteps=(rotSteps+1)&3;
-            var mapped=new double[8];for(int k=0;k<8;k+=2){mapped[k]=1.0-q[k+1];mapped[k+1]=q[k];}
-            q=CardEdges.shift(mapped,6);
-            freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;cropBox=Rect.Empty;paint();
+            if(cornerMode){
+                var rotated=new TransformedBitmap(cornerWork,new RotateTransform(90));rotated.Freeze();cornerWork=rotated;rotSteps=(rotSteps+1)&3;
+                var mapped=new double[8];for(int k=0;k<8;k+=2){mapped[k]=1.0-q[k+1];mapped[k+1]=q[k];}
+                q=CardEdges.shift(mapped,6);
+            }else{
+                var rotated=new TransformedBitmap(work,new RotateTransform(90));rotated.Freeze();work=rotated;initCropNorm=Rect.Empty;
+                freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;cropBox=Rect.Empty;
+            }
+            paint();
         }));
         controls.Children.Add(ButtonFor("完成",()=>{
             try{
                 if(cornerMode){
-                    side.Manual=Warp(work,q);side.Adjusted=(rotSteps&3)==0?q:null;
+                    side.Manual=Warp(cornerWork,q);side.Adjusted=(rotSteps&3)==0?q:null;
                 }else{
                     double totalScale=Math.Max(.0001,baseFit*zoom);
                     int outW=Math.Max(1,Math.Min(4096,(int)Math.Round(cropBox.Width/totalScale)));
