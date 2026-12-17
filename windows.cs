@@ -3062,11 +3062,12 @@ sealed class CardWindow {
         double[] q=(double[])start.Clone();
         double left=0,top=0,w=1,h=1,baseFit=1;
 
-        var origBtn=ButtonFor("原始图片",()=>{});origBtn.HorizontalAlignment=HorizontalAlignment.Left;
-        var cropBtn=ButtonFor("裁剪",()=>{});var cornerBtn=ButtonFor("四角校正",()=>{});
-        var centerTabs=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center};
+        var origBtn=ButtonFor("原始图片",()=>{});origBtn.HorizontalAlignment=HorizontalAlignment.Left;origBtn.VerticalAlignment=VerticalAlignment.Center;
+        var cropBtn=ButtonFor("裁剪",()=>{});cropBtn.VerticalAlignment=VerticalAlignment.Center;
+        var cornerBtn=ButtonFor("四角校正",()=>{});cornerBtn.VerticalAlignment=VerticalAlignment.Center;
+        var centerTabs=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
         centerTabs.Children.Add(cropBtn);centerTabs.Children.Add(cornerBtn);
-        var ratioBtn=ButtonFor("自由比例",()=>{});ratioBtn.HorizontalAlignment=HorizontalAlignment.Right;
+        var ratioBtn=ButtonFor("自由比例",()=>{});ratioBtn.HorizontalAlignment=HorizontalAlignment.Right;ratioBtn.VerticalAlignment=VerticalAlignment.Center;
         Grid.SetColumn(origBtn,0);Grid.SetColumn(centerTabs,1);Grid.SetColumn(ratioBtn,2);
         modeGrid.Children.Add(origBtn);modeGrid.Children.Add(centerTabs);modeGrid.Children.Add(ratioBtn);
 
@@ -3093,7 +3094,7 @@ sealed class CardWindow {
                 ring.Points=points;
             }else{
                 if(cropBox.IsEmpty){
-                    if(!initCropNorm.IsEmpty&&work==initCropBmp){
+                    if(!initCropNorm.IsEmpty){
                         double cw=Math.Max(1,initCropNorm.Width*w),ch=Math.Max(1,initCropNorm.Height*h);
                         double sFit=Math.Min((sw-44)/cw,(sh-44)/ch);
                         zoom=Math.Max(.6,Math.Min(5,sFit));
@@ -3143,7 +3144,17 @@ sealed class CardWindow {
             }
         };
         angleSlider.ValueChanged+=(s,e)=>{freeAngle=Math.Round(angleSlider.Value,1);angleText.Text="自由旋转 "+freeAngle.ToString("0.#")+"°";paint();};
-        stage.SizeChanged+=(s,e)=>{cropBox=Rect.Empty;paint();};
+        Func<Rect> currentNormCrop=()=>{
+            if(cropBox.IsEmpty||w<=0||h<=0||zoom<=0)return initCropNorm;
+            double imgL=left+panX+w/2-w*zoom/2, imgT=top+panY+h/2-h*zoom/2;
+            double imgW=w*zoom, imgH=h*zoom;
+            double nl=Math.Max(0,Math.Min(1,(cropBox.Left-imgL)/imgW));
+            double nt=Math.Max(0,Math.Min(1,(cropBox.Top-imgT)/imgH));
+            double nr=Math.Max(nl+.02,Math.Min(1,(cropBox.Right-imgL)/imgW));
+            double nb=Math.Max(nt+.02,Math.Min(1,(cropBox.Bottom-imgT)/imgH));
+            return new Rect(nl,nt,Math.Min(1-nl,nr-nl),Math.Min(1-nt,nb-nt));
+        };
+        stage.SizeChanged+=(s,e)=>{if(!cornerMode&&!cropBox.IsEmpty)initCropNorm=currentNormCrop();cropBox=Rect.Empty;paint();};
         stage.PreviewMouseWheel+=(s,e)=>{
             if(cornerMode)return;
             interacting=true;
@@ -3215,7 +3226,13 @@ sealed class CardWindow {
                 var mapped=new double[8];for(int k=0;k<8;k+=2){mapped[k]=1.0-q[k+1];mapped[k+1]=q[k];}
                 q=CardEdges.shift(mapped,6);
             }else{
-                var rotated=new TransformedBitmap(work,new RotateTransform(90));rotated.Freeze();work=rotated;initCropNorm=Rect.Empty;
+                var cur=currentNormCrop();
+                var rotated=new TransformedBitmap(work,new RotateTransform(90));rotated.Freeze();work=rotated;
+                if(!cur.IsEmpty){
+                    double nl=Math.Max(0,Math.Min(1,1.0-cur.Bottom)), nt=Math.Max(0,Math.Min(1,cur.Left));
+                    double nr=Math.Max(nl+.02,Math.Min(1,1.0-cur.Top)), nb=Math.Max(nt+.02,Math.Min(1,cur.Right));
+                    initCropNorm=new Rect(nl,nt,Math.Min(1-nl,nr-nl),Math.Min(1-nt,nb-nt));
+                }
                 freeAngle=0;angleSlider.Value=0;zoom=1;panX=panY=0;cropBox=Rect.Empty;
             }
             paint();

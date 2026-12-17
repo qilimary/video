@@ -16773,21 +16773,26 @@ public class MainActivity extends Activity {
             final boolean[] cornerMode = {false};
             final boolean[] locked = {false};
 
-            final TextView origBtn = text("原始图片", 12, Color.WHITE, false);
+            final int pillH = dp(34);
+            final TextView origBtn = text("原始图片", 13, Color.WHITE, false);
             origBtn.setSingleLine(true);
-            origBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            origBtn.setGravity(Gravity.CENTER);
+            origBtn.setPadding(dp(10), 0, dp(10), 0);
             origBtn.setBackground(roundRect(0xFF282C38, 12));
 
             final TextView cropTab = text("裁剪", 13, Color.WHITE, true);
             cropTab.setSingleLine(true);
-            cropTab.setPadding(dp(14), dp(8), dp(14), dp(8));
+            cropTab.setGravity(Gravity.CENTER);
+            cropTab.setPadding(dp(14), 0, dp(14), 0);
             final TextView cornerTab = text("四角校正", 13, Color.WHITE, false);
             cornerTab.setSingleLine(true);
-            cornerTab.setPadding(dp(14), dp(8), dp(14), dp(8));
+            cornerTab.setGravity(Gravity.CENTER);
+            cornerTab.setPadding(dp(14), 0, dp(14), 0);
 
-            final TextView ratioBtn = text("自由比例", 12, Color.WHITE, false);
+            final TextView ratioBtn = text("自由比例", 13, Color.WHITE, false);
             ratioBtn.setSingleLine(true);
-            ratioBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+            ratioBtn.setGravity(Gravity.CENTER);
+            ratioBtn.setPadding(dp(10), 0, dp(10), 0);
             ratioBtn.setBackground(roundRect(0xFF282C38, 12));
 
             Runnable syncModeUi = () -> {
@@ -16820,16 +16825,17 @@ public class MainActivity extends Activity {
                 ratioBtn.setText(locked[0] ? "身份证比例" : "自由比例");
             });
 
-            LinearLayout centerTabs = horizontalRow();
+            LinearLayout centerTabs = new LinearLayout(MainActivity.this);
+            centerTabs.setOrientation(LinearLayout.HORIZONTAL);
             centerTabs.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams lpTab1 = new LinearLayout.LayoutParams(-2, -2);
+            LinearLayout.LayoutParams lpTab1 = new LinearLayout.LayoutParams(-2, pillH);
             lpTab1.setMarginEnd(dp(8));
             centerTabs.addView(cropTab, lpTab1);
-            centerTabs.addView(cornerTab, new LinearLayout.LayoutParams(-2, -2));
+            centerTabs.addView(cornerTab, new LinearLayout.LayoutParams(-2, pillH));
 
-            modeBar.addView(origBtn, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
-            modeBar.addView(centerTabs, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
-            modeBar.addView(ratioBtn, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.CENTER_VERTICAL));
+            modeBar.addView(origBtn, new FrameLayout.LayoutParams(-2, pillH, Gravity.START | Gravity.CENTER_VERTICAL));
+            modeBar.addView(centerTabs, new FrameLayout.LayoutParams(-2, pillH, Gravity.CENTER));
+            modeBar.addView(ratioBtn, new FrameLayout.LayoutParams(-2, pillH, Gravity.END | Gravity.CENTER_VERTICAL));
             container.addView(modeBar, matchWrap());
             syncModeUi.run();
 
@@ -28794,7 +28800,8 @@ final class IdCardCropView extends View {
         doubleTapDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
             @Override public boolean onDoubleTap(MotionEvent e) {
-                resetAll();
+                fitCropBoxToViewport();
+                invalidate();
                 return true;
             }
         });
@@ -28827,8 +28834,25 @@ final class IdCardCropView extends View {
         }
     }
 
+    private RectF currentNormCrop() {
+        if (bitmap == null || cropBox.isEmpty() || !imageMatrix.invert(inverseMatrix)) return null;
+        float bw = bitmap.getWidth(), bh = bitmap.getHeight();
+        if (bw <= 0f || bh <= 0f) return null;
+        RectF mapped = new RectF(cropBox);
+        inverseMatrix.mapRect(mapped);
+        float l = Math.max(0f, Math.min(1f, mapped.left / bw));
+        float t = Math.max(0f, Math.min(1f, mapped.top / bh));
+        float r = Math.max(l + 0.02f, Math.min(1f, mapped.right / bw));
+        float b = Math.max(t + 0.02f, Math.min(1f, mapped.bottom / bh));
+        return new RectF(l, t, Math.min(1f, r), Math.min(1f, b));
+    }
+
     void rotate90() {
         if (bitmap == null || bitmap.isRecycled()) return;
+        RectF cur = currentNormCrop();
+        RectF rotatedNorm = cur != null
+                ? new RectF(1f - cur.bottom, cur.left, 1f - cur.top, cur.right)
+                : null;
         Matrix m = new Matrix();
         m.postRotate(90f);
         Bitmap rot = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), m, true);
@@ -28836,7 +28860,7 @@ final class IdCardCropView extends View {
             bitmap.recycle();
         }
         bitmap = rot;
-        layoutInitial();
+        layoutWithNorm(rotatedNorm);
         invalidate();
     }
 
@@ -28849,7 +28873,10 @@ final class IdCardCropView extends View {
     }
 
     void resetAll() {
-        if(bitmap!=null&&bitmap!=sourceBitmap){bitmap.recycle();bitmap=sourceBitmap;}
+        if (bitmap != null && bitmap != sourceBitmap && !bitmap.isRecycled()) {
+            bitmap.recycle();
+        }
+        bitmap = sourceBitmap;
         layoutInitial();
         invalidate();
     }
@@ -28858,11 +28885,17 @@ final class IdCardCropView extends View {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w > 0 && h > 0 && bitmap != null) {
-            layoutInitial();
+            RectF cur = !cropBox.isEmpty() ? currentNormCrop() : null;
+            if (cur != null) layoutWithNorm(cur);
+            else layoutInitial();
         }
     }
 
     private void layoutInitial() {
+        layoutWithNorm(initialCropNorm);
+    }
+
+    private void layoutWithNorm(RectF norm) {
         if (bitmap == null || getWidth() <= 0 || getHeight() <= 0) return;
         float pad = 20f * density;
         float availW = Math.max(1f, getWidth() - pad * 2f);
@@ -28872,15 +28905,15 @@ final class IdCardCropView extends View {
         baseFit = fit;
         freeAngle = 0f;
 
-        if (initialCropNorm != null && !initialCropNorm.isEmpty() && bitmap == sourceBitmap) {
-            float cw = Math.max(1f, initialCropNorm.width() * bw);
-            float ch = Math.max(1f, initialCropNorm.height() * bh);
+        if (norm != null && !norm.isEmpty()) {
+            float cw = Math.max(1f, norm.width() * bw);
+            float ch = Math.max(1f, norm.height() * bh);
             float cropFit = Math.min(availW / cw, availH / ch);
             float dispCropW = cw * cropFit, dispCropH = ch * cropFit;
             float cropL = (getWidth() - dispCropW) * 0.5f;
             float cropT = (getHeight() - dispCropH) * 0.5f;
-            float imgL = cropL - initialCropNorm.left * bw * cropFit;
-            float imgT = cropT - initialCropNorm.top * bh * cropFit;
+            float imgL = cropL - norm.left * bw * cropFit;
+            float imgT = cropT - norm.top * bh * cropFit;
             imageMatrix.reset();
             imageMatrix.postScale(cropFit, cropFit);
             imageMatrix.postTranslate(imgL, imgT);
