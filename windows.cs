@@ -3378,7 +3378,7 @@ sealed class Studio {
             "M4,12 H20 M12,4 V20",
             "M5,4 H19 M12,4 V20",
             "M4,17 L16,5 Q18,3 20,5 Q22,7 20,9 L8,21 L3,22 Z M14,7 L18,11 M11,21 H21",
-            "M12,3 A9,9 0 1 1 11.99,3 Z M7.5,12 C9.5,8.5 14.5,15.5 16.5,12 M14.5,9.5 L17,12 14.5,14.5"
+            "M10,13.5 L10,6.5 Q10,4.8 11.6,4.8 Q13.2,4.8 13.2,6.5 L13.2,11.5 Q15.2,10.8 15.8,12.2 Q17.6,11.8 18,13.4 L18,16.5 C18,19.8 15.5,21.5 12.2,21.5 C9.2,21.5 7.5,19.4 6.5,16.8 L5.6,14.5 Q5.2,13.2 6.5,12.8 Q7.6,12.5 8.4,13.6 L10,15.4 M4.2,5.6 A3.6,3.6 0 0 1 7.6,1.9 M16.4,1.9 A3.6,3.6 0 0 1 19.8,5.6"
         };
         var group=new StackPanel{Orientation=stacked?Orientation.Vertical:Orientation.Horizontal};
         var glyph=new System.Windows.Shapes.Path{Data=Geometry.Parse(paths[index]),StrokeThickness=index==6?2.1:1.7,
@@ -3456,18 +3456,25 @@ sealed class Studio {
         readonly List<LiquifyWarp> liquifies=new List<LiquifyWarp>();
         readonly List<List<LiquifyWarp>> liquifyPast=new List<List<LiquifyWarp>>(),liquifyFuture=new List<List<LiquifyWarp>>();
         LiquifyWarp.Builder activeLiquify;bool liquifyGesture,liquifyStarted;int liquifyRadius=12,liquifyPower=55;Button liquifyTool;
+        BitmapSource liquifyBase;
         List<LiquifyWarp> AllLiquifies(){var list=new List<LiquifyWarp>(liquifies);if(activeLiquify!=null&&activeLiquify.HasMotion)list.Add(activeLiquify.Snapshot());return list;}
+        void SyncLiquifyPreview(){
+            if(liquifyBase==null)return;
+            var warps=AllLiquifies();
+            front.Source=warps.Count>0?LiquifyWarp.Apply(liquifyBase,warps):liquifyBase;
+        }
         void LiquifyStep(bool forward){
             var src=forward?liquifyFuture:liquifyPast;var dst=forward?liquifyPast:liquifyFuture;if(src.Count==0)return;
             if(past.Count==50)past.RemoveAt(0);past.Add(Current());future.Clear();
             dst.Add(new List<LiquifyWarp>(liquifies));var snap=src.Last();src.RemoveAt(src.Count-1);
             liquifies.Clear();liquifies.AddRange(snap);activeLiquify=null;liquifyGesture=liquifyStarted=false;
-            History();Select(10);RefreshPhoto();
+            History();Select(10);if(liquifyBase!=null)SyncLiquifyPreview();else RefreshPhoto();
         }
         void PaintLiquify(Point p,bool finish){
             if(!liquifyGesture)return;var b=PhotoBounds();if(b.IsEmpty)return;
             double rNorm=Math.Max(.008,liquifyRadius/100d/scale.ScaleX);
             if(!liquifyStarted){
+                if(liquifyBase==null)liquifyBase=front.Source as BitmapSource;
                 activeLiquify=new LiquifyWarp.Builder(rNorm,liquifyPower/100d);
                 activeLiquify.Append((origin.X-b.Left)/b.Width,(origin.Y-b.Top)/b.Height,b.Width,b.Height);
                 liquifyStarted=true;
@@ -3476,10 +3483,12 @@ sealed class Studio {
             if(finish){
                 PhotoSizeHint(0,false);
                 if(activeLiquify!=null&&activeLiquify.HasMotion){Remember();liquifies.Add(activeLiquify.Snapshot());}
-                activeLiquify=null;liquifyGesture=liquifyStarted=false;RefreshPhoto();
+                activeLiquify=null;liquifyGesture=liquifyStarted=false;
+                if(liquifyBase!=null)SyncLiquifyPreview();else RefreshPhoto();
+                Select(10);
             }else{
                 ShowLiquifyCursor(p);
-                if(pending==null)RefreshPhoto();
+                if(liquifyBase!=null)SyncLiquifyPreview();
             }
         }
         void ShowLiquifyCursor(Point p){
@@ -3833,7 +3842,7 @@ sealed class Studio {
             pen.Color=Colors.OrangeRed;pen.Width=pen.Height=7;pen.IgnorePressure=true;
             foreach(var color in new[]{Colors.OrangeRed,Colors.Gold,Colors.LimeGreen,Colors.DeepSkyBlue,Colors.MediumPurple,Colors.White,Colors.Black}){
                 var swatch=Btn("",()=>{pen.Color=color;canvas.EditingMode=InkCanvasEditingMode.Ink;});
-                swatch.Content=new Ellipse{Width=19,Height=19,Fill=new SolidColorBrush(color),Stroke=Brushes.Gray};
+                swatch.Content=new Ellipse{Width=15,Height=15,Fill=new SolidColorBrush(color),Stroke=Brushes.Gray};
                 swatch.Padding=new Thickness(5);toolbar.Children.Add(swatch);
             }
             toolbar.Children.Add(new TextBlock{Text="粗细",Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(12,0,5,0)});
@@ -4022,7 +4031,7 @@ sealed class Studio {
                 var actionsRow=new WrapPanel();
                 var u=Btn("↶",()=>LiquifyStep(false));u.ToolTip="撤销P图";
                 var v=Btn("↷",()=>LiquifyStep(true));v.ToolTip="重做P图";
-                var cl=Btn("清空",ResetTool);cl.IsEnabled=liquifies.Count>0;
+                var cl=Btn("还原",ResetTool);cl.IsEnabled=liquifies.Count>0;
                 actionsRow.Children.Add(u);actionsRow.Children.Add(v);actionsRow.Children.Add(cl);
                 pages.Children.Add(actionsRow);
             }else{
@@ -4044,7 +4053,7 @@ sealed class Studio {
         async void Load(int i){
             if(pending!=null)pending.Cancel();
             ink=null;at=i;Zoom(1);Slide(0);mosaic=new Spot(.14);storedPixels.Clear();pixelSlot=-1;photoBrush=false;photoModeKind=2;photoPower=50;titles.Clear();selectedTitle=null;Select(-1);Tiles();front.Source=null;edit=null;
-            liquifies.Clear();activeLiquify=null;liquifyPast.Clear();liquifyFuture.Clear();past.Clear();future.Clear();pixelPast.Clear();pixelFuture.Clear();History();blurKind=0;pixelKind=2;cropChoice=0;customAngle=false;
+            liquifyBase=null;liquifies.Clear();activeLiquify=null;liquifyPast.Clear();liquifyFuture.Clear();past.Clear();future.Clear();pixelPast.Clear();pixelFuture.Clear();History();blurKind=0;pixelKind=2;cropChoice=0;customAngle=false;
             var c=files[i];
             if(c.W==0){
                 locked=true;
@@ -4054,7 +4063,7 @@ sealed class Studio {
             }
             if(!originals.ContainsKey(i))originals[i]=c;
             edit=new Clip{FileName=c.FileName,W=c.W,H=c.H,Photo=true,Original=3,Length=3,Blur=new Spot(.17)};
-            BitmapSource cached;if(cache.TryGetValue(c.FileName,out cached))front.Source=cached;else RefreshPhoto();
+            BitmapSource cached;if(cache.TryGetValue(c.FileName,out cached)){liquifyBase=cached;front.Source=cached;}else RefreshPhoto();
             foreach(int k in new[]{i-1,i+1})if(k>=0&&k<files.Count)Preload(files[k]);
         }
         async void Preload(Clip c){
@@ -4078,8 +4087,9 @@ sealed class Studio {
             var ticket=pending=new CancellationTokenSource();var ct=ticket.Token;Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;var masks=AllPixels();var warps=tool==-2?null:AllLiquifies();bool clean=!Changed&&(warps==null||warps.Count==0);
             try{
                 if(debounce)await Task.Delay(95,ct);
-                var image=await Task.Run(()=>{var bmp=PreviewSource(c,1440,ct,mask,bk,pk,null,masks);return warps!=null&&warps.Count>0?LiquifyWarp.Apply(bmp,warps):bmp;});
-                if(!ct.IsCancellationRequested){front.Source=image;if(clean)RememberPhoto(c.FileName,image);}
+                var baseBmp=await Task.Run(()=>PreviewSource(c,1440,ct,mask,bk,pk,null,masks));
+                var image=warps!=null&&warps.Count>0?await Task.Run(()=>LiquifyWarp.Apply(baseBmp,warps),ct):baseBmp;
+                if(!ct.IsCancellationRequested){liquifyBase=baseBmp;front.Source=image;if(clean)RememberPhoto(c.FileName,baseBmp);}
             }catch(Exception ex){if(!ct.IsCancellationRequested)count.Text="预览失败  "+ex.Message;}
             finally{if(pending==ticket)pending=null;ticket.Dispose();}
         }
