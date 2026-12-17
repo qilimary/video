@@ -1,4 +1,4 @@
-name: Build Format Converter v8.6.1
+name: Build Format Converter v8.7.16
 
 on:
   push:
@@ -54,18 +54,88 @@ jobs:
           python -m pip install --disable-pip-version-check Pillow==11.3.0
           python android_project.py --icon 转换.png
 
+      - name: Build native libmp3lame.so and liblame_jni.so
+        run: |
+          set -euo pipefail
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+            sdkmanager 'ndk;27.2.12479018'
+            NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export AR="$TOOLCHAIN/llvm-ar"
+          export RANLIB="$TOOLCHAIN/llvm-ranlib"
+          STRIP="$TOOLCHAIN/llvm-strip"
+
+          WORK_DIR="$(mktemp -d)"
+          LAME_TAR="$WORK_DIR/lame-3.100.tar.gz"
+          LAME_SHA256="ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+          if ! curl -fsSL --retry 3 --retry-delay 2 -o "$LAME_TAR" \
+            "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz"; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "$LAME_TAR" \
+              "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz"
+          fi
+          echo "$LAME_SHA256  $LAME_TAR" | sha256sum -c -
+          tar -xzf "$LAME_TAR" -C "$WORK_DIR"
+          LAME_SRC="$WORK_DIR/lame-3.100"
+
+          build_abi() {
+            local ABI="$1"
+            local HOST="$2"
+            local CC_BIN="$TOOLCHAIN/${3}-clang"
+            local BDIR="$WORK_DIR/build-$ABI"
+            local OUT_DIR="$PWD/app/src/main/jniLibs/$ABI"
+            mkdir -p "$BDIR" "$OUT_DIR"
+
+            (
+              cd "$BDIR"
+              CC="$CC_BIN" CFLAGS="-O3 -fPIC" \
+                "$LAME_SRC/configure" \
+                --host="$HOST" \
+                --disable-frontend \
+                --disable-gtktest \
+                --disable-decoder \
+                --enable-static \
+                --disable-shared \
+                ac_cv_header_xmmintrin_h=no >/dev/null
+              make -j"$(nproc)" -C libmp3lame >/dev/null
+            )
+
+            "$CC_BIN" -shared \
+              -Wl,-whole-archive "$BDIR/libmp3lame/.libs/libmp3lame.a" -Wl,-no-whole-archive \
+              -lm -Wl,-soname,libmp3lame.so -Wl,-z,max-page-size=16384 \
+              -o "$OUT_DIR/libmp3lame.so"
+
+            "$CC_BIN" -O3 -fPIC -shared \
+              -I"$LAME_SRC/include" \
+              "$PWD/app/src/main/jni/lame_jni.c" \
+              -L"$OUT_DIR" -lmp3lame \
+              -Wl,-soname,liblame_jni.so -Wl,-z,max-page-size=16384 \
+              -o "$OUT_DIR/liblame_jni.so"
+
+            "$STRIP" --strip-unneeded "$OUT_DIR/libmp3lame.so" "$OUT_DIR/liblame_jni.so"
+            readelf -d "$OUT_DIR/liblame_jni.so" | grep -q 'NEEDED.*\[libmp3lame.so\]'
+            echo "Built $ABI: $(ls -lh "$OUT_DIR/libmp3lame.so" "$OUT_DIR/liblame_jni.so")"
+          }
+
+          build_abi arm64-v8a   aarch64-linux-android   aarch64-linux-android28
+          build_abi armeabi-v7a arm-linux-androideabi   armv7a-linux-androideabi28
+          build_abi x86_64      x86_64-linux-android    x86_64-linux-android28
+          build_abi x86         i686-linux-android      i686-linux-android28
+          rm -rf "$WORK_DIR"
+
       - name: Build optimized APK
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleRelease
       - name: Verify and package APK
         run: |
           set -euo pipefail
-          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.6.1.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.6.1.apk
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.6.1.apk
-          sha256sum FormatConverter-v8.6.1.apk
+          cp app/build/outputs/apk/release/app-release.apk FormatConverter-v8.7.16.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose FormatConverter-v8.7.16.apk
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 -v 4 FormatConverter-v8.7.16.apk
+          sha256sum FormatConverter-v8.7.16.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: FormatConverter-v8.6.1
-          path: FormatConverter-v8.6.1.apk
+          name: FormatConverter-v8.7.16
+          path: FormatConverter-v8.7.16.apk
           compression-level: 0
           if-no-files-found: error
