@@ -2006,6 +2006,16 @@ sealed class EditArchive {
             finally{mutex.ReleaseMutex();}
         }
     }
+    public int ScanFilter {
+        get{
+            try{
+                string file=Path.Combine(Root,"scan-filter.txt");int v;
+                if(File.Exists(file)&&int.TryParse(File.ReadAllText(file),out v)&&v>=0&&v<4)return v;
+            }catch(Exception){}
+            return DocScanEngine.FilterEnhance;
+        }
+        set{Locked(()=>{Engine.Atomic(Path.Combine(Root,"scan-filter.txt"),tmp=>File.WriteAllText(tmp,value.ToString()));return 0;});}
+    }
     public bool AutoEdit {
         get{return !File.Exists(Path.Combine(Root,"manual-video"));}
         set{Locked(()=>{string f=Path.Combine(Root,"manual-video");if(value)File.Delete(f);else File.WriteAllText(f,"1");return 0;});}
@@ -2668,17 +2678,15 @@ internal static class CardRaster {
 }
 
 internal static class DocScanEngine {
-    internal const int FilterEnhance=0,FilterBw=1,FilterGray=2,FilterOriginal=3;
-    internal static readonly string[] FilterNames={"扫描增强","黑白文档","灰度","原图"};
-    static readonly int[] EnhanceLut=new int[256],BwLut=new int[256];
+    internal const int FilterOriginal=0,FilterEnhance=1,FilterBw=2,FilterGray=3;
+    internal static readonly string[] FilterNames={"原图","扫描增强","黑白文档","灰度"};
+    const int OPAQUE=unchecked((int)0xFF000000);
+    static readonly int[] ENHANCE_LUT=new int[256],BW_LUT=new int[256],GRAY_LUT=new int[256];
     static DocScanEngine(){
         for(int i=0;i<256;i++){
-            double x=i/255.0,y;
-            if(x>=0.84)y=1.0;
-            else if(x<=0.12)y=x*0.55;
-            else{double t=(x-0.12)/(0.84-0.12);y=0.066+0.934*(t*t*(3.0-2.0*t));}
-            EnhanceLut[i]=Math.Max(0,Math.Min(255,(int)Math.Round(y*255.0)));
-            BwLut[i]=i<=168?0:i>=210?255:(i-168)*255/(210-168);
+            ENHANCE_LUT[i]=Math.Min(255,i<110 ? (i*7+5)/10 : 77+((i-110)*178+67)/135);
+            GRAY_LUT[i]=Math.Min(255,(i*255+123)/247);
+            BW_LUT[i]=i<=187 ? 0 : i>=239 ? 255 : (i-187)*255/52;
         }
     }
     internal static double[] LocateDocument(int[] pixels,int w,int h){
@@ -2700,7 +2708,7 @@ internal static class DocScanEngine {
         }
         if(maxVar<400.0)return CardEdges.locate(pixels,w,h);
         int bright=0,minS=int.MaxValue,maxS=int.MinValue,minD=int.MaxValue,maxD=int.MinValue;
-        int tlX=0,tlY=0,trX=w-1,trY=0,brX=w-1,brY=h-1,blX=0,blY=h-1,thresh=Math.Max(90,bestT);
+        int tlX=0,tlY=0,trX=w-1,trY=0,brX=w-1,brY=h-1,blX=0,blY=h-1,thresh=Math.Max(90,bestT+1);
         for(int y=2;y<h-2;y++){
             int row=y*w;
             for(int x=2;x<w-2;x++){
@@ -2731,49 +2739,174 @@ internal static class DocScanEngine {
         double sc=Math.Min(1.0,2200.0/Math.Max(w,h));
         return Tuple.Create(Math.Max(1,(int)Math.Round(w*sc)),Math.Max(1,(int)Math.Round(h*sc)));
     }
-    internal static void ApplyFilterPixels(int[] pixels,int w,int h,int mode){
-        if(pixels==null||w<2||h<2||mode==FilterOriginal)return;
-        int sw=Math.Max(2,(w+7)>>3),sh=Math.Max(2,(h+7)>>3);
-        var bg=new int[sw*sh];
-        for(int sy=0;sy<sh;sy++){
-            int y0=sy<<3,y1=Math.Min(h,y0+8),sRow=sy*sw;
-            for(int sx=0;sx<sw;sx++){
-                int x0=sx<<3,x1=Math.Min(w,x0+8),maxY=40;
-                for(int y=y0;y<y1;y+=2){
-                    int row=y*w;
-                    for(int x=x0;x<x1;x+=2){
-                        int c=pixels[row+x],lum=(77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
-                        if(lum>maxY)maxY=lum;
+    static int Mix(int orig,int value,int amount){
+        if(amount<=100){
+            int alpha=(amount*255+50)/100;
+            return (orig*(255-alpha)+value*alpha+127)/255;
+        }
+        int adjusted=value*110+(value-64)*(amount-100);
+        return Math.Max(0,Math.Min(255,(adjusted+55)/110));
+    }
+    internal static void BlendPixels(int[] original,int[] pixels,int amount){
+        if(amount==100)return;
+        for(int i=0;i<pixels.Length;i++){
+            int a=original==null?0:original[i],b=pixels[i];
+            int red=Mix((a>>16)&255,(b>>16)&255,amount);
+            int green=Mix((a>>8)&255,(b>>8)&255,amount);
+            int blue=Mix(a&255,b&255,amount);
+            pixels[i]=OPAQUE|(red<<16)|(green<<8)|blue;
+        }
+    }
+
+    private static int Luma(int c) {
+        return (77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
+    }
+
+    // Only remove a thin, continuous band connected to the outside. Isolated
+    // marks, colourful ink and rules separated from the edge remain intact.
+    private static void CleanEdge(int[] px, int length, int origin, int along, int step, int shortSide) {
+        int limit = Math.Max(2, shortSide*3/100);
+        int[] widths = new int[length];
+        for (int i=0; i<length; i++) {
+            int start = origin+i*along, paper = 0;
+            for (int offset=limit+1; offset<=limit*2; offset++) paper = Math.Max(paper,Luma(px[start+offset*step]));
+            if (paper<122 || Luma(px[start])>paper-42) continue;
+            int j=0;
+            while (j<limit && Luma(px[start+j*step])<paper-19) {
+                int c=px[start+j*step], r=(c>>16)&255, g=(c>>8)&255, b=c&255;
+                if (Math.Max(r,Math.Max(g,b))-Math.Min(r,Math.Min(g,b))>68) break;
+                j++;
+            }
+            if (j>0 && Luma(px[start+j*step])>=paper-19 &&
+                    Luma(px[start+(j+1)*step])>=paper-25) widths[i]=j;
+        }
+        int minimum=Math.Max(9,shortSide/24);
+        for (int i=0; i<length;) {
+            if (widths[i]==0) {i++; continue;}
+            int end=i+1;
+            while (end<length && widths[end]>0 && Math.Abs(widths[end]-widths[end-1])<=Math.Max(2,limit/5)) end++;
+            // Short triangular remnants at the very corner can be much smaller
+            // than a normal edge band. Require a taper towards the page interior.
+            int span=end-i;
+            bool corner=false;
+            if ((i==0 || end==length) && span>=4 && span<minimum) {
+                int outer=i==0?i:end-1, inner=i==0?end-1:i;
+                corner=widths[outer]>=4 && widths[inner]<=widths[outer]/2;
+                for (int t=1; t<span && corner; t++) {
+                    int next=outer+(i==0?t:-t);
+                    if (widths[next]>widths[next+(i==0?-1:1)]+1) corner=false;
+                }
+            }
+            if (span>=minimum || corner) {
+                for (int k=i; k<end; k++) {
+                    int start=origin+k*along;
+                    int sample=px[start+widths[k]*step];
+                    for (int j=0; j<widths[k]; j++) px[start+j*step]=sample;
+                }
+            }
+            i=end;
+        }
+    }
+
+    // Use fine paper estimates near abrupt changes in illumination and a broader
+    // estimate to retain strokes spanning a whole block. Work stays linear in pixels.
+    internal static void ApplyFilterPixels(int[] pixels,int w,int h,int filterMode) {
+        if (pixels==null || w<1 || h<1 || filterMode==FilterOriginal) return;
+        int shortSide=Math.Min(w,h);
+        if (shortSide>=64) {
+            CleanEdge(pixels,h,0,w,1,shortSide);
+            CleanEdge(pixels,h,w-1,w,-1,shortSide);
+            CleanEdge(pixels,w,0,1,w,shortSide);
+            CleanEdge(pixels,w,(h-1)*w,1,-w,shortSide);
+        }
+        int sw=(w+7)>>3, sh=(h+7)>>3;
+        int[] fine=new int[sw*sh], tmp=new int[sw*sh], bg=new int[sw*sh];
+        for (int sy=0; sy<sh; sy++) {
+            int y0=sy*8, y1=Math.Min(h,y0+8);
+            for (int sx=0; sx<sw; sx++) {
+                int x0=sx*8, x1=Math.Min(w,x0+8), hi=0, second=0, count=0;
+                for (int y=y0; y<y1; y+=2) {
+                    for (int x=x0; x<x1; x+=2) {
+                        int v=Luma(pixels[y*w+x]);
+                        if (v>=hi) {second=hi; hi=v;}
+                        else if (v>second) second=v;
+                        count++;
                     }
                 }
-                bg[sRow+sx]=maxY;
+                fine[sy*sw+sx]=Math.Max(64,count>=8 ? second : hi);
             }
         }
-        int rad=Math.Max(3,Math.Min(20,Math.Min(sw,sh)/9));
-        var tmp=new int[sw*sh];
-        BoxBlurH(bg,tmp,sw,sh,rad);BoxBlurV(tmp,bg,sw,sh,rad);
-        BoxBlurH(bg,tmp,sw,sh,rad);BoxBlurV(tmp,bg,sw,sh,rad);
-        int maxSx=sw-1,maxSy=sh-1;
-        for(int y=0;y<h;y++){
-            int row=y*w,fy=(y<<8)/8,sy0=Math.Min(maxSy,fy>>8),sy1=Math.Min(maxSy,sy0+1),wy=fy&255,iwy=256-wy;
-            int r0=sy0*sw,r1=sy1*sw;
-            for(int x=0;x<w;x++){
-                int fx=(x<<8)/8,sx0=Math.Min(maxSx,fx>>8),sx1=Math.Min(maxSx,sx0+1),wx=fx&255,iwx=256-wx;
-                int b0=(bg[r0+sx0]*iwx+bg[r0+sx1]*wx)>>8,b1=(bg[r1+sx0]*iwx+bg[r1+sx1]*wx)>>8;
-                int localBg=(b0*iwy+b1*wy)>>8;if(localBg<48)localBg=48;
-                int c=pixels[row+x],r=(c>>16)&255,g=(c>>8)&255,b=c&255;
-                if(mode==FilterEnhance){
-                    int gain=Math.Min(768,(255<<8)/localBg);
-                    int nr=Math.Min(255,(r*gain)>>8),ng=Math.Min(255,(g*gain)>>8),nb=Math.Min(255,(b*gain)>>8);
-                    pixels[row+x]=unchecked((int)0xff000000)|(EnhanceLut[nr]<<16)|(EnhanceLut[ng]<<8)|EnhanceLut[nb];
-                }else{
-                    int lum=(77*r+150*g+29*b)>>8,norm=Math.Min(255,(lum*255)/localBg);
-                    int v=mode==FilterBw?BwLut[norm]:EnhanceLut[norm];
-                    pixels[row+x]=unchecked((int)0xff000000)|(v<<16)|(v<<8)|v;
+        int rad=Math.Max(2,Math.Min(12,shortSide/105));
+        BoxBlurH(fine,tmp,sw,sh,rad);
+        BoxBlurV(tmp,bg,sw,sh,rad);
+        BoxBlurH(bg,tmp,sw,sh,rad);
+        BoxBlurV(tmp,bg,sw,sh,rad);
+        for (int sy=0; sy<sh; sy++) {
+            for (int sx=0; sx<sw; sx++) {
+                int k=sy*sw+sx, mid=fine[k], sum=mid*2, n=2;
+                for (int y=Math.Max(0,sy-1); y<=Math.Min(sh-1,sy+1); y++) {
+                    for (int x=Math.Max(0,sx-1); x<=Math.Min(sw-1,sx+1); x++) {
+                        int v=fine[y*sw+x];
+                        if (Math.Abs(v-mid)<=19) {sum+=v; n++;}
+                    }
+                }
+                int near=(sum+n/2)/n;
+                int local=n>=6 && mid>=82 ? (near*7+bg[k]+4)/8 : Math.Max(near,bg[k]);
+                bg[k]=Math.Max(85,Math.Max(local,(bg[k]*55)/100));
+                // Lower envelope of neighbouring paper blocks for hard shadow transitions.
+                // Only use this estimate where the centre itself looks like shaded paper.
+                int low=mid;
+                for (int v=Math.Max(0,sy-1);v<=Math.Min(sh-1,sy+1);v++)
+                    for (int u=Math.Max(0,sx-1);u<=Math.Min(sw-1,sx+1);u++)
+                        low=Math.Min(low,fine[v*sw+u]);
+                tmp[k]=low;
+            }
+        }
+        // Keep four unmodified luma rows; the output array is updated in place.
+        int[] history=new int[4*w];
+        for (int y=0; y<h; y++) {
+            int rowBase=(y&3)*w;
+            for (int x=0;x<w;x++) history[rowBase+x]=Luma(pixels[y*w+x]);
+            int fy=Math.Max(0,y*2-7), y0=(fy>>4)*sw, y1=Math.Min(y0+sw,(sh-1)*sw), ay=fy&15;
+            for (int x=0; x<w; x++) {
+                int fx=Math.Max(0,x*2-7), x0=fx>>4, x1=Math.Min(x0+1,sw-1), ax=fx&15;
+                int a=bg[y0+x0]*(16-ax)+bg[y0+x1]*ax, b=bg[y1+x0]*(16-ax)+bg[y1+x1]*ax;
+                int paper=(a*(16-ay)+b*ay+128)>>8;
+                int idx=y*w+x, c=pixels[idx], r=(c>>16)&255, g=(c>>8)&255, blue=c&255;
+                int value=history[rowBase+x];
+                // Avoid a dark halo where a real shadow crosses the interpolation grid.
+                int k=(y>>3)*sw+(x>>3),block=bg[k];
+                if (Math.Abs(block-paper)>7 && Math.Abs(value-block)<Math.Abs(value-paper)) paper=block;
+                bool outer=x<8 || y<8 || x>=w-8 || y>=h-8;
+                if (value>=82 && value<paper-8 && tmp[k]>=82 && paper-tmp[k]>=14
+                        && value>=tmp[k]-(outer?30:9)) {
+                    // Require a flat region in two independent directions. A thin
+                    // stroke next to a shadow should not be mistaken for background.
+                    int left=Math.Max(0,x-3),right=Math.Min(w-1,x+3);
+                    int up=Math.Max(0,y-3),down=Math.Min(h-1,y+3);
+                    int dx=Math.Min(x+3<w?Math.Abs(Luma(pixels[y*w+right])-value):255,
+                            x>=3?Math.Abs(history[rowBase+left]-value):255);
+                    int dy=Math.Min(y+3<h?Math.Abs(Luma(pixels[down*w+x])-value):255,
+                            y>=3?Math.Abs(history[(up&3)*w+x]-value):255);
+                    if (dx<14 && dy<14) paper=Math.Min(paper,outer?value+3:Math.Max(value+3,tmp[k]));
+                }
+                int gain=(255<<8)/paper;
+                if (filterMode==FilterEnhance) {
+                    int nr=ENHANCE_LUT[Math.Min(255,(r*gain+128)>>8)];
+                    int ng=ENHANCE_LUT[Math.Min(255,(g*gain+128)>>8)];
+                    int nb=ENHANCE_LUT[Math.Min(255,(blue*gain+128)>>8)];
+                    pixels[idx]=OPAQUE|(nr<<16)|(ng<<8)|nb;
+                } else {
+                    int chroma=Math.Max(r,Math.Max(g,blue))-Math.Min(r,Math.Min(g,blue));
+                    value=Math.Max(0,value-Math.Max(0,chroma-22)/4);
+                    int norm=Math.Min(255,(value*gain+128)>>8);
+                    int v=filterMode==FilterBw ? BW_LUT[norm] : GRAY_LUT[norm];
+                    pixels[idx]=OPAQUE|(v<<16)|(v<<8)|v;
                 }
             }
         }
     }
+
     static void BoxBlurH(int[] src,int[] dst,int w,int h,int r){
         int win=r*2+1;
         for(int y=0;y<h;y++){
@@ -2966,6 +3099,32 @@ sealed class CollageWindow {
     internal static Task Sta(Action action,CancellationToken token){var done=new TaskCompletionSource<bool>();var thread=new Thread(()=>{try{token.ThrowIfCancellationRequested();action();done.SetResult(true);}catch(OperationCanceledException){done.SetCanceled();}catch(Exception e){done.SetException(e);}});thread.IsBackground=true;thread.SetApartmentState(ApartmentState.STA);thread.Start();return done.Task;}
 }
 
+// Use the same local image store as the photo editor. Projects can reference
+// these images after the tool window and the application have closed.
+static class GeneratedImages {
+    internal static string Folder(){
+        string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "QiFormatConverter","PhotoEdits",Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);return dir;
+    }
+    internal static void Save(BitmapSource source,string path,CancellationToken token){
+        Engine.Atomic(path,tmp=>{
+            token.ThrowIfCancellationRequested();
+            var enc=new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(source));
+            using(var stream=File.Create(tmp))enc.Save(stream);
+            token.ThrowIfCancellationRequested();
+        });
+    }
+    internal static void Discard(IEnumerable<string> files){
+        foreach(string file in files){
+            if(string.IsNullOrEmpty(file))continue;
+            try{File.Delete(file);}catch(Exception){}
+            try{Directory.Delete(Path.GetDirectoryName(file));}catch(Exception){}
+        }
+    }
+}
+
 sealed class CardWindow {
     sealed class Side {
         public string File;
@@ -3002,7 +3161,7 @@ sealed class CardWindow {
     readonly ComboBox paper=new ComboBox(),format=new ComboBox();
     readonly TextBox mark=new TextBox{MaxLength=36,Padding=new Thickness(7),Margin=new Thickness(0,5,0,6)};
     readonly CancellationTokenSource stop=new CancellationTokenSource();
-    readonly Button save;
+    readonly Button save,home;
     readonly Style buttonStyle;
     bool busy,closed;
     static Brush Ink(byte r,byte g,byte b){return new SolidColorBrush(Color.FromRgb(r,g,b));}
@@ -3043,13 +3202,17 @@ sealed class CardWindow {
         status.MinHeight=40;status.Foreground=Ink(195,205,225);foot.Children.Add(status);
         foot.Children.Add(Label("用途水印（选填）",13));foot.Children.Add(mark);
         var output=new DockPanel();
-        save=ButtonFor("生成并导出复印件",Save);save.Background=Ink(100,89,206);
+        save=ButtonFor("导出复印件",Save);save.Background=Ink(100,89,206);
+        home=ButtonFor("保存到主界面",SaveToHome);home.Background=Ink(225,224,255);home.Foreground=Ink(66,57,166);
         DockPanel.SetDock(save,Dock.Right);output.Children.Add(save);
+        DockPanel.SetDock(home,Dock.Right);output.Children.Add(home);
         format.ItemsSource=new[]{"JPG","PNG","PDF（打印文档）","WebP（有损）","WebP（无损）","BMP","TIFF（无损）"};
         format.SelectedIndex=Math.Max(0,Array.IndexOf(Keys,archive.Habit(".idcard")));
         format.Margin=new Thickness(0,3,7,3);format.VerticalContentAlignment=VerticalAlignment.Center;
         output.Children.Add(format);foot.Children.Add(output);
-        right.Children.Add(new Border{CornerRadius=new CornerRadius(10),Background=Ink(45,54,73),Child=preview});
+        var previewFrame=new Border{CornerRadius=new CornerRadius(10),Background=Ink(45,54,73),Child=preview};
+        previewFrame.SizeChanged+=(s,e)=>previewFrame.Clip=new RectangleGeometry(new Rect(e.NewSize),10,10);
+        right.Children.Add(previewFrame);
         auto.Checked+=(s,e)=>Refresh();auto.Unchecked+=(s,e)=>Refresh();
         paper.SelectionChanged+=(s,e)=>Refresh();mark.TextChanged+=(s,e)=>Refresh();Refresh();
     }
@@ -3058,7 +3221,7 @@ sealed class CardWindow {
         var test=BitmapSource.Create(160,100,96,96,PixelFormats.Bgra32,null,new int[16000],640);
         test.Freeze();sides[0].Original=test;Refresh();
         root.Measure(new Size(748,552));root.Arrange(new Rect(0,0,748,552));
-        if(preview.ActualWidth<130||preview.ActualHeight<175||slots[0].ActualHeight<65||!save.IsEnabled)
+        if(preview.ActualWidth<130||preview.ActualHeight<175||slots[0].ActualHeight<65||!save.IsEnabled||!home.IsEnabled)
             throw new IOException("身份证复印件布局自检失败");
     }
     Border Slot(int i){
@@ -3147,7 +3310,7 @@ sealed class CardWindow {
         }
         status.Text=miss?"边缘不明确的图片已保留全图，可点击图片继续编辑。":
             loaded==2?"标准 "+p.Name+" 白底复印件（300 DPI 高清打印）":loaded==1?"已添加一面，可继续添加另一面。":"添加照片后自动排版，打印 PDF 时选择实际大小。";
-        save.IsEnabled=loaded>0;
+        home.IsEnabled=save.IsEnabled=loaded>0;
         preview.Source=Compose(slots[0].Source as BitmapSource,slots[1].Source as BitmapSource,p,true,mark.Text.Trim());
     }
     void Edit(int i){
@@ -3459,6 +3622,28 @@ sealed class CardWindow {
         }
         token.ThrowIfCancellationRequested();
     }
+    internal string[] Generated {get;private set;}
+    async void SaveToHome(){
+        if(busy||closed||!home.IsEnabled)return;
+        var sheet=Papers[paper.SelectedIndex];
+        var first=sides[0].View(auto.IsChecked==true);var second=sides[1].View(auto.IsChecked==true);
+        string watermark=mark.Text.Trim(),target=null;
+        var token=stop.Token;
+        busy=true;root.IsEnabled=false;status.Text="正在生成复印件…";
+        try{
+            await CollageWindow.Sta(()=>{
+                target=Path.Combine(GeneratedImages.Folder(),"身份证复印件_"+sheet.Name+".png");
+                GeneratedImages.Save(Compose(first,second,sheet,false,watermark),target,token);
+            },token);
+            if(closed)return;
+            Generated=new[]{target};win.Close();
+        }catch(OperationCanceledException){}
+        catch(Exception ex){if(!closed)MessageBox.Show(win,ex.Message,"保存失败");}
+        finally{
+            if(Generated==null)GeneratedImages.Discard(new[]{target});
+            busy=false;if(!closed){root.IsEnabled=true;Refresh();}
+        }
+    }
     async void Save(){
         if(busy||closed||format.SelectedIndex<0)return;
         var sheet=Papers[paper.SelectedIndex];string key=Keys[format.SelectedIndex],ext=Routes.Suffix(key);
@@ -3615,12 +3800,13 @@ sealed class LiquifyWarp {
 
 sealed class DocScanWindow {
     sealed class Page {
-        internal BitmapSource Raw,Warped,Rendered;
+        internal BitmapSource Raw,Plain,Rendered;
         internal double[] Detected,Adjusted;
     }
     readonly Window win;readonly Grid root;readonly ListBox list;readonly Image preview;
     readonly TextBlock status;readonly Button[] filterBtns=new Button[4];
-    readonly Button btnEdit,btnUp,btnDown,btnDel,btnPdf,btnImg;
+    readonly Button btnEdit,btnUp,btnDel,btnPdf,btnImg;
+    readonly EditArchive archive;
     readonly List<Page> pages=new List<Page>();
     readonly CancellationTokenSource stop=new CancellationTokenSource();
     int filterMode=DocScanEngine.FilterEnhance;bool busy,closed;
@@ -3656,10 +3842,94 @@ sealed class DocScanWindow {
         res.Freeze();return res;
     }
 
-    internal DocScanWindow(Window owner){
+    readonly DispatcherTimer thumbTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(100)};
+    void UpdateThumb(Image image,Page page){
+        if(closed||!image.IsVisible)return;
+        var plain=Scaled(page.Plain,148);
+        var filtered=Scaled(page.Rendered,148);
+        image.Source=Mark(Blend(plain,filtered,strengths[filterMode]),markText,markStyle);
+    }
+    void UpdateVisibleThumbs(){
+        thumbTimer.Stop();
+        if(busy||closed)return;
+        for(int i=0;i<pages.Count&&i<list.Items.Count;i++){
+            var row=list.Items[i] as StackPanel;
+            if(row!=null&&row.IsVisible)UpdateThumb((Image)row.Children[0],pages[i]);
+        }
+    }
+    readonly int[] strengths={0,100,100,100};
+    readonly DockPanel strengthRow=new DockPanel{Margin=new Thickness(4,0,4,9)};
+    readonly Slider strengthBar=new Slider{Minimum=0,Maximum=150,TickFrequency=1,IsSnapToTickEnabled=true,
+        IsMoveToPointEnabled=true,Height=28,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(12,0,12,0)};
+    Button strengthValue;
+    bool syncing,refreshPending;
+    void SetupStrength(DockPanel host){
+        thumbTimer.Tick+=(s,e)=>UpdateVisibleThumbs();
+        win.Closed+=(s,e)=>thumbTimer.Stop();
+        DockPanel.SetDock(strengthRow,Dock.Top);host.Children.Add(strengthRow);
+        strengthRow.Children.Add(new TextBlock{Text="强度",Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center});
+        strengthValue=Btn("100%",()=>strengthBar.Value=100);
+        strengthValue.Width=60;strengthValue.Padding=new Thickness(4);
+        strengthValue.ToolTip="点击恢复 100%";
+        DockPanel.SetDock(strengthValue,Dock.Right);strengthRow.Children.Add(strengthValue);
+        strengthBar.Template=(ControlTemplate)XamlReader.Parse(@"
+<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+ xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' TargetType='{x:Type Slider}'>
+ <ControlTemplate.Resources>
+  <ControlTemplate x:Key='rail' TargetType='{x:Type RepeatButton}'>
+   <Grid Background='Transparent'><Border Height='5' CornerRadius='2.5' Background='{TemplateBinding Background}'/></Grid>
+  </ControlTemplate>
+ </ControlTemplate.Resources>
+ <Grid Background='Transparent'>
+  <Track x:Name='PART_Track' Orientation='Horizontal'>
+   <Track.DecreaseRepeatButton><RepeatButton Background='#988BFF' Template='{StaticResource rail}' Command='Slider.DecreaseLarge'/></Track.DecreaseRepeatButton>
+   <Track.Thumb><Thumb Width='17' Height='17'><Thumb.Template><ControlTemplate TargetType='{x:Type Thumb}'>
+    <Ellipse Fill='#AC9FFF' Stroke='#E4E0FF' StrokeThickness='1'/>
+   </ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+   <Track.IncreaseRepeatButton><RepeatButton Background='#505877' Template='{StaticResource rail}' Command='Slider.IncreaseLarge'/></Track.IncreaseRepeatButton>
+  </Track>
+ </Grid>
+</ControlTemplate>");
+        strengthRow.Children.Add(strengthBar);
+        strengthBar.ValueChanged+=(s,e)=>{
+            if(syncing||closed||filterMode==DocScanEngine.FilterOriginal)return;
+            int v=(int)Math.Round(strengthBar.Value);strengths[filterMode]=v;
+            strengthValue.Content=v+"%";
+            thumbTimer.Stop();thumbTimer.Start();
+            if(refreshPending)return;
+            refreshPending=true;
+            win.Dispatcher.BeginInvoke(DispatcherPriority.Render,new Action(()=>{
+                refreshPending=false;if(!closed&&!busy)RefreshPreview();
+            }));
+        };
+    }
+    static BitmapSource Blend(BitmapSource plain,BitmapSource filtered,int strength){
+        if(strength<=0)return plain;
+        if(strength==100||plain==filtered)return filtered;
+        int w=filtered.PixelWidth,h=filtered.PixelHeight;
+        var pixels=Pixels(filtered);
+        var original=strength<100?Pixels(plain):null;
+        DocScanEngine.BlendPixels(original,pixels,strength);
+        var result=BitmapSource.Create(w,h,96,96,PixelFormats.Bgra32,null,pixels,w*4);
+        result.Freeze();return result;
+    }
+    static BitmapSource RenderPage(Page page,int mode,int strength=100){
+        var q=page.Adjusted??page.Detected;
+        var plain=q==null?page.Raw:WarpDoc(page.Raw,q);
+        return strength==0 ? plain : Blend(plain,RenderFilter(plain,mode),strength);
+    }
+    static BitmapSource PagePreview(BitmapSource src){
+        var small=Scaled(src,880);
+        var copy=new WriteableBitmap(small);copy.Freeze();return copy;
+    }
+
+    internal DocScanWindow(Window owner,EditArchive history){
+        archive=history;filterMode=history.ScanFilter;
         win=new Window{Owner=owner,Title="文档扫描",Width=1040,Height=740,MinWidth=780,MinHeight=560,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Ink(28,35,50),Foreground=Brushes.White,
             FontFamily=new FontFamily("Microsoft YaHei UI")};
+        win.Resources[typeof(Button)]=owner.FindResource(typeof(Button));
+        win.Resources[typeof(ListBoxItem)]=owner.FindResource(typeof(ListBoxItem));
         root=new Grid{Margin=new Thickness(14),AllowDrop=true};
         root.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(250)});
         root.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
@@ -3670,29 +3940,33 @@ sealed class DocScanWindow {
         var addBar=new WrapPanel{Margin=new Thickness(0,0,0,8)};DockPanel.SetDock(addBar,Dock.Top);
         addBar.Children.Add(Btn("+ 添加照片",PickFiles,true));
         addBar.Children.Add(Btn("粘贴",PasteImage));
+        addBar.Children.Add(Btn("水印",Watermark));
+        foreach(Button button in addBar.Children)button.Padding=new Thickness(8,6,8,6);
         leftDock.Children.Add(addBar);
         var orderBar=new WrapPanel{Margin=new Thickness(0,8,0,0)};DockPanel.SetDock(orderBar,Dock.Bottom);
-        btnUp=Btn("上移",()=>MovePage(-1));btnDown=Btn("下移",()=>MovePage(1));btnDel=Btn("删除",DeletePage);
-        orderBar.Children.Add(btnUp);orderBar.Children.Add(btnDown);orderBar.Children.Add(btnDel);
+        btnUp=Btn("上移",()=>MovePage(-1));btnDel=Btn("删除",DeletePage);
+        orderBar.Children.Add(btnUp);orderBar.Children.Add(btnDel);
         leftDock.Children.Add(orderBar);
         list=new ListBox{Background=Ink(38,46,64),Foreground=Brushes.White,BorderThickness=new Thickness(0)};
         list.SelectionChanged+=(s,e)=>RefreshPreview();
-        leftDock.Children.Add(list);
+        var listHost=new Grid();listHost.Children.Add(list);listHost.Children.Add(indicator);
+        leftDock.Children.Add(listHost);SetupDrag();
         Grid.SetColumn(leftDock,0);root.Children.Add(leftDock);
 
         // Right: filter bar, preview, export bar
         var rightDock=new DockPanel();
         var topBar=new DockPanel{Margin=new Thickness(0,0,0,8)};DockPanel.SetDock(topBar,Dock.Top);
         var filterPanel=new StackPanel{Orientation=Orientation.Horizontal};
-        for(int k=0;k<4;k++){int m=k;filterBtns[k]=Btn(DocScanEngine.FilterNames[k],()=>SetFilter(m));filterPanel.Children.Add(filterBtns[k]);}
+        for(int k=0;k<4;k++){int m=k;filterBtns[k]=Btn(DocScanEngine.FilterNames[k],()=>SetFilter(m));BindDefault(filterBtns[k],m);filterPanel.Children.Add(filterBtns[k]);}
         btnEdit=Btn("裁剪/校正",EditSelected);DockPanel.SetDock(btnEdit,Dock.Right);
         topBar.Children.Add(btnEdit);topBar.Children.Add(filterPanel);
-        rightDock.Children.Add(topBar);
+        rightDock.Children.Add(topBar);SetupStrength(rightDock);
 
         var bottomBar=new DockPanel{Margin=new Thickness(0,10,0,0)};DockPanel.SetDock(bottomBar,Dock.Bottom);
         status=new TextBlock{Foreground=Ink(185,195,215),VerticalAlignment=VerticalAlignment.Center,FontSize=12.5};
         var expPanel=new StackPanel{Orientation=Orientation.Horizontal};DockPanel.SetDock(expPanel,Dock.Right);
-        btnImg=Btn("保存图片",()=>Export(false));
+        btnImg=Btn("保存主界面",()=>Export(false));
+        btnImg.Background=Ink(225,224,255);btnImg.Foreground=Ink(66,57,166);
         btnPdf=Btn("导出 PDF",()=>Export(true),true);
         expPanel.Children.Add(btnImg);expPanel.Children.Add(btnPdf);
         bottomBar.Children.Add(expPanel);bottomBar.Children.Add(status);
@@ -3700,17 +3974,204 @@ sealed class DocScanWindow {
 
         var stageBorder=new Border{Background=Ink(20,25,36),CornerRadius=new CornerRadius(10),Padding=new Thickness(10)};
         preview=new Image{Stretch=Stretch.Uniform};
+        preview.Cursor=Cursors.Hand;
+        preview.MouseLeftButtonUp+=(s,e)=>EditSelected();
         stageBorder.Child=preview;
         rightDock.Children.Add(stageBorder);
         Grid.SetColumn(rightDock,1);root.Children.Add(rightDock);
 
         win.Content=root;
-        win.Closed+=(s,e)=>{closed=true;stop.Cancel();};
+        win.Closed+=(s,e)=>{closed=true;StopScroll();stop.Cancel();};
         UpdateFilterBtns();RefreshPreview();
     }
     internal void Show(Window owner){win.Owner=owner;win.ShowDialog();}
     void UpdateFilterBtns(){
+        syncing=true;
+        strengthRow.Visibility=filterMode==DocScanEngine.FilterOriginal?Visibility.Collapsed:Visibility.Visible;
+        strengthBar.Value=strengths[filterMode];strengthValue.Content=strengths[filterMode]+"%";
+        syncing=false;
         for(int k=0;k<4;k++)filterBtns[k].Background=k==filterMode?Ink(98,89,174):Ink(70,81,105);
+    }
+    // A drop is a gap between rows. Keep the original indices until the drop commits.
+    readonly DispatcherTimer scrollTick=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(48)};
+    readonly Canvas indicator=new Canvas{IsHitTestVisible=false,ClipToBounds=true};
+    const string DragFormat="FormatConverter.ScanPage";
+    int dragFrom=-1;
+    Point dragStart;
+    double lastY;
+    ScrollViewer scroll;
+    static ScrollViewer FindScroll(DependencyObject node){
+        if(node is ScrollViewer)return (ScrollViewer)node;
+        for(int i=0;i<VisualTreeHelper.GetChildrenCount(node);i++){
+            var child=FindScroll(VisualTreeHelper.GetChild(node,i));
+            if(child!=null)return child;
+        }
+        return null;
+    }
+    int InsertionGap(double y){
+        int gap=-1;
+        double line=0;
+        for(int i=0;i<pages.Count;i++){
+            var row=list.ItemContainerGenerator.ContainerFromIndex(i) as ListBoxItem;
+            if(row==null||!row.IsVisible)continue;
+            double top=row.TranslatePoint(new Point(0,0),list).Y;
+            if(y<top+row.ActualHeight*.5){gap=i;line=top;break;}
+            gap=i+1;line=top+row.ActualHeight;
+        }
+        indicator.Children.Clear();
+        if(gap<0)return -1;
+        double mid=Math.Max(5,Math.Min(list.ActualHeight-5,line)),right=Math.Max(16,list.ActualWidth-24);
+        var ink=Ink(156,148,255);
+        indicator.Children.Add(new Line{X1=9,X2=right,Y1=mid,Y2=mid,Stroke=ink,StrokeThickness=3});
+        foreach(double x in new[]{9.0,right}){
+            var dot=new Ellipse{Width=8,Height=8,Fill=ink};
+            Canvas.SetLeft(dot,x-4);Canvas.SetTop(dot,mid-4);indicator.Children.Add(dot);
+        }
+        return gap;
+    }
+    void StopScroll(){
+        scrollTick.Stop();
+        indicator.Children.Clear();
+    }
+    void SetupDrag(){
+        list.AllowDrop=true;
+        list.PreviewMouseLeftButtonDown+=(s,e)=>{
+            dragStart=e.GetPosition(list);
+            var row=ItemsControl.ContainerFromElement(list,e.OriginalSource as DependencyObject) as ListBoxItem;
+            dragFrom=row==null?-1:list.ItemContainerGenerator.IndexFromContainer(row);
+        };
+        list.PreviewMouseMove+=(s,e)=>{
+            if(busy||dragFrom<0||e.LeftButton!=MouseButtonState.Pressed||(e.GetPosition(list)-dragStart).Length<6)return;
+            var row=list.ItemContainerGenerator.ContainerFromIndex(dragFrom) as ListBoxItem;
+            if(row==null)return;
+            row.Opacity=.45;
+            try{DragDrop.DoDragDrop(row,new DataObject(DragFormat,dragFrom),DragDropEffects.Move);}
+            finally{row.Opacity=1;dragFrom=-1;StopScroll();}
+        };
+        list.PreviewDragOver+=(s,e)=>{
+            if(dragFrom<0||!e.Data.GetDataPresent(DragFormat))return;
+            e.Handled=true;e.Effects=DragDropEffects.Move;
+            lastY=e.GetPosition(list).Y;
+            InsertionGap(lastY);
+            if(lastY<42||lastY>list.ActualHeight-42)scrollTick.Start();else scrollTick.Stop();
+        };
+        scrollTick.Tick+=(s,e)=>{
+            if(busy||closed||dragFrom<0){StopScroll();return;}
+            if(scroll==null)scroll=FindScroll(list);
+            if(scroll==null)return;
+            if(lastY<42)scroll.LineUp();else if(lastY>list.ActualHeight-42)scroll.LineDown();
+            list.UpdateLayout();InsertionGap(lastY);
+        };
+        list.PreviewDragLeave+=(s,e)=>{if(!list.IsMouseOver)StopScroll();};
+        list.PreviewDrop+=(s,e)=>{
+            if(dragFrom<0||!e.Data.GetDataPresent(DragFormat))return;
+            e.Handled=true;
+            int gap=InsertionGap(e.GetPosition(list).Y);
+            StopScroll();
+            if(gap<0||busy||dragFrom>=pages.Count)return;
+            int to=gap>dragFrom?gap-1:gap;
+            if(to==dragFrom)return;
+            var page=pages[dragFrom];pages.RemoveAt(dragFrom);pages.Insert(to,page);
+            RebuildList(to);
+            e.Effects=DragDropEffects.Move;
+        };
+    }
+    void BindDefault(Button b,int mode){
+        var hold=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(500)};
+        b.ToolTip="长按设为默认滤镜";
+        b.PreviewMouseLeftButtonDown+=(s,e)=>hold.Start();
+        b.PreviewMouseLeftButtonUp+=(s,e)=>hold.Stop();
+        b.LostMouseCapture+=(s,e)=>hold.Stop();
+        b.MouseLeave+=(s,e)=>hold.Stop();
+        win.Closed+=(s,e)=>hold.Stop();
+        hold.Tick+=(s,e)=>{
+            hold.Stop();
+            if(!busy&&!closed&&b.IsMouseOver&&Mouse.LeftButton==MouseButtonState.Pressed)SetFilter(mode,true);
+        };
+    }
+    void CommitFilter(int mode,bool remember){
+        filterMode=mode;UpdateFilterBtns();
+        if(!remember)return;
+        try{
+            archive.ScanFilter=mode;
+            status.Text="已设为默认 · "+DocScanEngine.FilterNames[mode];
+        }catch(Exception ex){MessageBox.Show(win,ex.Message,"无法记住滤镜");}
+    }
+    string markText="";
+    int markStyle;
+    static BitmapSource Mark(BitmapSource src,string value,int style,bool sample=false){
+        if(!sample&&(src==null||string.IsNullOrEmpty(value)))return src;
+        int w=sample?360:src.PixelWidth,h=sample?214:src.PixelHeight;
+        double unit=Math.Min(w,h);
+        var visual=new DrawingVisual();
+        using(var dc=visual.RenderOpen()){
+            var rect=new Rect(0,0,w,h);
+            dc.PushClip(new RectangleGeometry(rect));
+            if(sample){
+                dc.DrawRectangle(Brushes.White,null,rect);
+                for(int i=0;i<6;i++)dc.DrawRectangle(Ink(235,237,244),null,new Rect(.1*w,(.14+.14*i)*h,(i%3==2?.53:.80)*w,h*.035));
+            }else dc.DrawImage(src,rect);
+            var brush=new SolidColorBrush(Color.FromArgb((byte)(sample?160:style==3?145:100),64,75,100));
+            double maxWidth=w*(style<2?.42:style==2?.83:.65);
+            if(style==0)maxWidth=Math.Min(maxWidth,h*.46);
+            if(style==2)maxWidth=Math.Min(maxWidth,h*1.65);
+            double size=unit*(sample?(style==2?.21:.114):(style<2?.058:style==2?.115:.054));
+            var text=new FormattedText(value,CultureInfo.CurrentCulture,FlowDirection.LeftToRight,
+                new Typeface("Microsoft YaHei UI"),size,brush,1);
+            if(text.Width>maxWidth)text.SetFontSize(Math.Max(.01,size*maxWidth/text.Width));
+            Action<double,double> draw=(x,y)=>{
+                dc.PushTransform(new RotateTransform(style==0||style==2?-28:0,x,y));
+                dc.DrawText(text,new Point(x-text.Width/2,y-text.Height/2));
+                dc.Pop();
+            };
+            if(style<2){
+                int rows=Math.Max(2,Math.Min(30,(int)Math.Round(3.4*h/unit,MidpointRounding.AwayFromZero)));
+                for(int i=0;i<rows;i++)for(int j=0;j<2;j++)draw(w*(.25+.50*j+(i%2==0?-.025:.025)),(i+.5)*h/rows);
+            }else if(style==2)draw(w*.5,h*.5);
+            else draw(w-unit*.05-text.Width*.5,h-unit*.055-text.Height*.5);
+            dc.Pop();
+        }
+        var result=new RenderTargetBitmap(w,h,96,96,PixelFormats.Pbgra32);
+        result.Render(visual);result.Freeze();return result;
+    }
+    void Watermark(){
+        if(busy||closed)return;
+        var box=new Window{Title="水印",Owner=win,WindowStartupLocation=WindowStartupLocation.CenterOwner,
+            Background=Ink(28,35,50),Width=492,Height=540,ResizeMode=ResizeMode.NoResize,FontFamily=win.FontFamily};
+        var wrap=new DockPanel{Margin=new Thickness(18)};box.Content=wrap;
+        var entry=new TextBox{Text=markText,MaxLength=36,Padding=new Thickness(8),FontSize=16};
+        var help=new TextBlock{Text="样式 · 应用于全部页面",Foreground=Brushes.White,Margin=new Thickness(0,14,0,6)};
+        var label=new TextBlock{Text="水印内容",Foreground=Brushes.White,Margin=new Thickness(0,0,0,7)};
+        foreach(UIElement el in new UIElement[]{label,entry,help}){DockPanel.SetDock(el,Dock.Top);wrap.Children.Add(el);}
+        int selected=markStyle;
+        var actions=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,12,0,0)};
+        DockPanel.SetDock(actions,Dock.Bottom);wrap.Children.Add(actions);
+        if(markText.Length>0)actions.Children.Add(Btn("移除水印",()=>{markText="";box.Close();RefreshPreview();UpdateVisibleThumbs();}));
+        actions.Children.Add(Btn("取消",box.Close));
+        var ok=Btn("确认",()=>{markText=entry.Text.Trim();markStyle=selected;box.Close();RefreshPreview();UpdateVisibleThumbs();},true);
+        ok.IsDefault=true;actions.Children.Add(ok);
+        var grid=new System.Windows.Controls.Primitives.UniformGrid{Columns=2,Rows=2};wrap.Children.Add(grid);
+        var names=new[]{"斜向平铺","横向平铺","居中斜排","右下角"};
+        var tiles=new Button[4];var samples=new Image[4];
+        Action update=()=>{
+            string v=entry.Text.Trim();ok.IsEnabled=v.Length>0;
+            for(int i=0;i<4;i++){
+                tiles[i].Background=i==selected?Ink(98,89,174):Ink(54,65,89);
+                samples[i].Source=Mark(null,v.Length==0?"仅供参考":v,i,true);
+            }
+        };
+        for(int i=0;i<4;i++){
+            int idx=i;var b=tiles[i]=Btn("",()=>{selected=idx;update();});
+            var content=new StackPanel();
+            samples[i]=new Image{Width=176,Height=106,Stretch=Stretch.Uniform};
+            content.Children.Add(samples[i]);
+            content.Children.Add(new TextBlock{Text=names[i],HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,5,0,0)});
+            b.Content=content;b.Padding=new Thickness(4);b.Margin=new Thickness(4);
+            grid.Children.Add(b);
+        }
+        entry.TextChanged+=(s,e)=>update();
+        update();box.Loaded+=(s,e)=>{entry.Focus();entry.CaretIndex=entry.Text.Length;};
+        box.ShowDialog();
     }
     void PickFiles(){
         var d=new OpenFileDialog{Title="选择文档照片",Multiselect=true,Filter="图片|*.jpg;*.jpeg;*.png;*.bmp;*.webp;*.tif;*.tiff;*.heic;*.avif|所有文件|*.*"};
@@ -3735,7 +4196,9 @@ sealed class DocScanWindow {
                     var thumb=Scaled(raw,384);
                     var q=DocScanEngine.LocateDocument(Pixels(thumb),thumb.PixelWidth,thumb.PixelHeight);
                     var warped=q!=null?WarpDoc(raw,q):raw;
-                    res.Add(new Page{Raw=raw,Detected=q,Warped=warped,Rendered=RenderFilter(warped,mode)});
+                    var plain=PagePreview(warped);
+                    res.Add(new Page{Raw=raw,Detected=q,Plain=plain,
+                        Rendered=mode==DocScanEngine.FilterOriginal?plain:PagePreview(RenderFilter(warped,mode))});
                 }
                 return res;
             });
@@ -3745,23 +4208,36 @@ sealed class DocScanWindow {
         }catch(Exception e){if(!closed)MessageBox.Show(win,e.Message,"读取失败");}
         finally{busy=false;if(!closed){root.IsEnabled=true;RefreshPreview();}}
     }
-    async void SetFilter(int mode){
-        if(busy||closed||filterMode==mode)return;
-        filterMode=mode;UpdateFilterBtns();
-        if(pages.Count==0)return;
+    async void SetFilter(int mode,bool remember=false){
+        if(busy||closed)return;
+        if(filterMode==mode||pages.Count==0){CommitFilter(mode,remember);return;}
         busy=true;root.IsEnabled=false;status.Text="正在应用滤镜…";
         var snap=pages.ToArray();
+        bool success=false;
         try{
-            var rendered=await Task.Run(()=>snap.Select(p=>RenderFilter(p.Warped??p.Raw,mode)).ToArray());
+            var rendered=await Task.Run(()=>snap.Select(p=>{
+                stop.Token.ThrowIfCancellationRequested();
+                return mode==DocScanEngine.FilterOriginal?p.Plain:PagePreview(RenderPage(p,mode));
+            }).ToArray());
             if(closed)return;
             for(int i=0;i<snap.Length;i++)snap[i].Rendered=rendered[i];
+            success=true;
         }catch(Exception e){if(!closed)MessageBox.Show(win,e.Message,"滤镜处理失败");}
-        finally{busy=false;if(!closed){root.IsEnabled=true;RefreshPreview();}}
+        finally{busy=false;if(!closed){root.IsEnabled=true;if(success){filterMode=mode;RebuildList(list.SelectedIndex);CommitFilter(mode,remember);}else RefreshPreview();}}
     }
     void RebuildList(int selectIdx){
         list.Items.Clear();
-        for(int i=0;i<pages.Count;i++)list.Items.Add("第 "+(i+1)+" 页");
+        for(int i=0;i<pages.Count;i++){
+            var row=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(4,5,4,5)};
+            var page=pages[i];
+            var image=new Image{Width=62,Height=74,Stretch=Stretch.Uniform};
+            image.IsVisibleChanged+=(s,e)=>{if(image.IsVisible)UpdateThumb(image,page);};
+            row.Children.Add(image);
+            row.Children.Add(new TextBlock{Text="第 "+(i+1)+" 页",Margin=new Thickness(14,0,0,0),VerticalAlignment=VerticalAlignment.Center});
+            list.Items.Add(row);
+        }
         if(pages.Count>0)list.SelectedIndex=Math.Max(0,Math.Min(pages.Count-1,selectIdx));
+        if(list.SelectedItem!=null)list.ScrollIntoView(list.SelectedItem);
         RefreshPreview();
     }
     void MovePage(int dir){
@@ -3776,11 +4252,11 @@ sealed class DocScanWindow {
     }
     void RefreshPreview(){
         int i=list.SelectedIndex;bool has=i>=0&&i<pages.Count;
-        preview.Source=has?(pages[i].Rendered??pages[i].Warped):null;
+        preview.Source=has?Mark(Blend(pages[i].Plain,pages[i].Rendered,strengths[filterMode]),markText,markStyle):null;
         btnEdit.IsEnabled=has&&!busy;btnDel.IsEnabled=has&&!busy;
-        btnUp.IsEnabled=has&&i>0&&!busy;btnDown.IsEnabled=has&&i<pages.Count-1&&!busy;
+        btnUp.IsEnabled=has&&i>0&&!busy;
         btnPdf.IsEnabled=btnImg.IsEnabled=pages.Count>0&&!busy;
-        status.Text=pages.Count==0?"拖入或点击“+ 添加照片”开始扫描":"共 "+pages.Count+" 页";
+        status.Text=pages.Count==0?"拖入或点击“+ 添加照片”开始扫描":"共 "+pages.Count+" 页 · 点击图像可编辑";
     }
     void EditSelected(){
         int i=list.SelectedIndex;if(busy||i<0||i>=pages.Count)return;
@@ -3835,59 +4311,75 @@ sealed class DocScanWindow {
         controls.Children.Add(Btn("完成",()=>{
             try{
                 var nextWarped=WarpDoc(work,q);
+                var plain=PagePreview(nextWarped);
+                var nextPreview=filterMode==DocScanEngine.FilterOriginal?plain:PagePreview(RenderFilter(nextWarped,filterMode));
                 if((rotSteps&3)!=0){page.Raw=work;page.Detected=null;}
-                page.Warped=nextWarped;page.Adjusted=q;
-                page.Rendered=RenderFilter(nextWarped,filterMode);
-                editor.Close();RefreshPreview();
+                page.Adjusted=q;page.Plain=plain;page.Rendered=nextPreview;
+                editor.Close();RebuildList(i);
             }catch(Exception ex){MessageBox.Show(editor,ex.Message,"校正失败");}
         },true));
         editor.ShowDialog();
     }
+    internal string[] Generated {get;private set;}
     async void Export(bool asPdf){
-        if(busy||pages.Count==0)return;
-        var dlg=new SaveFileDialog{
-            Title=asPdf?"导出扫描 PDF":"保存扫描图片",
-            FileName=asPdf?"扫描文档.pdf":(pages.Count==1?"扫描文档.jpg":"扫描文档.zip"),
-            Filter=asPdf?"PDF 文档|*.pdf":(pages.Count==1?"JPEG 图片|*.jpg":"ZIP 压缩包|*.zip")
-        };
-        if(dlg.ShowDialog(win)!=true)return;
-        busy=true;root.IsEnabled=false;status.Text="正在导出…";
-        var snaps=pages.Select(p=>p.Rendered??p.Warped).ToArray();
-        string path=dlg.FileName;
+        if(busy||closed||pages.Count==0)return;
+        string path=null;
+        if(asPdf){
+            var dlg=new SaveFileDialog{Title="导出扫描 PDF",FileName="扫描文档.pdf",Filter="PDF 文档|*.pdf"};
+            if(dlg.ShowDialog(win)!=true)return;
+            path=dlg.FileName;
+        }
+        busy=true;root.IsEnabled=false;status.Text=asPdf?"正在导出…":"正在生成…";
+        var snap=pages.ToArray();
+        var token=stop.Token;
+        var files=new List<string>();
+        int mode=filterMode,style=markStyle,amount=strengths[filterMode];
+        string text=markText;
         try{
-            await Task.Run(()=>{
+            await CollageWindow.Sta(()=>{
                 if(asPdf){
-                    var streams=new List<MemoryStream>();
-                    try{
-                        using(var pdf=new PdfSharp.Pdf.PdfDocument()){
-                            foreach(var bmp in snaps){
-                                var ms=new MemoryStream();streams.Add(ms);
-                                var enc=new JpegBitmapEncoder{QualityLevel=88};enc.Frames.Add(BitmapFrame.Create(bmp));enc.Save(ms);ms.Position=0;
-                                var p=pdf.AddPage();
-                                p.Width=PdfSharp.Drawing.XUnit.FromPoint(595);
-                                p.Height=PdfSharp.Drawing.XUnit.FromPoint(Math.Max(100,595.0*bmp.PixelHeight/Math.Max(1,bmp.PixelWidth)));
-                                using(var im=PdfSharp.Drawing.XImage.FromStream(ms))
-                                using(var g=PdfSharp.Drawing.XGraphics.FromPdfPage(p))
-                                    g.DrawImage(im,0,0,p.Width.Point,p.Height.Point);
+                    Engine.Atomic(path,dest=>{
+                        var streams=new List<MemoryStream>();
+                        try{
+                            using(var pdf=new PdfSharp.Pdf.PdfDocument()){
+                                foreach(var page in snap){
+                                    token.ThrowIfCancellationRequested();
+                                    var bmp=Mark(RenderPage(page,mode,amount),text,style);
+                                    var ms=new MemoryStream();streams.Add(ms);
+                                    var enc=new JpegBitmapEncoder{QualityLevel=92};
+                                    enc.Frames.Add(BitmapFrame.Create(bmp));enc.Save(ms);ms.Position=0;
+                                    var p=pdf.AddPage();
+                                    p.Width=PdfSharp.Drawing.XUnit.FromPoint(595);
+                                    p.Height=PdfSharp.Drawing.XUnit.FromPoint(Math.Max(1,595.0*bmp.PixelHeight/Math.Max(1,bmp.PixelWidth)));
+                                    using(var im=PdfSharp.Drawing.XImage.FromStream(ms))
+                                    using(var g=PdfSharp.Drawing.XGraphics.FromPdfPage(p))g.DrawImage(im,0,0,p.Width.Point,p.Height.Point);
+                                }
+                                token.ThrowIfCancellationRequested();
+                                pdf.Save(dest);
                             }
-                            pdf.Save(path);
-                        }
-                    }finally{foreach(var ms in streams)ms.Dispose();}
-                }else if(snaps.Length==1){
-                    using(var f=File.Create(path)){var enc=new JpegBitmapEncoder{QualityLevel=92};enc.Frames.Add(BitmapFrame.Create(snaps[0]));enc.Save(f);}
+                        }finally{foreach(var ms in streams)ms.Dispose();}
+                    });
                 }else{
-                    using(var fs=File.Create(path))
-                    using(var zip=new System.IO.Compression.ZipArchive(fs,System.IO.Compression.ZipArchiveMode.Create)){
-                        for(int k=0;k<snaps.Length;k++){
-                            var entry=zip.CreateEntry(string.Format("扫描文档_{0:D2}.jpg",k+1),System.IO.Compression.CompressionLevel.Fastest);
-                            using(var es=entry.Open()){var enc=new JpegBitmapEncoder{QualityLevel=92};enc.Frames.Add(BitmapFrame.Create(snaps[k]));enc.Save(es);}
-                        }
+                    string dir=GeneratedImages.Folder();
+                    for(int i=0;i<snap.Length;i++){
+                        token.ThrowIfCancellationRequested();
+                        var bmp=Mark(RenderPage(snap[i],mode,amount),text,style);
+                        string output=Path.Combine(dir,"扫描文档"+(snap.Length==1?"":"_"+(i+1).ToString("D2"))+".png");
+                        files.Add(output);
+                        GeneratedImages.Save(bmp,output,token);
                     }
                 }
-            });
-            string saved="已保存到 "+Path.GetFileName(path);
-            busy=false;if(!closed){root.IsEnabled=true;RefreshPreview();status.Text=saved;}
-        }catch(Exception e){busy=false;if(!closed){root.IsEnabled=true;RefreshPreview();MessageBox.Show(win,e.Message,"导出失败");}}
+            },token);
+            if(closed)return;
+            busy=false;root.IsEnabled=true;
+            if(asPdf){RefreshPreview();status.Text="已保存到 "+Path.GetFileName(path);}
+            else{Generated=files.ToArray();win.Close();}
+        }catch(OperationCanceledException){}
+        catch(Exception e){if(!closed)MessageBox.Show(win,e.Message,asPdf?"导出失败":"保存失败");}
+        finally{
+            if(Generated==null)GeneratedImages.Discard(files);
+            if(!closed&&busy){busy=false;root.IsEnabled=true;RefreshPreview();}
+        }
     }
 }
 
@@ -5265,8 +5757,8 @@ sealed class Studio {
             if(job!=null)return;
             Pause();new Gallery(this,library.Where(c=>c.Photo).ToList()).Show();
         });
-        Bind("idCard",()=>{if(job!=null)return;Pause();new CardWindow(win,archive).Show(win);});
-        Bind("docScan",()=>{if(job!=null)return;Pause();new DocScanWindow(win).Show(win);});
+        Bind("idCard",()=>{if(job!=null)return;Pause();var tool=new CardWindow(win,archive);tool.Show(win);if(tool.Generated!=null)Accept(tool.Generated);});
+        Bind("docScan",()=>{if(job!=null)return;Pause();var tool=new DocScanWindow(win,archive);tool.Show(win);if(tool.Generated!=null)Accept(tool.Generated);});
         Bind("collage",()=>{if(job!=null)return;Pause();new CollageWindow(win,(items.SelectedItems.Count>1?items.SelectedItems.Cast<object>().Select(x=>library[items.Items.IndexOf(x)]):library).Where(c=>c.Photo||c.Gif).Select(c=>c.FileName)).Show();});Bind("cancel",()=>job?.Cancel());
         Bind("play",Toggle);Bind("prev",()=>Step(-1));Bind("next",()=>Step(1));
         WireRail(Get<ScrollViewer>("videoTools"));

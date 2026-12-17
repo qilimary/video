@@ -7523,6 +7523,10 @@ public class MainActivity extends Activity {
             if (addSelectedUri(data.getData(), data.getFlags())) added++;
             else duplicates++;
         }
+        finishImport(firstNewIndex,previousFormat,added,duplicates);
+    }
+
+    private void finishImport(int firstNewIndex,int previousFormat,int added,int duplicates) {
         updateSelectionUi();
         if (added > 0) {
             if(selectedItems.stream().allMatch(i->i.sourceFormat==SourceFormat.PDF))setSelectedOutputFormat(11);
@@ -7546,16 +7550,20 @@ public class MainActivity extends Activity {
         String mime = getContentResolver().getType(uri);
         long size = queryFileSize(uri);
         SourceFormat sourceFormat = detectSourceFormat(uri, name, mime);
-        if(!hasEditableSource()){backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;musicStartSeconds=0;musicLoop=true;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;}
-        selectedItems.add(new SelectedItem(uri, name, mime, size, sourceFormat));
+        appendSelected(new SelectedItem(uri,name,mime,size,sourceFormat));
         int takeFlags = flags & Intent.FLAG_GRANT_READ_URI_PERMISSION;
         if (takeFlags != 0) {
             try {
                 getContentResolver().takePersistableUriPermission(uri, takeFlags);
             } catch (Exception ignored) { }
         }
-        selectedAdapter.notifyItemInserted(selectedItems.size() - 1);
         return true;
+    }
+
+    private void appendSelected(SelectedItem item) {
+        if(!hasEditableSource()){backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;musicStartSeconds=0;musicLoop=true;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;}
+        selectedItems.add(item);
+        selectedAdapter.notifyItemInserted(selectedItems.size() - 1);
     }
 
     private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022;
@@ -15719,6 +15727,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if(docScanDialog!=null)docScanDialog.dismiss();
+        if(idCardDialog!=null)idCardDialog.dismiss();
         if(photos!=null)photos.close();
         if(currentDrawer!=null)currentDrawer.dialog.dismiss();
         if(collageEditor!=null)collageEditor.dialog.dismiss();
@@ -16371,25 +16381,335 @@ public class MainActivity extends Activity {
         card.animate().scaleY(1f).alpha(1f).setDuration(150).start();
     }
 
+    private static void writeScanPng(Bitmap image, File out) throws IOException {
+        try (OutputStream stream = new BufferedOutputStream(new FileOutputStream(out),256 * 1024)) {
+            if (!image.compress(Bitmap.CompressFormat.PNG,100,stream)) throw new IOException("图片编码失败");
+        }
+    }
+
+    // Generated pages follow the normal import path, including editor preferences,
+    // and use the same temporary-file lifetime as images from the collage tool.
+    private void appendGeneratedImages(List<File> files, String title) {
+        int first = selectedItems.size(), previous = selectedOutputFormat();
+        for (int i=0; i<files.size(); i++) {
+            File file = files.get(i);
+            String suffix = files.size()==1 ? "" : String.format(Locale.US,"_%02d",i+1);
+            collageFiles.add(file);
+            appendSelected(new SelectedItem(Uri.fromFile(file),title+suffix+".png","image/png",file.length(),SourceFormat.PNG));
+        }
+        finishImport(first,previous,files.size(),0);
+    }
+
     private final class DocScanDialog {
+        // Keep only a small, unmarked preview per page. Decode the source or lossless
+        // manual edit on demand, one page at a time, even for multi-page exports.
         private final class Page {
             Uri uri;
-            Bitmap raw, warped, rendered;
-            double[] detected, adjusted;
-            boolean manual;
-            int renderedFilter = -1;
+            File camera, edit;
+            Bitmap thumb, plain;
+            double[] detected;
+            void dispose() {
+                if (camera != null) camera.delete();
+                if (edit != null) edit.delete();
+                thumb = plain = null;
+            }
         }
-
         private final android.app.Dialog dialog;
         private final ExecutorService executor = Executors.newSingleThreadExecutor();
         private final List<Page> pages = new ArrayList<>();
-        private final LinearLayout pageList;
+        private final RecyclerView pageList;
+        private final ScanAdapter adapter = new ScanAdapter();
         private final TextView emptyHint, countText;
         private final TextView[] filterBtns = new TextView[4];
         private final Button exportPdfBtn, exportImgBtn;
+        private final android.content.SharedPreferences preferences = getSharedPreferences("formatVotes", MODE_PRIVATE);
+        private static final String FILTER_PREF = "DOC_SCAN_LONG_PRESS";
         private int filterMode = DocumentScanner.FILTER_ENHANCE;
-        private boolean loading = false, exporting = false;
+        private boolean loading, exporting, dragging;
+        private volatile boolean closed;
         private File pendingCameraFile;
+        private String markText = "";
+        private int markStyle;
+        private final String[] markLabels = {"斜向平铺", "横向平铺", "居中斜排", "右下角"};
+
+        private final class PageHolder extends RecyclerView.ViewHolder {
+            final ImageView image;
+            final TextView badge;
+            final View remove;
+            PageHolder(FrameLayout card) {
+                super(card);
+                GradientDrawable bg = roundRect(Color.WHITE, 14);
+                bg.setStroke(dp(1), 0xFFDADCE5);
+                card.setBackground(bg);
+                card.setClipToOutline(true);
+                RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(-1, dp(220));
+                lp.bottomMargin = dp(10);
+                card.setLayoutParams(lp);
+                image = new ImageView(MainActivity.this) {
+                    final RectF bounds = new RectF();
+                    @Override protected void onDraw(Canvas canvas) {
+                        Page page=(Page)getTag();
+                        if (page==null || page.thumb==null || getDrawable()==null) return;
+                        bounds.set(getDrawable().getBounds());
+                        getImageMatrix().mapRect(bounds);
+                        bounds.offset(getPaddingLeft(), getPaddingTop());
+                        DocumentScanner.drawStrength(canvas,bounds,page.plain,page.thumb,strengths[filterMode],boost);
+                        if (!markText.isEmpty()) DocumentScanner.drawWatermark(canvas,bounds,markText,markStyle);
+                    }
+                };
+                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                image.setPadding(dp(8), dp(8), dp(8), dp(8));
+                card.addView(image, new FrameLayout.LayoutParams(-1, -1));
+
+                badge = text("", 12, Color.WHITE, true);
+                badge.setGravity(Gravity.CENTER);
+                badge.setIncludeFontPadding(false);
+                badge.setSingleLine(true);
+                badge.setMinWidth(dp(22));
+                badge.setBackground(roundRect(0x8214161D, 12));
+                badge.setPadding(dp(6), 0, dp(6), 0);
+                FrameLayout.LayoutParams b = new FrameLayout.LayoutParams(-2, dp(22), Gravity.START | Gravity.TOP);
+                b.setMargins(dp(10), dp(12), 0, 0);
+                card.addView(badge, b);
+                // A larger hit area leaves the original 26 dp icon and its centre in place.
+                remove = new View(MainActivity.this) {
+                    final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    @Override protected void onDraw(Canvas c) {
+                        float x = getWidth() * .5f, y = getHeight() * .5f, d = dp(4);
+                        pen.setColor(0x8214161D);
+                        c.drawCircle(x, y, dp(13), pen);
+                        pen.setColor(Color.WHITE);
+                        pen.setStrokeCap(Paint.Cap.ROUND);
+                        pen.setStrokeWidth(1.65f * getResources().getDisplayMetrics().density);
+                        c.drawLine(x-d, y-d, x+d, y+d, pen);
+                        c.drawLine(x-d, y+d, x+d, y-d, pen);
+                    }
+                };
+                card.addView(remove, new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.END | Gravity.TOP));
+                remove.setOnClickListener(v -> deletePage(getBindingAdapterPosition()));
+                card.setOnLongClickListener(v -> beginDrag(this));
+                card.setOnClickListener(v -> showPageActions(getBindingAdapterPosition()));
+            }
+            void number(int pos) {
+                badge.setText(String.valueOf(pos + 1));
+                remove.setContentDescription("删除第 " + (pos + 1) + " 页");
+            }
+        }
+
+        private final class ScanAdapter extends RecyclerView.Adapter<PageHolder> {
+            @Override public int getItemCount() { return pages.size(); }
+            @Override public PageHolder onCreateViewHolder(ViewGroup parent, int type) {
+                return new PageHolder(new FrameLayout(MainActivity.this));
+            }
+            @Override public void onBindViewHolder(PageHolder holder, int pos) {
+                holder.itemView.setAlpha(pages.get(pos) == draggedPage ? .34f : 1f);
+                holder.image.setTag(pages.get(pos));
+                holder.image.setImageBitmap(pages.get(pos).thumb);
+                holder.number(pos);
+            }
+            @Override public void onViewAttachedToWindow(PageHolder holder) {
+                holder.image.invalidate();
+                int pos=holder.getBindingAdapterPosition();
+                holder.itemView.setAlpha(pos>=0 && pos<pages.size() && pages.get(pos)==draggedPage ? .34f : 1f);
+            }
+            @Override public void onViewRecycled(PageHolder holder) { holder.image.setImageDrawable(null); holder.image.setTag(null); }
+        }
+
+        private Page draggedPage;
+        private float dragY;
+        private int gap = -1, lineY;
+        private final Runnable edgeScroll = new Runnable() {
+            @Override public void run() {
+                if (!dragging || closed) return;
+                int h = pageList.getHeight();
+                float edge = Math.min(dp(76), h * .26f);
+                float distance = dragY < edge ? dragY - edge : dragY > h - edge ? dragY - h + edge : 0;
+                if (distance == 0 || edge < 1) return;
+                int direction = distance > 0 ? 1 : -1;
+                if (!pageList.canScrollVertically(direction)) return;
+                float speed = Math.min(1f, Math.abs(distance) / edge);
+                pageList.scrollBy(0, direction * Math.max(1, Math.round(dp(13) * speed * speed)));
+                updateGap();
+                pageList.postOnAnimation(this);
+            }
+        };
+
+        // Track the gesture on the list itself: the source holder can be recycled
+        // while a finger is still down, and the footer can be used to keep scrolling.
+        private float touchX, touchY;
+        private boolean captured, moved;
+        private final class ScanList extends RecyclerView {
+            ScanList() { super(MainActivity.this); }
+            @Override public boolean dispatchTouchEvent(MotionEvent e) {
+                float x=e.getX(), y=e.getY();
+                int action=e.getActionMasked();
+                if (!dragging) {
+                    if (action==MotionEvent.ACTION_DOWN) { touchX=x; touchY=y; }
+                    return super.dispatchTouchEvent(e);
+                }
+                if (!captured) {
+                    captured=true;
+                    MotionEvent cancel=MotionEvent.obtain(e);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    cancel.recycle();
+                }
+                if (action==MotionEvent.ACTION_CANCEL || e.getPointerCount()!=1) {
+                    endDrag();
+                    return true;
+                }
+                if (action==MotionEvent.ACTION_MOVE || action==MotionEvent.ACTION_UP) {
+                    if (Math.abs(y-touchY)>dp(3)) moved=true;
+                    if (moved) {
+                        touchX=x;
+                        dragY=Math.max(0,Math.min(getHeight(),y));
+                        updateGap();
+                        if (action==MotionEvent.ACTION_MOVE) {
+                            removeCallbacks(edgeScroll);
+                            postOnAnimation(edgeScroll);
+                        }
+                    }
+                    if (action==MotionEvent.ACTION_UP) {
+                        int from=pages.indexOf(draggedPage);
+                        int to=DocumentScanner.dropIndex(from,gap,pages.size());
+                        endDrag();
+                        if (to>=0 && to!=from) {
+                            LinearLayoutManager layout=(LinearLayoutManager)getLayoutManager();
+                            int first=layout.findFirstVisibleItemPosition();
+                            View firstView=layout.findViewByPosition(first);
+                            int offset=firstView==null ? 0 : firstView.getTop()-getPaddingTop();
+                            pages.add(to,pages.remove(from));
+                            adapter.notifyItemMoved(from,to);
+                            adapter.notifyItemRangeChanged(Math.min(from,to),Math.abs(from-to)+1);
+                            if (first>=0) layout.scrollToPositionWithOffset(first,offset);
+                        }
+                    }
+                }
+                return true;
+            }
+            @Override public void onWindowFocusChanged(boolean hasFocus) {
+                super.onWindowFocusChanged(hasFocus);
+                if (!hasFocus && dragging) endDrag();
+            }
+        }
+
+        private boolean beginDrag(PageHolder holder) {
+            int pos=holder.getBindingAdapterPosition();
+            if (closed || loading || exporting || dragging || pages.size()<2 || pos<0) return false;
+            pageList.stopScroll();
+            draggedPage=pages.get(pos);
+            dragging=true;
+            captured=moved=false;
+            dragY=touchY;
+            holder.itemView.setAlpha(.34f);
+            pageList.invalidate();
+            return true;
+        }
+
+        private void updateGap() {
+            gap = -1;
+            for (int i = 0; i < pageList.getChildCount(); i++) {
+                View child = pageList.getChildAt(i);
+                int pos = pageList.getChildAdapterPosition(child);
+                if (pos < 0) continue;
+                boolean before = dragY < child.getTop() + child.getHeight() * .5f;
+                gap = before ? pos : pos + 1;
+                lineY = before ? child.getTop() - dp(5) : child.getBottom() + dp(5);
+                if (before) break;
+            }
+            pageList.invalidate();
+        }
+
+        private void endDrag() {
+            pageList.removeCallbacks(edgeScroll);
+            dragging = false;
+            draggedPage = null;
+            gap = -1;
+            for (int i=0; i<pageList.getChildCount(); i++) pageList.getChildAt(i).setAlpha(1f);
+            pageList.invalidate();
+        }
+
+        private void enablePageDrag() {
+            pageList.setItemAnimator(null);
+            pageList.addItemDecoration(new RecyclerView.ItemDecoration() {
+                final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override public void onDrawOver(Canvas c, RecyclerView rv, RecyclerView.State state) {
+                    if (!dragging || draggedPage==null) return;
+                    Bitmap src=draggedPage.thumb;
+                    float scale=Math.min(dp(108)/(float)src.getWidth(), dp(114)/(float)src.getHeight());
+                    float w=src.getWidth()*scale,h=src.getHeight()*scale;
+                    float x=Math.max(dp(18)+w*.5f,Math.min(rv.getWidth()-dp(18)-w*.5f,touchX));
+                    float top=dragY-h-dp(20);
+                    if (top<dp(8)) top=dragY+dp(20);
+                    RectF box=new RectF(x-w*.5f,top,x+w*.5f,top+h);
+                    pen.setColor(0x3D14161D);
+                    c.drawRoundRect(box.left-dp(5),box.top-dp(3),box.right+dp(5),box.bottom+dp(7),dp(8),dp(8),pen);
+                    pen.setColor(0xFFE0DFFF);
+                    c.drawRoundRect(box.left-dp(4),box.top-dp(4),box.right+dp(4),box.bottom+dp(4),dp(7),dp(7),pen);
+                    pen.setFilterBitmap(true);
+                    DocumentScanner.drawStrength(c,box,draggedPage.plain,src,strengths[filterMode],boost);
+                    if (!markText.isEmpty()) DocumentScanner.drawWatermark(c,box,markText,markStyle);
+                    if (gap<0) return;
+                    float y = Math.min(rv.getHeight()-dp(5), Math.max(dp(5), lineY));
+                    float l = dp(17), r = rv.getWidth() - l;
+                    pen.setColor(0x325757D9);
+                    c.drawRoundRect(l,y-dp(4),r,y+dp(4),dp(4),dp(4),pen);
+                    pen.setColor(PRIMARY);
+                    pen.setStrokeWidth(dp(3));
+                    c.drawLine(l,y,r,y,pen);
+                    c.drawCircle(l,y,dp(4),pen);
+                    c.drawCircle(r,y,dp(4),pen);
+                }
+            });
+        }
+
+        private final int[] strengths = {0,100,100,100};
+        private final SeekBar strengthBar = new SeekBar(MainActivity.this);
+        private final TextView strengthValue = text("100%",13,PRIMARY,true);
+        private final LinearLayout strengthRow = horizontalRow();
+        private final Paint boost = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+        private void addStrengthSlider(LinearLayout root) {
+            strengthRow.setGravity(Gravity.CENTER_VERTICAL);
+            strengthRow.setPadding(dp(16),0,dp(12),0);
+            strengthRow.addView(text("强度",12,SECONDARY_TEXT,false),new LinearLayout.LayoutParams(-2,-2));
+            strengthBar.setMax(150);
+            strengthBar.setContentDescription("滤镜强度");
+            strengthBar.setSplitTrack(false);
+            strengthBar.setPadding(dp(14),0,dp(14),0);
+            strengthBar.setProgressTintList(android.content.res.ColorStateList.valueOf(PRIMARY));
+            strengthBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFFDEDEF1));
+            strengthBar.setThumbTintList(android.content.res.ColorStateList.valueOf(PRIMARY));
+            strengthValue.setGravity(Gravity.CENTER);
+            strengthValue.setSingleLine(true);
+            strengthValue.setTooltipText("点击恢复 100%");
+            strengthValue.setOnClickListener(v -> {
+                if (!loading && !exporting && !dragging && filterMode!=0) strengthBar.setProgress(100);
+            });
+            strengthRow.addView(strengthBar,new LinearLayout.LayoutParams(0,dp(36),1));
+            strengthRow.addView(strengthValue,new LinearLayout.LayoutParams(dp(48),dp(36)));
+            root.addView(strengthRow,matchWrap());
+            strengthBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onStartTrackingTouch(SeekBar slider) {}
+                public void onStopTrackingTouch(SeekBar slider) {}
+                public void onProgressChanged(SeekBar slider,int value,boolean fromUser) {
+                    if (filterMode==DocumentScanner.FILTER_ORIGINAL) return;
+                    strengths[filterMode]=value;
+                    updateStrength();
+                    for (int i=0;i<pageList.getChildCount();i++) {
+                        PageHolder holder=(PageHolder)pageList.getChildViewHolder(pageList.getChildAt(i));
+                        holder.image.invalidate();
+                    }
+                }
+            });
+        }
+
+        private void updateStrength() {
+            int value=strengths[filterMode];
+            strengthValue.setText(value+"%");
+            strengthValue.setContentDescription("当前强度 "+value+"%，点击恢复 100%");
+            boost.setColorFilter(DocumentScanner.boostFilter(value));
+        }
 
         DocScanDialog() {
             dialog = new android.app.Dialog(MainActivity.this, android.R.style.Theme_Material_Light_NoActionBar);
@@ -16425,39 +16745,39 @@ public class MainActivity extends Activity {
             topBar.addView(addBtn, new LinearLayout.LayoutParams(-2, -2));
             root.addView(topBar, matchWrap());
 
+            int saved = preferences.getInt(FILTER_PREF,DocumentScanner.FILTER_ENHANCE);
+            if (saved >= 0 && saved < filterBtns.length) filterMode = saved;
             // Filter bar
             LinearLayout filterRow = horizontalRow();
-            filterRow.setPadding(dp(14), dp(2), dp(14), dp(8));
+            filterRow.setPadding(dp(14), dp(2), dp(14), dp(2));
             for (int k = 0; k < 4; k++) {
                 final int mode = k;
                 TextView pill = text(DocumentScanner.FILTER_NAMES[k], 12, PRIMARY_TEXT, false);
                 pill.setGravity(Gravity.CENTER);
                 pill.setSingleLine(true);
                 pill.setPadding(dp(6), dp(7), dp(6), dp(7));
-                pill.setOnClickListener(v -> {
-                    if (loading || exporting || filterMode == mode) return;
-                    filterMode = mode;
-                    updateFilterPills();
-                    rerenderAllPages();
-                });
+                pill.setOnClickListener(v -> selectFilter(mode,false));
+                pill.setOnLongClickListener(v -> { selectFilter(mode,true); return true; });
+                pill.setTooltipText("长按设为默认滤镜");
                 filterBtns[k] = pill;
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
                 if (k > 0) lp.setMarginStart(dp(6));
                 filterRow.addView(pill, lp);
             }
             root.addView(filterRow, matchWrap());
-            updateFilterPills();
+            addStrengthSlider(root);
 
             countText = text("", 12, SECONDARY_TEXT, false);
             countText.setPadding(dp(16), 0, dp(16), dp(6));
             root.addView(countText, matchWrap());
 
             // Page list
-            ScrollView scroll = new ScrollView(MainActivity.this);
-            scroll.setFillViewport(true);
-            pageList = new LinearLayout(MainActivity.this);
-            pageList.setOrientation(LinearLayout.VERTICAL);
-            pageList.setPadding(dp(14), dp(4), dp(14), dp(16));
+            pageList = new ScanList();
+            pageList.setLayoutManager(new LinearLayoutManager(MainActivity.this));
+            pageList.setPadding(dp(14),dp(4),dp(14),dp(6));
+            pageList.setAdapter(adapter);
+            enablePageDrag();
+            updateFilterPills();
 
             emptyHint = text("+ 点击拍摄或上传文档", 15, SECONDARY_TEXT, false);
             emptyHint.setGravity(Gravity.CENTER);
@@ -16466,15 +16786,17 @@ public class MainActivity extends Activity {
             emptyBg.setStroke(dp(1), 0xFFDADCE5);
             emptyHint.setBackground(emptyBg);
             emptyHint.setOnClickListener(v -> showAddMenu());
-            pageList.addView(emptyHint, matchWrap());
-
-            scroll.addView(pageList, matchWrap());
-            root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+            FrameLayout content = new FrameLayout(MainActivity.this);
+            content.addView(pageList,new FrameLayout.LayoutParams(-1,-1));
+            FrameLayout.LayoutParams emptyLp = new FrameLayout.LayoutParams(-1,-2);
+            emptyLp.setMargins(dp(14),dp(4),dp(14),0);
+            content.addView(emptyHint,emptyLp);
+            root.addView(content, new LinearLayout.LayoutParams(-1,0,1));
 
             // Bottom export row
             LinearLayout bottomBar = horizontalRow();
             bottomBar.setPadding(dp(14), dp(8), dp(14), dp(14));
-            exportImgBtn = createButton("保存图片", false);
+            exportImgBtn = createButton("保存主界面", true);
             exportImgBtn.setOnClickListener(v -> startExport(false));
             exportPdfBtn = createButton("导出 PDF", true);
             exportPdfBtn.setOnClickListener(v -> startExport(true));
@@ -16486,9 +16808,14 @@ public class MainActivity extends Activity {
 
             dialog.setContentView(root);
             dialog.setOnDismissListener(d -> {
-                executor.shutdownNow();
-                for (Page p : pages) recyclePage(p);
+                closed = true;
+                endDrag();
+                // Let the current decoding operation release its source before deleting files.
+                List<Page> release = new ArrayList<>(pages);
                 pages.clear();
+                pageList.setAdapter(null);
+                executor.execute(() -> { for (Page p : release) p.dispose(); });
+                executor.shutdown();
                 if (pendingCameraFile != null && pendingCameraFile.exists()) pendingCameraFile.delete();
                 if (docScanDialog == this) docScanDialog = null;
             });
@@ -16507,6 +16834,9 @@ public class MainActivity extends Activity {
         }
 
         private void updateFilterPills() {
+            strengthRow.setVisibility(filterMode==DocumentScanner.FILTER_ORIGINAL ? View.GONE : View.VISIBLE);
+            strengthBar.setProgress(strengths[filterMode]);
+            updateStrength();
             for (int k = 0; k < 4; k++) {
                 boolean on = k == filterMode;
                 filterBtns[k].setBackground(roundRect(on ? 0xFF5757D9 : 0xFFECEEF4, 10));
@@ -16516,13 +16846,14 @@ public class MainActivity extends Activity {
         }
 
         private void showAddMenu() {
-            if (loading || exporting) return;
-            String[] opts = {"拍摄", "从相册上传"};
+            if (closed || loading || exporting || dragging) return;
+            String[] opts = {"拍摄", "从相册上传", "水印"};
             new AlertDialog.Builder(MainActivity.this)
                     .setTitle("添加文档")
                     .setItems(opts, (d, which) -> {
                         if (which == 0) launchCamera();
-                        else launchPicker();
+                        else if (which == 1) launchPicker();
+                        else showWatermark();
                     }).show();
         }
 
@@ -16571,156 +16902,333 @@ public class MainActivity extends Activity {
             loadPages(java.util.Collections.singletonList(Uri.fromFile(cap)), cap);
         }
 
+        private void showWatermark() {
+            LinearLayout body = new LinearLayout(MainActivity.this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(20), dp(8), dp(20), dp(6));
+            EditText input = new EditText(MainActivity.this);
+            input.setHint("输入水印内容");
+            input.setSingleLine(true);
+            input.setTextSize(16);
+            input.setTextColor(PRIMARY_TEXT);
+            input.setHintTextColor(SECONDARY_TEXT);
+            input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(36)});
+            input.setText(markText);
+            input.setSelection(markText.length());
+            body.addView(input, matchWrap());
+            TextView hint = text("样式 · 应用于全部页面", 13, SECONDARY_TEXT, false);
+            hint.setPadding(0, dp(10), 0, dp(3));
+            body.addView(hint, matchWrap());
+            int[] choice = {markStyle};
+            View[] tiles = new View[4];
+            TextView[] labels = new TextView[4];
+            Runnable update = () -> {
+                for (int i=0; i<4; i++) {
+                    boolean selected = i==choice[0];
+                    GradientDrawable bg = roundRect(selected ? 0xFFF1F0FF : 0xFFF6F7FB, 10);
+                    bg.setStroke(dp(selected ? 2 : 1), selected ? PRIMARY : 0xFFE1E3EB);
+                    tiles[i].setBackground(bg);
+                    tiles[i].setSelected(selected);
+                    labels[i].setTextColor(selected ? PRIMARY : PRIMARY_TEXT);
+                }
+            };
+            for (int row=0; row<2; row++) {
+                LinearLayout line = horizontalRow();
+                for (int col=0; col<2; col++) {
+                    int style = row*2+col;
+                    LinearLayout tile = new LinearLayout(MainActivity.this);
+                    tile.setOrientation(LinearLayout.VERTICAL);
+                    tile.setPadding(dp(6), dp(6), dp(6), dp(4));
+                    tiles[style] = tile;
+                    View sample = new View(MainActivity.this) {
+                        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                        @Override protected void onDraw(Canvas c) {
+                            float w = getWidth(), h = getHeight();
+                            paint.setColor(Color.WHITE);
+                            c.drawRoundRect(0,0,w,h,dp(5),dp(5),paint);
+                            paint.setColor(0xFFECEEF4);
+                            for (int i=0; i<6; i++) {
+                                float y = h*(.14f+i*.14f);
+                                c.drawRect(.10f*w,y,(i%3==2?.62f:.9f)*w,y+h*.035f,paint);
+                            }
+                            String value = input.getText().toString().trim();
+                            DocumentScanner.drawWatermark(c, new RectF(0,0,w,h),
+                                    value.isEmpty() ? "仅供参考" : value, style, true);
+                        }
+                    };
+                    tile.addView(sample, new LinearLayout.LayoutParams(-1, dp(82)));
+                    labels[style] = text(markLabels[style], 12, PRIMARY_TEXT, true);
+                    labels[style].setGravity(Gravity.CENTER);
+                    tile.addView(labels[style], new LinearLayout.LayoutParams(-1, dp(24)));
+                    tile.setOnClickListener(v -> { choice[0]=style; update.run(); });
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,-2,1);
+                    lp.setMargins(col==0 ? 0 : dp(4),dp(8),col==0 ? dp(4) : 0,0);
+                    line.addView(tile,lp);
+                }
+                body.addView(line,matchWrap());
+            }
+            update.run();
+            ScrollView wrap = new ScrollView(MainActivity.this);
+            wrap.addView(body);
+            AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
+                    .setTitle("水印").setView(wrap).setNegativeButton("取消",null)
+                    .setPositiveButton("确认",(d,which) -> {
+                        markText=input.getText().toString().trim();
+                        markStyle=choice[0];
+                        adapter.notifyDataSetChanged();
+                    });
+            if (!markText.isEmpty()) builder.setNeutralButton("移除水印", (d,i) -> {
+                markText="";
+                adapter.notifyDataSetChanged();
+            });
+            AlertDialog box = builder.show();
+            Button ok = box.getButton(AlertDialog.BUTTON_POSITIVE);
+            ok.setEnabled(!markText.isEmpty());
+            input.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
+                public void onTextChanged(CharSequence s,int start,int before,int count) {}
+                public void afterTextChanged(Editable s) {
+                    ok.setEnabled(!s.toString().trim().isEmpty());
+                    for (View tile : tiles) ((ViewGroup)tile).getChildAt(0).invalidate();
+                }
+            });
+        }
+
+        private void checkOpen() throws InterruptedIOException {
+            if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedIOException("已取消");
+        }
+
+        private Bitmap render(Page page, int mode, int strength, String mark, int style) throws IOException {
+            checkOpen();
+            Bitmap base = page.edit == null
+                    ? IdCardProcessor.decodeOrientedBitmap(MainActivity.this, page.uri, 2200)
+                    : IdCardProcessor.decodeOrientedBitmap(MainActivity.this, Uri.fromFile(page.edit), 4096);
+            if (base == null) throw new IOException("图片读取失败");
+            try {
+                if (page.edit == null && page.detected != null) {
+                    Bitmap warped = DocumentScanner.warpDocument(base, page.detected);
+                    if (warped != null && warped != base) { base.recycle(); base = warped; }
+                }
+                checkOpen();
+                Bitmap filtered = strength==0 ? base : DocumentScanner.applyFilter(base,mode);
+                Bitmap result = DocumentScanner.applyStrength(base,filtered,strength);
+                if (filtered!=base && filtered!=result) filtered.recycle();
+                if (result!=base) { base.recycle(); base=result; }
+                if (!mark.isEmpty()) {
+                    if (!base.isMutable()) {
+                        Bitmap writable = base.copy(Bitmap.Config.ARGB_8888, true);
+                        base.recycle();
+                        base = writable;
+                    }
+                    DocumentScanner.drawWatermark(new Canvas(base), new RectF(0,0,base.getWidth(),base.getHeight()), mark, style);
+                }
+                Bitmap out = base;
+                base = null;
+                return out;
+            } finally { if (base != null) base.recycle(); }
+        }
+
+        private Bitmap thumbnail(Bitmap image) {
+            int w = image.getWidth(), h = image.getHeight();
+            double ratio = Math.min(1, 480.0 / Math.max(w,h));
+            Bitmap thumb = Bitmap.createScaledBitmap(image, Math.max(1,(int)Math.round(w*ratio)),
+                    Math.max(1,(int)Math.round(h*ratio)),true);
+            if (thumb != image) image.recycle();
+            return thumb;
+        }
+
         private void loadPages(List<Uri> uris, File capture) {
-            if (loading) { if (capture != null) capture.delete(); return; }
+            if (closed || loading || exporting) { if (capture != null) capture.delete(); return; }
             loading = true;
             final int mode = filterMode;
             refreshUi();
             executor.submit(() -> {
                 List<Page> added = new ArrayList<>();
-                try {
-                    for (Uri u : uris) {
-                        Bitmap raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
-                        if (raw == null) continue;
+                String problem = null;
+                for (Uri u : uris) {
+                    if (closed) break;
+                    Bitmap raw = null;
+                    try {
                         Page p = new Page();
                         p.uri = u;
-                        p.raw = raw;
+                        p.camera = capture;
+                        raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
+                        if (raw == null) throw new IOException("图片读取失败");
                         p.detected = DocumentScanner.detectDocument(raw);
-                        p.warped = p.detected != null ? DocumentScanner.warpDocument(raw, p.detected) : raw;
-                        if (p.warped == null) p.warped = raw;
-                        p.rendered = DocumentScanner.applyFilter(p.warped, mode);
-                        p.renderedFilter = mode;
+                        if (p.detected != null) {
+                            Bitmap warped = DocumentScanner.warpDocument(raw, p.detected);
+                            if (warped != null && warped != raw) { raw.recycle(); raw=warped; }
+                        }
+                        Bitmap filtered = DocumentScanner.applyFilter(raw, mode);
+                        p.plain = thumbnail(raw);
+                        p.thumb = filtered==raw ? p.plain : thumbnail(filtered);
+                        raw = null;
                         added.add(p);
-                    }
-                    runOnUiThread(() -> {
-                        loading = false;
-                        if (!dialog.isShowing()) { for (Page p : added) recyclePage(p); return; }
-                        pages.addAll(added);
-                        refreshUi();
-                    });
-                } catch (Throwable e) {
-                    runOnUiThread(() -> {
-                        loading = false;
-                        for (Page p : added) recyclePage(p);
-                        if (dialog.isShowing()) { refreshUi(); toast("读取失败：" + safeMessage(e)); }
-                    });
-                } finally {
-                    if (capture != null) capture.delete();
+                    } catch (Throwable error) {
+                        problem = safeMessage(error);
+                        if (error instanceof OutOfMemoryError) break;
+                    } finally { if (raw != null) raw.recycle(); }
                 }
+                if (capture != null && added.isEmpty()) capture.delete();
+                final String issue = problem;
+                runOnUiThread(() -> {
+                    loading = false;
+                    if (closed || !dialog.isShowing()) { for (Page p : added) p.dispose(); return; }
+                    int first = pages.size();
+                    pages.addAll(added);
+                    adapter.notifyItemRangeInserted(first, added.size());
+                    refreshUi();
+                    if (issue != null) toast("未能读取 " + (uris.size()-added.size()) + " 张图片：" + issue);
+                });
             });
         }
 
-        private void rerenderAllPages() {
-            if (pages.isEmpty()) return;
+        private void selectFilter(int mode, boolean remember) {
+            if (closed || loading || exporting || dragging) return;
+            if (mode == filterMode || pages.isEmpty()) {
+                commitFilter(mode, remember);
+                return;
+            }
             loading = true;
-            final int mode = filterMode;
             final List<Page> snap = new ArrayList<>(pages);
             refreshUi();
             executor.submit(() -> {
-                Bitmap[] results = new Bitmap[snap.size()];
                 try {
-                    for (int i = 0; i < snap.size(); i++) {
-                        Page p = snap.get(i);
-                        Bitmap base = p.warped != null ? p.warped : p.raw;
-                        results[i] = DocumentScanner.applyFilter(base, mode);
-                    }
+                    List<Bitmap> thumbs = new ArrayList<>();
+                    for (Page p : snap) thumbs.add(mode==0 ? p.plain : thumbnail(render(p,mode,100,"",0)));
                     runOnUiThread(() -> {
+                        if (closed || !dialog.isShowing()) return;
+                        for (int i=0; i<snap.size(); i++) snap.get(i).thumb = thumbs.get(i);
                         loading = false;
-                        if (!dialog.isShowing()) return;
-                        for (int i = 0; i < snap.size(); i++) {
-                            Page p = snap.get(i);
-                            if (p.rendered != null && p.rendered != p.warped && p.rendered != p.raw && !p.rendered.isRecycled()) {
-                                p.rendered.recycle();
-                            }
-                            p.rendered = results[i];
-                            p.renderedFilter = mode;
-                        }
+                        commitFilter(mode,remember);
+                        adapter.notifyDataSetChanged();
                         refreshUi();
                     });
-                } catch (Throwable e) {
-                    runOnUiThread(() -> { loading = false; if (dialog.isShowing()) refreshUi(); });
-                }
+                } catch (Throwable err) { fail("滤镜处理失败",err); }
+            });
+        }
+
+        private void commitFilter(int mode, boolean remember) {
+            filterMode = mode;
+            updateFilterPills();
+            if (remember) {
+                preferences.edit().putInt(FILTER_PREF,mode).apply();
+                toast("已将“" + DocumentScanner.FILTER_NAMES[mode] + "”设为默认");
+            }
+        }
+
+        private void fail(String action, Throwable err) {
+            runOnUiThread(() -> {
+                if (closed || !dialog.isShowing()) return;
+                loading = exporting = false;
+                refreshUi();
+                toast(action + "：" + safeMessage(err));
             });
         }
 
         private void refreshUi() {
-            pageList.removeAllViews();
-            if (pages.isEmpty()) {
-                pageList.addView(emptyHint, matchWrap());
-                countText.setText(loading ? "正在处理…" : "点击卡片可裁剪校正");
-            } else {
-                countText.setText(loading ? "正在处理…" : "共 " + pages.size() + " 页 · 点击图片可裁剪校正");
-                for (int i = 0; i < pages.size(); i++) {
-                    final int idx = i;
-                    Page p = pages.get(i);
-                    FrameLayout card = new FrameLayout(MainActivity.this);
-                    GradientDrawable bg = roundRect(0xFFFFFFFF, 14);
-                    bg.setStroke(dp(1), 0xFFDADCE5);
-                    card.setBackground(bg);
-                    card.setClipToOutline(true);
-
-                    ImageView iv = new ImageView(MainActivity.this);
-                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    iv.setAdjustViewBounds(true);
-                    iv.setImageBitmap(p.rendered != null ? p.rendered : p.warped);
-                    iv.setPadding(dp(8), dp(8), dp(8), dp(8));
-                    card.addView(iv, new FrameLayout.LayoutParams(-1, dp(220)));
-
-                    TextView badge = text(String.valueOf(i + 1), 12, Color.WHITE, true);
-                    badge.setGravity(Gravity.CENTER);
-                    badge.setBackground(roundRect(0x9914161D, 10));
-                    badge.setPadding(dp(8), dp(2), dp(8), dp(2));
-                    FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.TOP);
-                    bLp.setMargins(dp(10), dp(10), 0, 0);
-                    card.addView(badge, bLp);
-
-                    TextView del = text("×", 16, Color.WHITE, true);
-                    del.setGravity(Gravity.CENTER);
-                    del.setBackground(roundRect(0x9914161D, 14));
-                    FrameLayout.LayoutParams dLp = new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.END | Gravity.TOP);
-                    dLp.setMargins(0, dp(10), dp(10), 0);
-                    del.setOnClickListener(v -> {
-                        if (loading || exporting) return;
-                        recyclePage(pages.remove(idx));
-                        refreshUi();
-                    });
-                    card.addView(del, dLp);
-
-                    card.setOnClickListener(v -> showPageActions(idx));
-                    LinearLayout.LayoutParams cLp = matchWrap();
-                    if (i > 0) cLp.topMargin = dp(10);
-                    pageList.addView(card, cLp);
-                }
+            boolean empty = pages.isEmpty(), ready = !empty && !loading && !exporting;
+            emptyHint.setVisibility(empty ? View.VISIBLE : View.GONE);
+            pageList.setVisibility(empty ? View.GONE : View.VISIBLE);
+            countText.setText(loading ? "正在处理…" : (empty ? "" : "共 " + pages.size() + " 页 · ") + "点击图像可编辑");
+            if (!exporting) {
+                exportPdfBtn.setText("导出 PDF");
+                exportImgBtn.setText("保存主界面");
             }
-            boolean ready = !pages.isEmpty() && !loading && !exporting;
+            strengthBar.setEnabled(!loading && !exporting);
             exportPdfBtn.setEnabled(ready);
             exportImgBtn.setEnabled(ready);
             applyButtonStyle(exportPdfBtn, ready, true);
-            applyButtonStyle(exportImgBtn, ready, false);
+            applyEditButtonStyle(exportImgBtn, ready);
         }
 
-        private void showPageActions(final int idx) {
-            if (loading || exporting || idx < 0 || idx >= pages.size()) return;
+        private void deletePage(int idx) {
+            if (closed || loading || exporting || dragging || idx < 0 || idx >= pages.size()) return;
+            pages.remove(idx).dispose();
+            adapter.notifyItemRemoved(idx);
+            adapter.notifyItemRangeChanged(idx, pages.size()-idx);
+            refreshUi();
+        }
+
+        private void showPageActions(int idx) {
+            if (closed || loading || exporting || dragging || idx < 0 || idx >= pages.size()) return;
             List<String> opts = new ArrayList<>();
             opts.add("裁剪/校正");
             if (idx > 0) opts.add("上移一页");
-            if (idx < pages.size() - 1) opts.add("下移一页");
             opts.add("删除");
-            new AlertDialog.Builder(MainActivity.this)
-                    .setTitle("第 " + (idx + 1) + " 页")
+            new AlertDialog.Builder(MainActivity.this).setTitle("第 " + (idx + 1) + " 页")
                     .setItems(opts.toArray(new String[0]), (d, which) -> {
                         String act = opts.get(which);
                         if ("裁剪/校正".equals(act)) openPageEditor(idx);
-                        else if ("上移一页".equals(act)) { java.util.Collections.swap(pages, idx, idx - 1); refreshUi(); }
-                        else if ("下移一页".equals(act)) { java.util.Collections.swap(pages, idx, idx + 1); refreshUi(); }
-                        else if ("删除".equals(act)) { recyclePage(pages.remove(idx)); refreshUi(); }
+                        else if ("上移一页".equals(act)) {
+                            Collections.swap(pages,idx,idx-1);
+                            adapter.notifyItemRangeChanged(idx-1,2);
+                            pageList.scrollToPosition(idx-1);
+                        } else deletePage(idx);
                     }).show();
         }
 
-        private void openPageEditor(final int idx) {
-            final Page p = pages.get(idx);
-            final Bitmap source = p.raw;
-            if (source == null || source.isRecycled()) return;
+        private void openPageEditor(int idx) {
+            Page p = pages.get(idx);
+            loading = true;
+            refreshUi();
+            executor.submit(() -> {
+                try {
+                    checkOpen();
+                    Bitmap source = IdCardProcessor.decodeOrientedBitmap(MainActivity.this,p.uri,2200);
+                    if (source == null) throw new IOException("图片读取失败");
+                    Bitmap previous = p.edit == null ? null
+                            : IdCardProcessor.decodeOrientedBitmap(MainActivity.this,Uri.fromFile(p.edit),4096);
+                    IdCardProcessor.RectifiedCanvas rectified = previous == null && p.detected != null
+                            ? DocumentScanner.warpDocumentWithMargins(source,p.detected) : null;
+                    runOnUiThread(() -> {
+                        if (closed || !dialog.isShowing()) return;
+                        loading = false;
+                        refreshUi();
+                        editPage(p,source,previous,rectified);
+                    });
+                } catch (Throwable ex) { fail("无法打开图像",ex); }
+            });
+        }
+
+        private void saveEdit(Page p, Bitmap edit) {
+            loading = true;
+            refreshUi();
+            int mode = filterMode;
+            executor.submit(() -> {
+                File file = null;
+                boolean keepEdit = false;
+                try {
+                    checkOpen();
+                    file = File.createTempFile("document_edit_",".png",getCacheDir());
+                    writeScanPng(edit,file);
+                    Bitmap filtered = DocumentScanner.applyFilter(edit,mode);
+                    Bitmap plain = thumbnail(edit);
+                    Bitmap thumb = filtered==edit ? plain : thumbnail(filtered);
+                    keepEdit = plain == edit;
+                    File result = file;
+                    runOnUiThread(() -> {
+                        if (closed || !dialog.isShowing()) { result.delete(); return; }
+                        if (p.edit != null) p.edit.delete();
+                        p.edit = result;
+                        p.plain = plain;
+                        p.thumb = thumb;
+                        loading = false;
+                        adapter.notifyItemChanged(pages.indexOf(p));
+                        refreshUi();
+                    });
+                    file = null;
+                } catch (Throwable ex) { fail("校正失败",ex); }
+                finally {
+                    if (file != null) file.delete();
+                    if (!keepEdit && !edit.isRecycled()) edit.recycle();
+                }
+            });
+        }
+
+        private void editPage(Page p, Bitmap source, Bitmap previous, IdCardProcessor.RectifiedCanvas rectified) {
             final android.app.Dialog editor = new android.app.Dialog(
                     MainActivity.this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
 
@@ -16737,13 +17245,12 @@ public class MainActivity extends Activity {
 
             FrameLayout stage = new FrameLayout(MainActivity.this);
             final IdCardCropView cropView = new IdCardCropView(MainActivity.this);
-            final double[] activeQuad = p.adjusted != null ? p.adjusted : p.detected;
-            final IdCardProcessor.RectifiedCanvas rectified = activeQuad != null
-                    ? DocumentScanner.warpDocumentWithMargins(source, activeQuad) : null;
-            if (rectified != null) cropView.setBitmap(rectified.bitmap, rectified.cardNorm);
+            if (previous != null) cropView.setBitmap(previous, null);
+            else if (rectified != null) cropView.setBitmap(rectified.bitmap, rectified.cardNorm);
             else cropView.setBitmap(source, null);
 
-            final CornerView cornerView = new CornerView(MainActivity.this, source, activeQuad);
+            final CornerView cornerView = new CornerView(MainActivity.this,
+                    previous != null ? previous : source, previous != null ? new double[]{0,0,1,0,1,1,0,1} : p.detected);
             cornerView.setVisibility(View.GONE);
             stage.addView(cropView, new FrameLayout.LayoutParams(-1, -1));
             stage.addView(cornerView, new FrameLayout.LayoutParams(-1, -1));
@@ -16807,20 +17314,12 @@ public class MainActivity extends Activity {
                             double[] q = cornerView.points();
                             nextWarped = DocumentScanner.warpDocument(cornerView.currentBitmap(), q);
                             if (nextWarped == null) { toast("请重新调整四角"); return; }
-                            p.adjusted = cornerView.isRotated() ? null : q;
                         } else {
                             nextWarped = cropView.cropBitmap();
-                            if (nextWarped == null) { editor.dismiss(); return; }
-                            p.adjusted = null;
+                            if (nextWarped == null) { toast("请重新调整裁剪区域"); return; }
                         }
-                        p.manual = true;
-                        if (p.warped != null && p.warped != p.raw && !p.warped.isRecycled()) p.warped.recycle();
-                        if (p.rendered != null && p.rendered != p.warped && p.rendered != p.raw && !p.rendered.isRecycled()) p.rendered.recycle();
-                        p.warped = nextWarped;
-                        p.rendered = DocumentScanner.applyFilter(nextWarped, filterMode);
-                        p.renderedFilter = filterMode;
                         editor.dismiss();
-                        refreshUi();
+                        saveEdit(p,nextWarped);
                     }
                 });
             }
@@ -16829,6 +17328,8 @@ public class MainActivity extends Activity {
             editor.setOnDismissListener(d -> {
                 cropView.release();
                 cornerView.release();
+                if (previous != null) previous.recycle();
+                source.recycle();
                 if (rectified != null && rectified.bitmap != null && rectified.bitmap != source && !rectified.bitmap.isRecycled()) {
                     rectified.bitmap.recycle();
                 }
@@ -16840,85 +17341,61 @@ public class MainActivity extends Activity {
             }
         }
 
-        private void startExport(final boolean asPdf) {
-            if (loading || exporting || pages.isEmpty()) return;
+        private void startExport(boolean asPdf) {
+            if (closed || loading || exporting || dragging || pages.isEmpty()) return;
             exporting = true;
-            exportPdfBtn.setText(asPdf ? "正在生成…" : "导出 PDF");
-            exportImgBtn.setText(asPdf ? "保存图片" : "正在生成…");
+            (asPdf ? exportPdfBtn : exportImgBtn).setText("正在生成…");
             refreshUi();
-            final List<Bitmap> snaps = new ArrayList<>();
-            for (Page p : pages) snaps.add(p.rendered != null ? p.rendered : p.warped);
-
+            final List<Page> snap = new ArrayList<>(pages);
+            final int mode = filterMode, style = markStyle, strength = strengths[mode];
+            final String mark = markText;
             executor.submit(() -> {
-                File incomplete = null;
+                List<File> files = new ArrayList<>();
                 try {
-                    final ConversionResult result;
-                    if (asPdf) {
-                        File out = cacheFile(".pdf");
-                        incomplete = out;
-                        try (SimplePdfWriter pdf = new SimplePdfWriter(out)) {
-                            for (Bitmap bmp : snaps) {
-                                if (bmp == null || bmp.isRecycled()) continue;
-                                ByteArrayOutputStream jpeg = new ByteArrayOutputStream(256 * 1024);
-                                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 88, jpeg)) throw new IOException("PDF 页面编码失败");
-                                int pw = 595;
-                                int ph = Math.max(100, Math.round(595f * bmp.getHeight() / Math.max(1f, bmp.getWidth())));
-                                pdf.writePage(jpeg.toByteArray(), bmp.getWidth(), bmp.getHeight(), pw, ph);
-                            }
-                            pdf.finish();
+                    checkOpen();
+                    if (asPdf) files.add(File.createTempFile("document_", ".pdf", getCacheDir()));
+                    try (SimplePdfWriter pdf = asPdf ? new SimplePdfWriter(files.get(0)) : null) {
+                        for (Page p : snap) {
+                            Bitmap bmp = render(p,mode,strength,mark,style);
+                            try {
+                                checkOpen();
+                                if (pdf != null) {
+                                    ByteArrayOutputStream jpeg = new ByteArrayOutputStream(256 * 1024);
+                                    if (!bmp.compress(Bitmap.CompressFormat.JPEG,92,jpeg)) throw new IOException("PDF 页面编码失败");
+                                    double scale = Math.min(595.0/bmp.getWidth(),14400.0/bmp.getHeight());
+                                    int pw = Math.max(1,(int)Math.round(scale*bmp.getWidth()));
+                                    int ph = Math.max(1,(int)Math.round(scale*bmp.getHeight()));
+                                    pdf.writePage(jpeg.toByteArray(),bmp.getWidth(),bmp.getHeight(),pw,ph);
+                                } else {
+                                    File out = File.createTempFile("document_",".png",getCacheDir());
+                                    files.add(out);
+                                    writeScanPng(bmp,out);
+                                }
+                            } finally { bmp.recycle(); }
                         }
-                        result = new ConversionResult(out, "application/pdf", "扫描文档.pdf");
-                    } else if (snaps.size() == 1) {
-                        File out = cacheFile(".jpg");
-                        incomplete = out;
-                        try (OutputStream os = new BufferedOutputStream(new FileOutputStream(out), 256 * 1024)) {
-                            encodeBitmap(snaps.get(0), 0, 92, os);
-                        }
-                        result = new ConversionResult(out, "image/jpeg", "扫描文档.jpg");
-                    } else {
-                        List<PendingBatchFile> batch = new ArrayList<>();
-                        for (int i = 0; i < snaps.size(); i++) {
-                            Bitmap bmp = snaps.get(i);
-                            if (bmp == null || bmp.isRecycled()) continue;
-                            File f = cacheFile(".jpg");
-                            try (OutputStream os = new BufferedOutputStream(new FileOutputStream(f), 256 * 1024)) {
-                                encodeBitmap(bmp, 0, 92, os);
-                            }
-                            batch.add(new PendingBatchFile(f, "image/jpeg", String.format(Locale.US, "扫描文档_%02d.jpg", i + 1)));
-                        }
-                        result = zipPendingFiles(batch, "扫描文档.zip");
-                        for (PendingBatchFile bf : batch) if (bf.file.exists()) bf.file.delete();
+                        if (pdf != null) pdf.finish();
                     }
-                    incomplete = null;
                     runOnUiThread(() -> {
                         exporting = false;
-                        exportPdfBtn.setText("导出 PDF");
-                        exportImgBtn.setText("保存图片");
-                        if (isDestroyed() || !dialog.isShowing()) { if (result.file.exists()) result.file.delete(); return; }
+                        if (closed || isDestroyed() || !dialog.isShowing()) { for (File f:files) f.delete(); return; }
+                        if (!asPdf) {
+                            dismiss();
+                            appendGeneratedImages(files,"扫描文档");
+                            return;
+                        }
                         refreshUi();
+                        ConversionResult result = new ConversionResult(files.get(0),"application/pdf","扫描文档.pdf");
+                        pendingHabit = null;
                         pendingOutput = result.file;
                         pendingFileName = result.fileName;
-                        pendingFormat = asPdf ? 11 : 0;
+                        pendingFormat = 11;
                         launchSavePicker(result);
                     });
                 } catch (Throwable err) {
-                    if (incomplete != null && incomplete.exists()) incomplete.delete();
-                    runOnUiThread(() -> {
-                        exporting = false;
-                        exportPdfBtn.setText("导出 PDF");
-                        exportImgBtn.setText("保存图片");
-                        if (dialog.isShowing()) { refreshUi(); toast("导出失败：" + safeMessage(err)); }
-                    });
+                    for (File f:files) f.delete();
+                    fail(asPdf ? "导出失败" : "保存失败",err);
                 }
             });
-        }
-
-        private void recyclePage(Page p) {
-            if (p == null) return;
-            if (p.rendered != null && p.rendered != p.warped && p.rendered != p.raw && !p.rendered.isRecycled()) p.rendered.recycle();
-            if (p.warped != null && p.warped != p.raw && !p.warped.isRecycled()) p.warped.recycle();
-            if (p.raw != null && !p.raw.isRecycled()) p.raw.recycle();
-            p.rendered = p.warped = p.raw = null;
         }
     }
 
@@ -16948,7 +17425,7 @@ public class MainActivity extends Activity {
         private final TextView previewHint;
         private final CheckBox autoCropBox;
         private final Spinner exportFormatSpinner;
-        private final Button exportButton;
+        private final Button exportButton, homeButton;
 
         private final Uri[] slotUris = new Uri[2];
         private final Bitmap[] rawBitmaps = new Bitmap[2];
@@ -17098,12 +17575,15 @@ public class MainActivity extends Activity {
             GradientDrawable paperBorder = roundRect(0xFFFFFFFF, 10);
             paperBorder.setStroke(dp(1), 0xFFE0E2EA);
             paperFrame.setBackground(paperBorder);
+            paperFrame.setClipToOutline(true);
             paperFrame.setElevation(dp(2));
             paperFrame.setPadding(dp(2), dp(2), dp(2), dp(2));
 
             previewImage = new ImageView(MainActivity.this);
             previewImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
             previewImage.setAdjustViewBounds(true);
+            previewImage.setBackground(roundRect(Color.WHITE,8));
+            previewImage.setClipToOutline(true);
             paperFrame.addView(previewImage, new FrameLayout.LayoutParams(-1, -1));
             LinearLayout.LayoutParams paperLp = new LinearLayout.LayoutParams(dp(212), dp(300));
             paperLp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -17150,11 +17630,23 @@ public class MainActivity extends Activity {
             });
             previewPanel.addView(exportFormatSpinner, new LinearLayout.LayoutParams(-1, dp(44)));
 
-            exportButton = createButton("生成并导出复印件", true);
+            LinearLayout exports = horizontalRow();
+            homeButton = createButton("保存到主界面", true);
+            exportButton = createButton("导出复印件", true);
+            for (Button button : new Button[]{homeButton,exportButton}) {
+                button.setSingleLine(true);
+                button.setPadding(dp(3),0,dp(3),0);
+                button.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            }
+            LinearLayout.LayoutParams homeLp = new LinearLayout.LayoutParams(0,-1,1);
+            homeLp.setMarginEnd(dp(8));
+            exports.addView(homeButton,homeLp);
+            exports.addView(exportButton,new LinearLayout.LayoutParams(0,-1,1));
             LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(-1, dp(48));
             expLp.topMargin = dp(12);
-            previewPanel.addView(exportButton, expLp);
-            exportButton.setOnClickListener(v -> startExport());
+            previewPanel.addView(exports, expLp);
+            homeButton.setOnClickListener(v -> startExport(true));
+            exportButton.setOnClickListener(v -> startExport(false));
 
             root.addView(previewPanel, previewPanelLp);
             dialog.setContentView(scrollView);
@@ -17743,6 +18235,8 @@ public class MainActivity extends Activity {
             String info=loading?"正在读取图片…":autoCropEnabled&&missed?"边缘不明确的图片已保留全图，可点击图片继续编辑。":"";
             cropInfo.setText(info);
             cropInfo.setVisibility(info.isEmpty()?View.GONE:View.VISIBLE);
+            homeButton.setEnabled(any&&!exporting&&!loading);
+            applyEditButtonStyle(homeButton,homeButton.isEnabled());
             exportButton.setEnabled(any&&!exporting&&!loading);
             exportButton.setAlpha(any && !exporting && !loading ? 1f : 0.45f);
             previewHint.setText(ready
@@ -17751,7 +18245,7 @@ public class MainActivity extends Activity {
                     : "上传正反面后将自动排版为标准 " + selectedPaper.shortName + " 白底复印件");
         }
 
-        private void startExport() {
+        private void startExport(boolean toHome) {
             if (exporting||loading)return;
             if (processedBitmaps[0] == null && processedBitmaps[1] == null) {
                 toast("请先上传身份证照片");
@@ -17759,8 +18253,9 @@ public class MainActivity extends Activity {
             }
             exporting = true;
             exportButton.setEnabled(false);
-            exportButton.setText("正在生成……");
-            final int fmt = EXPORT_FORMATS[clamp(selectedExportIdx, 0, EXPORT_FORMATS.length - 1)];
+            homeButton.setEnabled(false);
+            (toHome ? homeButton : exportButton).setText("正在生成…");
+            final int fmt = toHome ? 1 : EXPORT_FORMATS[clamp(selectedExportIdx, 0, EXPORT_FORMATS.length - 1)];
             final Bitmap topSnap=processedBitmaps[0],botSnap=processedBitmaps[1];
             final String mark=watermark.getText().toString().trim();
             final IdCardProcessor.PaperSize paper = selectedPaper;
@@ -17771,7 +18266,7 @@ public class MainActivity extends Activity {
                 try {
                     fullPage = IdCardProcessor.composePage(topSnap,botSnap,paper,false,mark);
                     OutputSpec spec = outputSpec(fmt);
-                    File out = cacheFile(spec.extension);
+                    File out = toHome ? File.createTempFile("document_card_",".png",getCacheDir()) : cacheFile(spec.extension);
                     incomplete=out;
                     if (fmt == 11) {
                         ByteArrayOutputStream jpeg = new ByteArrayOutputStream(512 * 1024);
@@ -17798,8 +18293,14 @@ public class MainActivity extends Activity {
                             if (result.file.exists()) result.file.delete();
                             return;
                         }
-                        exportButton.setText("生成并导出复印件");
+                        if (toHome) {
+                            dismiss();
+                            appendGeneratedImages(Collections.singletonList(out),"身份证复印件_" + paper.shortName);
+                            return;
+                        }
+                        exportButton.setText("导出复印件");
                         exportButton.setEnabled(true);
+                        homeButton.setEnabled(true);
                         pendingHabit = HABIT_KEY;
                         pendingFormat = fmt;
                         pendingOutput = result.file;
@@ -17811,9 +18312,11 @@ public class MainActivity extends Activity {
                     runOnUiThread(() -> {
                         exporting = false;
                         if (isDestroyed()) return;
-                        exportButton.setText("生成并导出复印件");
-                        exportButton.setEnabled(true);
-                        toast("导出失败：" + safeMessage(err));
+                        if (!dialog.isShowing()) return;
+                        exportButton.setText("导出复印件");
+                        homeButton.setText("保存到主界面");
+                        refreshPreview();
+                        toast((toHome ? "保存失败：" : "导出失败：") + safeMessage(err));
                     });
                 } finally {
                     if (fullPage != null && !fullPage.isRecycled()) fullPage.recycle();
@@ -29357,36 +29860,106 @@ import java.util.Arrays;
  * and O(N) 1/8-scale illumination-normalized scan filters (Enhance, B&W, Gray, Original).
  */
 final class DocumentScanner {
-    static final int FILTER_ENHANCE = 0;
-    static final int FILTER_BW = 1;
-    static final int FILTER_GRAY = 2;
-    static final int FILTER_ORIGINAL = 3;
-    static final String[] FILTER_NAMES = {"扫描增强", "黑白文档", "灰度", "原图"};
+    static final int FILTER_ORIGINAL = 0;
+    static final int FILTER_ENHANCE = 1;
+    static final int FILTER_BW = 2;
+    static final int FILTER_GRAY = 3;
+    static final String[] FILTER_NAMES = {"原图", "扫描增强", "黑白文档", "灰度"};
 
-    private static final int[] ENHANCE_LUT = new int[256];
-    private static final int[] BW_LUT = new int[256];
-
+    private static final int OPAQUE = 0xFF000000;
+    private static final int[] ENHANCE_LUT = new int[256], BW_LUT = new int[256], GRAY_LUT = new int[256];
     static {
-        for (int i = 0; i < 256; i++) {
-            // Crisp S-curve: deepen dark ink, whiten paper >214 to pure 255
-            double x = i / 255.0;
-            double y;
-            if (x >= 0.84) y = 1.0;
-            else if (x <= 0.12) y = x * 0.55;
-            else {
-                double t = (x - 0.12) / (0.84 - 0.12);
-                y = 0.066 + 0.934 * (t * t * (3.0 - 2.0 * t));
-            }
-            ENHANCE_LUT[i] = Math.max(0, Math.min(255, (int) Math.round(y * 255.0)));
-
-            // Anti-aliased high-contrast B&W ramp around 0.68..0.82
-            if (i <= 168) BW_LUT[i] = 0;
-            else if (i >= 210) BW_LUT[i] = 255;
-            else BW_LUT[i] = (i - 168) * 255 / (210 - 168);
+        // Preserve pencil and thin coloured notes below the paper white point.
+        for (int i=0;i<256;i++) {
+            ENHANCE_LUT[i]=Math.min(255,i<110 ? (i*7+5)/10 : 77+((i-110)*178+67)/135);
+            GRAY_LUT[i]=Math.min(255,(i*255+123)/247);
+            BW_LUT[i]=i<=187 ? 0 : i>=239 ? 255 : (i-187)*255/52;
         }
     }
 
     private DocumentScanner() {}
+
+    static int dropIndex(int from, int gap, int count) {
+        if (from < 0 || from >= count || gap < 0 || gap > count) return -1;
+        return gap > from ? gap - 1 : gap;
+    }
+
+    // The same normalized coordinates drive sample tiles, page previews and output.
+    static void drawWatermark(Canvas canvas, RectF area, String text, int style) {
+        drawWatermark(canvas,area,text,style,false);
+    }
+    static void drawWatermark(Canvas canvas, RectF area, String text, int style, boolean sample) {
+        if (text == null || text.isEmpty() || area.isEmpty()) return;
+        float w = area.width(), h = area.height(), unit = Math.min(w,h);
+        boolean tiled = style < 2;
+        Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        pen.setTextAlign(Paint.Align.CENTER);
+        pen.setColor(sample ? 0xA0404B64 : style == 3 ? 0x91404B64 : 0x64404B64);
+        pen.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        pen.setTextSize(100f);
+        float maxWidth = w * (tiled ? .42f : style == 2 ? .83f : .65f);
+        if (style==0) maxWidth = Math.min(maxWidth,h*.46f);
+        if (style==2) maxWidth = Math.min(maxWidth,h*1.65f);
+        float size = Math.min(unit * (sample ? (style==2 ? .21f : .114f) : tiled ? .058f : style == 2 ? .115f : .054f),
+                maxWidth * 100f / Math.max(1f, pen.measureText(text)));
+        pen.setTextSize(size);
+        float dy = -(pen.ascent() + pen.descent()) * .5f;
+        int saved = canvas.save();
+        canvas.clipRect(area);
+        canvas.translate(area.left, area.top);
+        if (tiled) {
+            int rows = Math.min(30, Math.max(2, Math.round(3.4f*h/unit)));
+            for (int i=0; i<rows; i++) {
+                for (int j=0; j<2; j++) {
+                    float x = w * (.25f + .50f * j + ((i & 1)==0 ? -.025f : .025f));
+                    float y = (i+.5f)*h/rows;
+                    canvas.save();
+                    if (style==0) canvas.rotate(-28, x, y);
+                    canvas.drawText(text, x, y+dy, pen);
+                    canvas.restore();
+                }
+            }
+        } else if (style==2) {
+            canvas.rotate(-28, w*.5f, h*.5f);
+            canvas.drawText(text, w*.5f, h*.5f+dy, pen);
+        } else {
+            canvas.drawText(text, w-unit*.05f-pen.measureText(text)*.5f, h-unit*.055f-pen.descent(), pen);
+        }
+        canvas.restoreToCount(saved);
+    }
+
+    static ColorMatrixColorFilter boostFilter(int strength) {
+        if (strength<=100) return null;
+        float k = (strength-100)/110f, offset = -64*k;
+        return new ColorMatrixColorFilter(new float[]{
+            1+k,0,0,0,offset, 0,1+k,0,0,offset, 0,0,1+k,0,offset, 0,0,0,1,0
+        });
+    }
+
+    // For the preview, draw the same blend directly into the view. No allocation
+    // or reprocessing of a whole page is needed on individual slider events.
+    static void drawStrength(Canvas c, RectF rect, Bitmap plain, Bitmap filtered, int value, Paint brush) {
+        if (value<100) {
+            brush.setAlpha(255);
+            c.drawBitmap(plain,null,rect,brush);
+            if (value<=0) return;
+        }
+        brush.setAlpha(value<100 ? (value*255+50)/100 : 255);
+        c.drawBitmap(filtered,null,rect,brush);
+        brush.setAlpha(255);
+    }
+
+    static Bitmap applyStrength(Bitmap plain, Bitmap filtered, int value) {
+        if (value==100 || plain==filtered) return filtered;
+        if (value<=0) return plain;
+        Paint brush=new Paint(Paint.FILTER_BITMAP_FLAG);
+        brush.setColorFilter(boostFilter(value));
+        Bitmap result=Bitmap.createBitmap(plain.getWidth(),plain.getHeight(),Bitmap.Config.ARGB_8888);
+        drawStrength(new Canvas(result),new RectF(0,0,result.getWidth(),result.getHeight()),plain,filtered,value,brush);
+        return result;
+    }
+
+
 
     static double[] detectDocument(Bitmap src) {
         if (src == null || src.isRecycled()) return null;
@@ -29442,7 +30015,7 @@ final class DocumentScanner {
         int minSum = Integer.MAX_VALUE, maxSum = Integer.MIN_VALUE;
         int minDiff = Integer.MAX_VALUE, maxDiff = Integer.MIN_VALUE;
         int tlX = 0, tlY = 0, brX = w - 1, brY = h - 1, trX = w - 1, trY = 0, blX = 0, blY = h - 1;
-        int thresh = Math.max(90, bestT);
+        int thresh = Math.max(90, bestT + 1);
         for (int y = 2; y < h - 2; y++) {
             int row = y * w;
             for (int x = 2; x < w - 2; x++) {
@@ -29559,81 +30132,150 @@ final class DocumentScanner {
         return out;
     }
 
-    /**
-     * O(N) single-pass integer shadow removal & document enhancement using a 1/8-scale
-     * max-envelope background illumination grid + 2-pass separable box blur.
-     */
-    static void applyFilterPixels(int[] pixels, int w, int h, int filterMode) {
-        if (pixels == null || w < 2 || h < 2 || filterMode == FILTER_ORIGINAL) return;
-        int sw = Math.max(2, (w + 7) >>> 3);
-        int sh = Math.max(2, (h + 7) >>> 3);
-        int[] bg = new int[sw * sh];
-        // 1. Estimate local paper brightness via 8x8 block max-luma (ignores dark text ink)
-        for (int sy = 0; sy < sh; sy++) {
-            int y0 = sy << 3, y1 = Math.min(h, y0 + 8);
-            int sRow = sy * sw;
-            for (int sx = 0; sx < sw; sx++) {
-                int x0 = sx << 3, x1 = Math.min(w, x0 + 8);
-                int maxY = 40;
-                for (int y = y0; y < y1; y += 2) {
-                    int row = y * w;
-                    for (int x = x0; x < x1; x += 2) {
-                        int c = pixels[row + x];
-                        int lum = (77 * ((c >>> 16) & 255) + 150 * ((c >>> 8) & 255) + 29 * (c & 255)) >>> 8;
-                        if (lum > maxY) maxY = lum;
+    private static int luma(int c) {
+        return (77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
+    }
+
+    // Only remove a thin, continuous band connected to the outside. Isolated
+    // marks, colourful ink and rules separated from the edge remain intact.
+    private static void cleanEdge(int[] px, int length, int origin, int along, int step, int shortSide) {
+        int limit = Math.max(2, shortSide*3/100);
+        int[] widths = new int[length];
+        for (int i=0; i<length; i++) {
+            int start = origin+i*along, paper = 0;
+            for (int offset=limit+1; offset<=limit*2; offset++) paper = Math.max(paper,luma(px[start+offset*step]));
+            if (paper<122 || luma(px[start])>paper-42) continue;
+            int j=0;
+            while (j<limit && luma(px[start+j*step])<paper-19) {
+                int c=px[start+j*step], r=(c>>16)&255, g=(c>>8)&255, b=c&255;
+                if (Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b))>68) break;
+                j++;
+            }
+            if (j>0 && luma(px[start+j*step])>=paper-19 &&
+                    luma(px[start+(j+1)*step])>=paper-25) widths[i]=j;
+        }
+        int minimum=Math.max(9,shortSide/24);
+        for (int i=0; i<length;) {
+            if (widths[i]==0) {i++; continue;}
+            int end=i+1;
+            while (end<length && widths[end]>0 && Math.abs(widths[end]-widths[end-1])<=Math.max(2,limit/5)) end++;
+            // Short triangular remnants at the very corner can be much smaller
+            // than a normal edge band. Require a taper towards the page interior.
+            int span=end-i;
+            boolean corner=false;
+            if ((i==0 || end==length) && span>=4 && span<minimum) {
+                int outer=i==0?i:end-1, inner=i==0?end-1:i;
+                corner=widths[outer]>=4 && widths[inner]<=widths[outer]/2;
+                for (int t=1; t<span && corner; t++) {
+                    int next=outer+(i==0?t:-t);
+                    if (widths[next]>widths[next+(i==0?-1:1)]+1) corner=false;
+                }
+            }
+            if (span>=minimum || corner) {
+                for (int k=i; k<end; k++) {
+                    int start=origin+k*along;
+                    int sample=px[start+widths[k]*step];
+                    for (int j=0; j<widths[k]; j++) px[start+j*step]=sample;
+                }
+            }
+            i=end;
+        }
+    }
+
+    // Use fine paper estimates near abrupt changes in illumination and a broader
+    // estimate to retain strokes spanning a whole block. Work stays linear in pixels.
+    static void applyFilterPixels(int[] pixels,int w,int h,int filterMode) {
+        if (pixels==null || w<1 || h<1 || filterMode==FILTER_ORIGINAL) return;
+        int shortSide=Math.min(w,h);
+        if (shortSide>=64) {
+            cleanEdge(pixels,h,0,w,1,shortSide);
+            cleanEdge(pixels,h,w-1,w,-1,shortSide);
+            cleanEdge(pixels,w,0,1,w,shortSide);
+            cleanEdge(pixels,w,(h-1)*w,1,-w,shortSide);
+        }
+        int sw=(w+7)>>3, sh=(h+7)>>3;
+        int[] fine=new int[sw*sh], tmp=new int[sw*sh], bg=new int[sw*sh];
+        for (int sy=0; sy<sh; sy++) {
+            int y0=sy*8, y1=Math.min(h,y0+8);
+            for (int sx=0; sx<sw; sx++) {
+                int x0=sx*8, x1=Math.min(w,x0+8), hi=0, second=0, count=0;
+                for (int y=y0; y<y1; y+=2) {
+                    for (int x=x0; x<x1; x+=2) {
+                        int v=luma(pixels[y*w+x]);
+                        if (v>=hi) {second=hi; hi=v;}
+                        else if (v>second) second=v;
+                        count++;
                     }
                 }
-                bg[sRow + sx] = maxY;
+                fine[sy*sw+sx]=Math.max(64,count>=8 ? second : hi);
             }
         }
-        // 2. Smooth background grid with 2-pass separable O(1) sliding box blur
-        int rad = Math.max(3, Math.min(20, Math.min(sw, sh) / 9));
-        int[] tmp = new int[sw * sh];
-        boxBlurH(bg, tmp, sw, sh, rad);
-        boxBlurV(tmp, bg, sw, sh, rad);
-        boxBlurH(bg, tmp, sw, sh, rad);
-        boxBlurV(tmp, bg, sw, sh, rad);
-
-        // 3. Single-pass full-res integer division + LUT
-        int maxSx = sw - 1, maxSy = sh - 1;
-        for (int y = 0; y < h; y++) {
-            int row = y * w;
-            int fy = (y << 8) / 8;
-            int sy0 = fy >>> 8;
-            if (sy0 > maxSy) sy0 = maxSy;
-            int sy1 = sy0 < maxSy ? sy0 + 1 : maxSy;
-            int wy = fy & 255;
-            int iwy = 256 - wy;
-            int r0 = sy0 * sw, r1 = sy1 * sw;
-
-            for (int x = 0; x < w; x++) {
-                int fx = (x << 8) / 8;
-                int sx0 = fx >>> 8;
-                if (sx0 > maxSx) sx0 = maxSx;
-                int sx1 = sx0 < maxSx ? sx0 + 1 : maxSx;
-                int wx = fx & 255;
-                int iwx = 256 - wx;
-
-                int b0 = (bg[r0 + sx0] * iwx + bg[r0 + sx1] * wx) >>> 8;
-                int b1 = (bg[r1 + sx0] * iwx + bg[r1 + sx1] * wx) >>> 8;
-                int localBg = (b0 * iwy + b1 * wy) >>> 8;
-                if (localBg < 48) localBg = 48;
-
-                int c = pixels[row + x];
-                int r = (c >>> 16) & 255, g = (c >>> 8) & 255, b = c & 255;
-                if (filterMode == FILTER_ENHANCE) {
-                    int gain = (255 << 8) / localBg;
-                    if (gain > 768) gain = 768;
-                    int nr = (r * gain) >>> 8; if (nr > 255) nr = 255;
-                    int ng = (g * gain) >>> 8; if (ng > 255) ng = 255;
-                    int nb = (b * gain) >>> 8; if (nb > 255) nb = 255;
-                    pixels[row + x] = 0xFF000000 | (ENHANCE_LUT[nr] << 16) | (ENHANCE_LUT[ng] << 8) | ENHANCE_LUT[nb];
+        int rad=Math.max(2,Math.min(12,shortSide/105));
+        boxBlurH(fine,tmp,sw,sh,rad);
+        boxBlurV(tmp,bg,sw,sh,rad);
+        boxBlurH(bg,tmp,sw,sh,rad);
+        boxBlurV(tmp,bg,sw,sh,rad);
+        for (int sy=0; sy<sh; sy++) {
+            for (int sx=0; sx<sw; sx++) {
+                int k=sy*sw+sx, mid=fine[k], sum=mid*2, n=2;
+                for (int y=Math.max(0,sy-1); y<=Math.min(sh-1,sy+1); y++) {
+                    for (int x=Math.max(0,sx-1); x<=Math.min(sw-1,sx+1); x++) {
+                        int v=fine[y*sw+x];
+                        if (Math.abs(v-mid)<=19) {sum+=v; n++;}
+                    }
+                }
+                int near=(sum+n/2)/n;
+                int local=n>=6 && mid>=82 ? (near*7+bg[k]+4)/8 : Math.max(near,bg[k]);
+                bg[k]=Math.max(85,Math.max(local,(bg[k]*55)/100));
+                // Lower envelope of neighbouring paper blocks for hard shadow transitions.
+                // Only use this estimate where the centre itself looks like shaded paper.
+                int low=mid;
+                for (int v=Math.max(0,sy-1);v<=Math.min(sh-1,sy+1);v++)
+                    for (int u=Math.max(0,sx-1);u<=Math.min(sw-1,sx+1);u++)
+                        low=Math.min(low,fine[v*sw+u]);
+                tmp[k]=low;
+            }
+        }
+        // Keep four unmodified luma rows; the output array is updated in place.
+        int[] history=new int[4*w];
+        for (int y=0; y<h; y++) {
+            int rowBase=(y&3)*w;
+            for (int x=0;x<w;x++) history[rowBase+x]=luma(pixels[y*w+x]);
+            int fy=Math.max(0,y*2-7), y0=(fy>>4)*sw, y1=Math.min(y0+sw,(sh-1)*sw), ay=fy&15;
+            for (int x=0; x<w; x++) {
+                int fx=Math.max(0,x*2-7), x0=fx>>4, x1=Math.min(x0+1,sw-1), ax=fx&15;
+                int a=bg[y0+x0]*(16-ax)+bg[y0+x1]*ax, b=bg[y1+x0]*(16-ax)+bg[y1+x1]*ax;
+                int paper=(a*(16-ay)+b*ay+128)>>8;
+                int idx=y*w+x, c=pixels[idx], r=(c>>16)&255, g=(c>>8)&255, blue=c&255;
+                int value=history[rowBase+x];
+                // Avoid a dark halo where a real shadow crosses the interpolation grid.
+                int k=(y>>3)*sw+(x>>3),block=bg[k];
+                if (Math.abs(block-paper)>7 && Math.abs(value-block)<Math.abs(value-paper)) paper=block;
+                boolean outer=x<8 || y<8 || x>=w-8 || y>=h-8;
+                if (value>=82 && value<paper-8 && tmp[k]>=82 && paper-tmp[k]>=14
+                        && value>=tmp[k]-(outer?30:9)) {
+                    // Require a flat region in two independent directions. A thin
+                    // stroke next to a shadow should not be mistaken for background.
+                    int left=Math.max(0,x-3),right=Math.min(w-1,x+3);
+                    int up=Math.max(0,y-3),down=Math.min(h-1,y+3);
+                    int dx=Math.min(x+3<w?Math.abs(luma(pixels[y*w+right])-value):255,
+                            x>=3?Math.abs(history[rowBase+left]-value):255);
+                    int dy=Math.min(y+3<h?Math.abs(luma(pixels[down*w+x])-value):255,
+                            y>=3?Math.abs(history[(up&3)*w+x]-value):255);
+                    if (dx<14 && dy<14) paper=Math.min(paper,outer?value+3:Math.max(value+3,tmp[k]));
+                }
+                int gain=(255<<8)/paper;
+                if (filterMode==FILTER_ENHANCE) {
+                    int nr=ENHANCE_LUT[Math.min(255,(r*gain+128)>>8)];
+                    int ng=ENHANCE_LUT[Math.min(255,(g*gain+128)>>8)];
+                    int nb=ENHANCE_LUT[Math.min(255,(blue*gain+128)>>8)];
+                    pixels[idx]=OPAQUE|(nr<<16)|(ng<<8)|nb;
                 } else {
-                    int lum = (77 * r + 150 * g + 29 * b) >>> 8;
-                    int norm = (lum * 255) / localBg;
-                    if (norm > 255) norm = 255;
-                    int v = filterMode == FILTER_BW ? BW_LUT[norm] : ENHANCE_LUT[norm];
-                    pixels[row + x] = 0xFF000000 | (v << 16) | (v << 8) | v;
+                    int chroma=Math.max(r,Math.max(g,blue))-Math.min(r,Math.min(g,blue));
+                    value=Math.max(0,value-Math.max(0,chroma-22)/4);
+                    int norm=Math.min(255,(value*gain+128)>>8);
+                    int v=filterMode==FILTER_BW ? BW_LUT[norm] : GRAY_LUT[norm];
+                    pixels[idx]=OPAQUE|(v<<16)|(v<<8)|v;
                 }
             }
         }
@@ -29675,6 +30317,86 @@ import static org.junit.Assert.*;
 import org.junit.Test;
 
 public class DocumentScannerTest {
+    @Test public void dropUsesDisplayedGapEvenWhenScrollingAcrossManyRows() {
+        for (int n=2;n<=80;n++) for (int from=0;from<n;from++) for (int gap=0;gap<=n;gap++) {
+            int at=DocumentScanner.dropIndex(from,gap,n);
+            assertTrue(at>=0 && at<n);
+            int before=0;
+            for(int i=0;i<gap;i++) if(i!=from)before++;
+            assertEquals(before,at);
+        }
+        assertEquals(-1,DocumentScanner.dropIndex(1,-1,3));
+        assertEquals(-1,DocumentScanner.dropIndex(0,4,3));
+    }
+
+    @Test public void filterOrderAndOriginalStayStable() {
+        assertArrayEquals(new String[]{"原图","扫描增强","黑白文档","灰度"},DocumentScanner.FILTER_NAMES);
+        assertEquals("扫描增强",DocumentScanner.FILTER_NAMES[DocumentScanner.FILTER_ENHANCE]);
+        int[] data={0x00224556,0xFF120A57,0xFFEA9076,0xFF101216};
+        int[] copy=data.clone();
+        DocumentScanner.applyFilterPixels(data,2,2,DocumentScanner.FILTER_ORIGINAL);
+        assertArrayEquals(copy,data);
+    }
+
+    @Test public void borderShadowLeavesDetachedRulesAndMarginNotesAlone() {
+        int w=401,h=611;
+        int[] data=new int[w*h];
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            int v=x<5 || x>=w-3 || y<4 || y>=h-6 ? 62 : 223;
+            if(x==8 && y>=35 && y<550 || (x<18 && y>=241 && y<244)) v=20;
+            data[y*w+x]=0xff000000|v*0x010101;
+        }
+        for(int mode=1;mode<4;mode++){
+            int[] px=data.clone();DocumentScanner.applyFilterPixels(px,w,h,mode);
+            assertTrue((px[300*w]&255)>238);
+            assertTrue((px[301*w-1]&255)>238);
+            assertTrue((px[200]&255)>238);
+            assertTrue((px[(h-1)*w+200]&255)>238);
+            assertTrue((px[303*w+8]&255)<60);
+            assertTrue((px[242*w+10]&255)<60);
+        }
+    }
+
+    @Test public void shadowGradientAndThinFaintInkDoNotMerge() {
+        int w=503,h=701;
+        int[] data=new int[w*h];
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            int v=112+x*122/w;
+            if(y==200||y==201)v=v*80/100;
+            data[y*w+x]=y==350?0xffd4534b:0xff000000|v*0x010101;
+        }
+        for(int mode=1;mode<4;mode++){
+            int[] px=data.clone();DocumentScanner.applyFilterPixels(px,w,h,mode);
+            for(int x=1;x<w;x+=13) {
+                assertTrue((px[140*w+x]&255)>=240);
+                assertTrue((px[200*w+x]&255)<222);
+            }
+            int red=px[350*w+390];
+            if(mode==1)assertTrue(((red>>16)&255)-(red&255)>80);
+            else assertEquals((red>>16)&255,red&255);
+        }
+    }
+
+    @Test public void tinyAndOddRasterSizesAreSafe() {
+        for(int w:new int[]{1,3,8,11,63,67,127})for(int h:new int[]{1,6,7,21,65,301})
+            for(int mode=1;mode<4;mode++)DocumentScanner.applyFilterPixels(new int[w*h],w,h,mode);
+    }
+
+    @Test public void cornerTriangleAndHardShadowTransition() {
+        int w=517,h=701;
+        int[] px=new int[w*h];
+        for(int y=0;y<h;y++) for(int x=0;x<w;x++){
+            int lum=x+y<12?25:x<173?130:230;
+            if (x>82 && x<140 && y==134) lum=50;
+            px[y*w+x]=0xff000000|lum*0x010101;
+        }
+        DocumentScanner.applyFilterPixels(px,w,h,DocumentScanner.FILTER_ENHANCE);
+        assertTrue("corner", (px[0]&255)>235);
+        assertTrue("ink", (px[134*w+100]&255)<90);
+        assertTrue("shadow", (px[273*w+172]&255)>235);
+    }
+
+
     @Test
     public void shadowRemovalWhitensPaperAndKeepsInkDark() {
         int w = 320, h = 440;
