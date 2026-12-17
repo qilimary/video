@@ -1757,7 +1757,6 @@ android {
 dependencies {
     implementation 'pl.droidsonroids.gif:android-gif-drawable:1.2.32'
     implementation 'androidx.recyclerview:recyclerview:1.4.0'
-    implementation 'co.ntbl:lame:1.0.0'
     implementation 'com.caverock:androidsvg-aar:1.4'
     implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
     implementation 'androidx.media3:media3-common:1.9.0'
@@ -1768,6 +1767,7 @@ dependencies {
 }
 ''',
     'app/proguard-rules.pro': r'''-keep class pl.droidsonroids.gif.** { *; }
+-keep class com.qi.formatconverter.LameNative { native <methods>; }
 -dontwarn javax.sound.sampled.**
 -dontwarn java.beans.**
 
@@ -2003,11 +2003,11 @@ public class DeviceIntegrationTest {
 ''',
     'app/src/main/assets/THIRD_PARTY_NOTICES.txt': r'''Format Converter third-party notices
 
-Java LAME 1.0.0 (co.ntbl:lame)
-Native Java port of LAME, maintained by daberkow.
-Licensed under GNU Lesser General Public License v3.0.
-Source: https://github.com/daberkow/java-lame
-License: https://www.gnu.org/licenses/lgpl-3.0.html
+LAME 3.100 (libmp3lame.so)
+Dynamically linked standalone MP3 encoding shared library.
+Licensed under GNU Library/Lesser General Public License v2.0 or later (LGPL-2.0+).
+Source: https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz
+License: https://www.gnu.org/licenses/old-licenses/lgpl-2.0.html
 
 android-gif-drawable 1.2.32
 Copyright 2013-present Karol Wrótniak and contributors.
@@ -16395,15 +16395,15 @@ public class MainActivity extends Activity {
             dialog = new android.app.Dialog(MainActivity.this, android.R.style.Theme_Material_Light_NoActionBar);
             if (dialog.getWindow() != null) {
                 dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-                dialog.getWindow().setStatusBarColor(SURFACE_BG);
-                dialog.getWindow().setNavigationBarColor(SURFACE_BG);
+                dialog.getWindow().setStatusBarColor(0xFFF6F7FB);
+                dialog.getWindow().setNavigationBarColor(0xFFF6F7FB);
                 dialog.getWindow().getDecorView().setSystemUiVisibility(
                         View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
             }
 
             LinearLayout root = new LinearLayout(MainActivity.this);
             root.setOrientation(LinearLayout.VERTICAL);
-            root.setBackgroundColor(SURFACE_BG);
+            root.setBackgroundColor(0xFFF6F7FB);
             root.setFitsSystemWindows(true);
 
             // Top bar
@@ -18217,20 +18217,136 @@ final class PcmMath {
     }
 }
 ''',
-    'app/src/main/java/com/qi/formatconverter/PureJavaMp3Encoder.java': r'''package com.qi.formatconverter;
+    'app/src/main/jni/lame_jni.c': r'''#include <jni.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include "lame.h"
 
-import co.ntbl.lame.mp3.Lame;
-import co.ntbl.lame.mp3.LameGlobalFlags;
-import co.ntbl.lame.mp3.MPEGMode;
-import co.ntbl.lame.mp3.VbrMode;
+JNIEXPORT jlong JNICALL
+Java_com_qi_formatconverter_LameNative_init(
+        JNIEnv *env, jclass clazz, jint sampleRate, jint channels, jint bitrateKbps, jint quality) {
+    (void)env;
+    (void)clazz;
+    lame_global_flags *gfp = lame_init();
+    if (!gfp) return 0;
+    lame_set_num_channels(gfp, channels);
+    lame_set_in_samplerate(gfp, sampleRate);
+    lame_set_mode(gfp, channels == 1 ? MONO : JOINT_STEREO);
+    lame_set_VBR(gfp, vbr_off);
+    lame_set_brate(gfp, bitrateKbps);
+    lame_set_quality(gfp, quality);
+    lame_set_write_id3tag_automatic(gfp, 0);
+    lame_set_findReplayGain(gfp, 0);
+    if (lame_init_params(gfp) < 0) {
+        lame_close(gfp);
+        return 0;
+    }
+    return (jlong)(intptr_t)gfp;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_qi_formatconverter_LameNative_encodeFloat(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jfloatArray leftArr, jfloatArray rightArr, jint frames,
+        jbyteArray outArr, jint outCapacity) {
+    (void)clazz;
+    lame_global_flags *gfp = (lame_global_flags *)(intptr_t)handle;
+    if (!gfp || !leftArr || !rightArr || !outArr || frames <= 0 || outCapacity <= 0) return -1;
+
+    jfloat *left = (*env)->GetFloatArrayElements(env, leftArr, NULL);
+    if (!left) return -1;
+    jfloat *right = (*env)->GetFloatArrayElements(env, rightArr, NULL);
+    if (!right) {
+        (*env)->ReleaseFloatArrayElements(env, leftArr, left, JNI_ABORT);
+        return -1;
+    }
+    jbyte *out = (*env)->GetByteArrayElements(env, outArr, NULL);
+    if (!out) {
+        (*env)->ReleaseFloatArrayElements(env, rightArr, right, JNI_ABORT);
+        (*env)->ReleaseFloatArrayElements(env, leftArr, left, JNI_ABORT);
+        return -1;
+    }
+
+    int written = lame_encode_buffer_ieee_float(
+            gfp, left, right, frames, (unsigned char *)out, outCapacity);
+
+    (*env)->ReleaseByteArrayElements(env, outArr, out, written > 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, rightArr, right, JNI_ABORT);
+    (*env)->ReleaseFloatArrayElements(env, leftArr, left, JNI_ABORT);
+    return (jint)written;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_qi_formatconverter_LameNative_flush(
+        JNIEnv *env, jclass clazz, jlong handle, jbyteArray outArr, jint outCapacity) {
+    (void)clazz;
+    lame_global_flags *gfp = (lame_global_flags *)(intptr_t)handle;
+    if (!gfp || !outArr || outCapacity <= 0) return -1;
+
+    jbyte *out = (*env)->GetByteArrayElements(env, outArr, NULL);
+    if (!out) return -1;
+
+    int written = lame_encode_flush(gfp, (unsigned char *)out, outCapacity);
+    (*env)->ReleaseByteArrayElements(env, outArr, out, written > 0 ? 0 : JNI_ABORT);
+    return (jint)written;
+}
+
+JNIEXPORT void JNICALL
+Java_com_qi_formatconverter_LameNative_close(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    lame_global_flags *gfp = (lame_global_flags *)(intptr_t)handle;
+    if (gfp) lame_close(gfp);
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/LameNative.java': r'''package com.qi.formatconverter;
+
+import java.io.IOException;
+
+/** Dynamic JNI bridge to the standalone libmp3lame.so shared library (LGPL-2.0+). */
+final class LameNative {
+    static final int MAX_MP3_BUFFER = 32 * 1024;
+    private static volatile boolean loaded;
+    private static volatile Throwable loadError;
+
+    static void ensureLoaded() throws IOException {
+        if (loaded) return;
+        synchronized (LameNative.class) {
+            if (loaded) return;
+            if (loadError != null) {
+                throw new IOException("MP3 原生编码库加载失败：" + loadError.getMessage(), loadError);
+            }
+            try {
+                System.loadLibrary("mp3lame");
+                System.loadLibrary("lame_jni");
+                loaded = true;
+            } catch (Throwable t) {
+                loadError = t;
+                throw new IOException("MP3 原生编码库加载失败：" + t.getMessage(), t);
+            }
+        }
+    }
+
+    static native long init(int sampleRate, int channels, int bitrateKbps, int quality);
+
+    static native int encodeFloat(
+            long handle, float[] left, float[] right, int frames, byte[] out, int outCapacity);
+
+    static native int flush(long handle, byte[] out, int outCapacity);
+
+    static native void close(long handle);
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/PureJavaMp3Encoder.java': r'''package com.qi.formatconverter;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
-/** A JNI-free streaming PCM-to-MP3 adapter around the Java LAME port. */
+/** Streaming PCM-to-MP3 adapter backed by standalone native libmp3lame.so. */
 final class PureJavaMp3Encoder implements AutoCloseable {
     private static final int MAX_FRAMES_PER_ENCODE = 8_192;
+    private static final int QUALITY_HIGH = 2;
     static final int PCM_16_BIT = 2;
     static final int PCM_8_BIT = 3;
     static final int PCM_FLOAT = 4;
@@ -18238,14 +18354,14 @@ final class PureJavaMp3Encoder implements AutoCloseable {
     static final int PCM_32_BIT = 22;
 
     private final OutputStream output;
-    private final Lame lame;
+    private long lameHandle;
     private final int inputChannels;
     private final int bytesPerSample;
     private final int pcmEncoding;
     private final int frameBytes;
     private final float[] leftWeights;
     private final float[] rightWeights;
-    private final byte[] mp3Buffer = new byte[Lame.LAME_MAXMP3BUFFER];
+    private final byte[] mp3Buffer = new byte[LameNative.MAX_MP3_BUFFER];
     private byte[] pcmBuffer = new byte[64 * 1024];
     private float[] left = new float[0];
     private float[] right = new float[0];
@@ -18279,22 +18395,12 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         this.leftWeights = downmix[0];
         this.rightWeights = downmix[1];
 
+        LameNative.ensureLoaded();
         int outputChannels = this.inputChannels == 1 ? 1 : 2;
-        lame = new Lame();
-        LameGlobalFlags flags = lame.getFlags();
-        flags.setInNumChannels(outputChannels);
-        flags.setInSampleRate(sampleRate);
-        flags.setMode(outputChannels == 1 ? MPEGMode.MONO : MPEGMode.JOINT_STEREO);
-        flags.setVBR(VbrMode.vbr_off);
-        flags.setBitRate(outputChannels == 1 ? 128 : 192);
-        flags.setQuality(Lame.QUALITY_HIGH);
-        lame.getId3().init(flags);
-        flags.setWriteId3tagAutomatic(false);
-        flags.setFindReplayGain(false);
-        int result = lame.initParams();
-        if (result < 0) {
-            lame.close();
-            throw new IOException("MP3 编码器初始化失败：" + result);
+        int bitrateKbps = outputChannels == 1 ? 128 : 192;
+        lameHandle = LameNative.init(sampleRate, outputChannels, bitrateKbps, QUALITY_HIGH);
+        if (lameHandle == 0) {
+            throw new IOException("MP3 编码器初始化失败");
         }
     }
 
@@ -18329,7 +18435,7 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         ensureOpen();
         // A partial interleaved frame cannot represent every channel and is intentionally ignored.
         pendingBytes = 0;
-        int encoded = lame.encodeFlush(mp3Buffer);
+        int encoded = LameNative.flush(lameHandle, mp3Buffer, mp3Buffer.length);
         if (encoded < 0) throw new IOException("MP3 编码收尾失败：" + encoded);
         if (encoded > 0) {
             output.write(mp3Buffer, 0, encoded);
@@ -18363,7 +18469,8 @@ final class PureJavaMp3Encoder implements AutoCloseable {
             right[frame] = (float) rightSum;
         }
 
-        int encoded = lame.encodeBuffer(left, right, frames, mp3Buffer);
+        int encoded = LameNative.encodeFloat(
+                lameHandle, left, right, frames, mp3Buffer, mp3Buffer.length);
         if (encoded < 0) throw new IOException("MP3 编码失败：" + encoded);
         if (encoded > 0) {
             output.write(mp3Buffer, 0, encoded);
@@ -18371,28 +18478,28 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         }
     }
 
-    private float readSample(int offset) throws IOException {
+    private float readSample(int offset) {
         switch (pcmEncoding) {
             case PCM_8_BIT:
-                return ((pcmBuffer[offset] & 0xFF) - 128) * 16_777_216f;
+                return ((pcmBuffer[offset] & 0xFF) - 128) * (1f / 128f);
             case PCM_FLOAT:
                 float sample = Float.intBitsToFloat(readLittleEndianInt(offset));
                 if (!Float.isFinite(sample)) return 0f;
-                return Math.max(-1f, Math.min(1f, sample)) * 2_147_483_647f;
+                return Math.max(-1f, Math.min(1f, sample));
             case PCM_24_BIT_PACKED: {
                 int value = (pcmBuffer[offset] & 0xFF)
                         | ((pcmBuffer[offset + 1] & 0xFF) << 8)
                         | ((pcmBuffer[offset + 2] & 0xFF) << 16);
                 if ((value & 0x00800000) != 0) value |= 0xFF000000;
-                return value * 256f;
+                return value * (1f / 8_388_608f);
             }
             case PCM_32_BIT:
-                return readLittleEndianInt(offset);
+                return readLittleEndianInt(offset) * (1f / 2_147_483_648f);
             case PCM_16_BIT:
             default:
                 int value = (pcmBuffer[offset] & 0xFF)
                         | (pcmBuffer[offset + 1] << 8);
-                return ((short) value) * 65_536f;
+                return ((short) value) * (1f / 32_768f);
         }
     }
 
@@ -18400,7 +18507,7 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         return (pcmBuffer[offset] & 0xFF)
                 | ((pcmBuffer[offset + 1] & 0xFF) << 8)
                 | ((pcmBuffer[offset + 2] & 0xFF) << 16)
-                | (pcmBuffer[offset + 3] << 24);
+                | ((pcmBuffer[offset + 3] & 0xFF) << 24);
     }
 
     private void ensurePcmCapacity(int required) {
@@ -18505,7 +18612,11 @@ final class PureJavaMp3Encoder implements AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true;
-        lame.close();
+        if (lameHandle != 0) {
+            long h = lameHandle;
+            lameHandle = 0;
+            LameNative.close(h);
+        }
     }
 }
 ''',
