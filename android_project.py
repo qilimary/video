@@ -1928,7 +1928,10 @@ public class DeviceIntegrationTest {
 ''',
     'app/src/main/AndroidManifest.xml': r'''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <queries><intent><action android:name="android.speech.RecognitionService" /></intent></queries>
+    <queries>
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
+        <intent><action android:name="android.media.action.IMAGE_CAPTURE" /></intent>
+    </queries>
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -1936,6 +1939,11 @@ public class DeviceIntegrationTest {
         android:label="格式转换器"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+        <provider
+            android:name=".IdCardPhotoProvider"
+            android:authorities="${applicationId}.idcardprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
@@ -5907,6 +5915,10 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.PopupMenu;
+import android.widget.PopupWindow;
+import android.provider.MediaStore;
+import android.view.HapticFeedbackConstants;
+import java.util.ArrayDeque;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -5950,6 +5962,11 @@ import pl.droidsonroids.gif.LibraryLoader;
 public class MainActivity extends Activity {
     private static final long MAX_TEXT_INPUT_BYTES = 64L * 1024 * 1024;
     private static final int REQUEST_PICK = 1001;
+    private static final int REQUEST_ID_CARD_PICK = 1023, REQUEST_ID_CARD_CAMERA = 1024;
+    private IdCardCopyDialog idCardDialog;
+    private volatile File activePdfSourceFile;
+    private volatile boolean activePdfPercentOnly;
+    private volatile int activePdfProgressFloor;
     private static final int REQUEST_MUSIC = 1004;
     private static final int REQUEST_SAVE = 1002;
     private static final int REQUEST_SAVE_FOLDER = 1003;
@@ -6480,6 +6497,17 @@ public class MainActivity extends Activity {
             }
         };menu.setBackground(ripple(roundRect(Color.TRANSPARENT,13),0x225757d9,13));
         menu.setContentDescription("剪辑记录");menu.setOnClickListener(v->{if(!busy)new EditDrawer().show();});
+        TextView otherFeaturesBtn = text("其他功能", 13, PRIMARY_TEXT, true);
+        otherFeaturesBtn.setGravity(Gravity.CENTER);
+        otherFeaturesBtn.setPadding(dp(11), 0, dp(11), 0);
+        GradientDrawable otherBg = roundRect(0xFFFFFFFF, 12);
+        otherBg.setStroke(dp(1), 0xFFE2E3E8);
+        otherFeaturesBtn.setBackground(ripple(otherBg, 0x225757D9, 12));
+        otherFeaturesBtn.setContentDescription("其他功能");
+        otherFeaturesBtn.setOnClickListener(v -> { if (!busy) showOtherFeaturesDropdown(v); });
+        LinearLayout.LayoutParams otherLp = new LinearLayout.LayoutParams(-2, dp(34));
+        otherLp.setMarginEnd(dp(4));
+        heading.addView(otherFeaturesBtn, otherLp);
         heading.addView(menu,dp(44),dp(44));root.addView(heading,matchWrap());
         // Keep the landing page compact: the title is enough.
 
@@ -7321,6 +7349,8 @@ public class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if(requestCode==REQUEST_ID_CARD_PICK){if(idCardDialog!=null)idCardDialog.onImagePicked(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
+        if(requestCode==REQUEST_ID_CARD_CAMERA){if(idCardDialog!=null)idCardDialog.onCameraCaptured(resultCode==RESULT_OK);return;}
         if(requestCode==REQUEST_PHOTO_SAVE){if(photos!=null)photos.destination(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
         if(requestCode==REQUEST_PHOTOS){if(photos!=null)photos.receive(resultCode==RESULT_OK?data:null);return;}
         if(requestCode==REQUEST_COLLAGE){if(collageEditor!=null&&resultCode==RESULT_OK&&data!=null){List<Uri> uris=new ArrayList<>();ClipData clips=data.getClipData();if(clips!=null){for(int i=0;i<clips.getItemCount();i++)uris.add(clips.getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());collageEditor.load(uris);}return;}
@@ -11928,7 +11958,23 @@ public class MainActivity extends Activity {
     private void optimizePdf(Uri uri,File file,int quality)throws Exception{
         int[] bounds=selectedBounds(0,0,false);
         int edge=runningSettings.resolutionPosition==0?1920:Math.max(bounds[0],bounds[1]);
-        new PdfOptimizer(edge,quality,this::checkCancelled).compress(this,uri,file,this::updateProgress);
+        File cached=activePdfSourceFile;
+        if(cached!=null&&cached.exists()){
+            new PdfOptimizer(edge,quality,this::checkCancelled).compressFile(
+                    this,cached,file,this::updatePdfAdaptiveProgress,activePdfPercentOnly);
+        }else{
+            new PdfOptimizer(edge,quality,this::checkCancelled).compress(this,uri,file,this::updateProgress,false);
+        }
+    }
+    private void updatePdfAdaptiveProgress(int localProgress, String ignored){
+        int mapped=progressMapStart+(int)(clamp(localProgress,0,1000)*(long)progressMapSpan/1000L);
+        if(mapped<activePdfProgressFloor)mapped=activePdfProgressFloor;
+        else activePdfProgressFloor=mapped;
+        int pct=clamp((int)Math.round(mapped/10.0),0,100);
+        int savedStart=progressMapStart,savedSpan=progressMapSpan;
+        progressMapStart=0;progressMapSpan=1000;
+        try{updateProgress(mapped,pct+"%");}
+        finally{progressMapStart=savedStart;progressMapSpan=savedSpan;}
     }
     private ConversionResult bounded(List<SelectedItem> items,int f,int quality,boolean touched,int fps,
                      int bitrate,int loops,int repeats,int reverse,byte[] artwork,boolean zip)throws Exception{
@@ -11970,7 +12016,42 @@ public class MainActivity extends Activity {
         int probeW=0,probeH=0;
         boolean document=f==11&&only.sourceFormat==SourceFormat.PDF;
         boolean scan=document&&items.get(0).pdfMeta!=null&&items.get(0).pdfMeta[3]==1;
+        File pdfLocalCache=null;
+        final int outerMapStart=progressMapStart,outerMapSpan=progressMapSpan;
+        final boolean pdfUnified=document&&limit>0&&items.size()==1;
         try{
+            if(pdfUnified){
+                activePdfProgressFloor=outerMapStart;
+                activePdfPercentOnly=true;
+                updatePdfAdaptiveProgress(10,"");
+                pdfLocalCache=File.createTempFile("pdf_src_",".pdf",getCacheDir());
+                try(OutputStream out=new BufferedOutputStream(new FileOutputStream(pdfLocalCache),65536)){
+                    copyUriToStream(only.uri,out);
+                }
+                activePdfSourceFile=pdfLocalCache;
+                int[] initBounds=selectedBounds(0,0,false);
+                int initEdge=runningSettings.resolutionPosition==0?1920:Math.max(initBounds[0],initBounds[1]);
+                progressMapStart=outerMapStart;
+                progressMapSpan=Math.max(1,outerMapSpan*14/100);
+                int[] calibrated=PdfOptimizer.calibrate(
+                        this,pdfLocalCache,only.size>0?only.size:pdfLocalCache.length(),limit,
+                        activeTier==4,scan,initEdge,quality,activeManualQuality,
+                        this::checkCancelled,(p,m)->updatePdfAdaptiveProgress(p,""));
+                if(calibrated!=null){
+                    int calEdge=calibrated[0],calQ=calibrated[1];
+                    int curW=runningSettings.resolutionPosition==7?runningSettings.customWidth:initBounds[0];
+                    int curH=runningSettings.resolutionPosition==7?runningSettings.customHeight:initBounds[1];
+                    int curEdge=Math.max(1,Math.max(curW,curH));
+                    double k=calEdge/(double)curEdge;
+                    runningSettings=new ConversionSettings(7,
+                            clamp((int)Math.round(curW*k),16,8192),
+                            clamp((int)Math.round(curH*k),16,8192),
+                            initial.edits,initial.gifLoopCount,false);
+                    if(!activeManualQuality){quality=calQ;touched=true;}
+                }
+                progressMapStart=outerMapStart+outerMapSpan*14/100;
+                progressMapSpan=Math.max(1,outerMapSpan*84/100);
+            }
             double duration=0;int audio=0;
             if(limit>0&&video){
                 VideoTimeline t=buildVideoTimeline(items);
@@ -11989,9 +12070,19 @@ public class MainActivity extends Activity {
             }
             long last=0;int upper=0,lower=0;
             int lowEdge=0,highEdge=0,lowQ=0,highQ=0;
-            for(int pass=0;pass<(limit<=0?1:video?3:customImage?8:5);pass++){
+            for(int pass=0;pass<(limit<=0?1:video?3:customImage?8:pdfUnified?3:5);pass++){
                 checkCancelled();
-                if(pass>0)updateProgress(0,"校准体积 · 第 "+(pass+1)+" 次");
+                if(pass>0){
+                    if(pdfUnified){
+                        int curFloor=Math.max(activePdfProgressFloor,outerMapStart+outerMapSpan*90/100);
+                        int remain=Math.max(1,(outerMapStart+outerMapSpan)-curFloor);
+                        progressMapStart=curFloor;
+                        progressMapSpan=Math.max(1,remain/2);
+                        updatePdfAdaptiveProgress(50,"");
+                    }else{
+                        updateProgress(0,"校准体积 · 第 "+(pass+1)+" 次");
+                    }
+                }
                 ConversionResult result=render(items,f,quality,touched,fps,bitrate,loops,repeats,reverse,artwork);
                 if(zip)result=zipPendingFiles(java.util.Collections.singletonList(new PendingBatchFile(result.file,result.mime,result.fileName)),
                         safeBaseName(result.fileName)+".zip");
@@ -12069,7 +12160,18 @@ public class MainActivity extends Activity {
             if(best==null&&document)throw new IOException("未能在保留页面内容的前提下压到 "+SizePlan.mb(limit)+"，请提高目标大小");
             if(best==null)throw new IOException("无法压到 "+SizePlan.mb(limit)+" 以内，请提高目标大小或降低分辨率");
             smallResult=best.file.length()<limit*.9&&!customImage;ConversionResult smaller=best;best=null;return smaller;
-        }finally{runningSettings=initial;if(best!=null)best.file.delete();}
+        }finally{
+            runningSettings=initial;
+            if(best!=null)best.file.delete();
+            if(pdfUnified){
+                activePdfSourceFile=null;
+                activePdfPercentOnly=false;
+                activePdfProgressFloor=0;
+                progressMapStart=outerMapStart;
+                progressMapSpan=outerMapSpan;
+            }
+            if(pdfLocalCache!=null&&pdfLocalCache.exists())pdfLocalCache.delete();
+        }
     }
     private int batchCount;
     private List<PendingBatchFile> renderAll(List<SelectedItem> items,int f,boolean split,boolean zip,int quality,
@@ -13123,41 +13225,93 @@ public class MainActivity extends Activity {
             ensureCacheCapacity(estimatedStaticOutputBytes(format, 1600, 1600));
             long pixelCap = memorySafePixelCap();
             String base = safeBaseName(item.name);
-            for (int i = 0; i < pageCount; i++) {
-                checkCancelled();
-                try (PdfRenderer.Page page = renderer.openPage(i)) {
-                    int pageWidth = page.getWidth();
-                    int pageHeight = page.getHeight();
-                    int[] target = pdfRenderTargetSize(
-                            pageWidth, pageHeight, resolutionPosition,
-                            customWidth, customHeight, pixelCap);
-                    Bitmap bitmap = Bitmap.createBitmap(
-                            target[0], target[1], Bitmap.Config.ARGB_8888);
-                    try {
-                        bitmap.eraseColor(0xFFFFFFFF);
-                        page.render(bitmap, null, null,
-                                PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
-                        checkCancelled();
-                        File output = cacheFile(spec.extension);
-                        try (OutputStream out = new BufferedOutputStream(
-                                new FileOutputStream(output), 256 * 1024)) {
-                            int effectiveQuality = resolvedImageQuality(
-                                    item, bitmap, format, quality, qualityWasTouched);
-                            encodeBitmap(bitmap, format, effectiveQuality, out);
+            ExecutorService encodePool = pageCount > 1 ? Executors.newFixedThreadPool(2) : null;
+            ArrayDeque<Future<PendingBatchFile>> pendingEncodes = new ArrayDeque<>();
+            int completed = 0;
+            try {
+                for (int i = 0; i < pageCount; i++) {
+                    checkCancelled();
+                    Bitmap bitmap;
+                    try (PdfRenderer.Page page = renderer.openPage(i)) {
+                        int pageWidth = page.getWidth();
+                        int pageHeight = page.getHeight();
+                        int[] target = pdfRenderTargetSize(
+                                pageWidth, pageHeight, resolutionPosition,
+                                customWidth, customHeight, pixelCap);
+                        bitmap = Bitmap.createBitmap(
+                                target[0], target[1], Bitmap.Config.ARGB_8888);
+                        try {
+                            bitmap.eraseColor(0xFFFFFFFF);
+                            page.render(bitmap, null, null,
+                                    PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                        } catch (Throwable err) {
+                            bitmap.recycle();
+                            throw err;
                         }
-                        if (output.length() == 0) {
-                            throw new IOException("渲染第 " + (i + 1) + " 页失败");
+                    }
+                    checkCancelled();
+                    final int pageIdx = i;
+                    final Bitmap rendered = bitmap;
+                    if (encodePool != null) {
+                        pendingEncodes.addLast(encodePool.submit(() -> {
+                            try {
+                                checkCancelled();
+                                File output = cacheFile(spec.extension);
+                                try (OutputStream out = new BufferedOutputStream(
+                                        new FileOutputStream(output), 256 * 1024)) {
+                                    int effectiveQuality = resolvedImageQuality(
+                                            item, rendered, format, quality, qualityWasTouched);
+                                    encodeBitmap(rendered, format, effectiveQuality, out);
+                                }
+                                if (output.length() == 0) {
+                                    throw new IOException("渲染第 " + (pageIdx + 1) + " 页失败");
+                                }
+                                String displayName = base + "_page_" + (pageIdx + 1) + spec.extension;
+                                return new PendingBatchFile(output, spec.mime, displayName);
+                            } finally {
+                                rendered.recycle();
+                            }
+                        }));
+                        // Keep at most 2 rendered bitmaps in flight to bound peak RAM
+                        if (pendingEncodes.size() >= 2) {
+                            outputs.add(pendingEncodes.removeFirst().get());
+                            completed++;
+                            updateProgress((int) (completed * 1000L / pageCount),
+                                    "正在渲染页面：" + completed + " / " + pageCount);
                         }
-                        String displayName = pageCount == 1
-                                ? base + "_converted" + spec.extension
-                                : base + "_page_" + (i + 1) + spec.extension;
-                        outputs.add(new PendingBatchFile(output, spec.mime, displayName));
-                    } finally {
-                        bitmap.recycle();
+                    } else {
+                        try {
+                            File output = cacheFile(spec.extension);
+                            try (OutputStream out = new BufferedOutputStream(
+                                    new FileOutputStream(output), 256 * 1024)) {
+                                int effectiveQuality = resolvedImageQuality(
+                                        item, rendered, format, quality, qualityWasTouched);
+                                encodeBitmap(rendered, format, effectiveQuality, out);
+                            }
+                            if (output.length() == 0) {
+                                throw new IOException("渲染第 " + (pageIdx + 1) + " 页失败");
+                            }
+                            String displayName = base + "_converted" + spec.extension;
+                            outputs.add(new PendingBatchFile(output, spec.mime, displayName));
+                            completed++;
+                            updateProgress(1000, "正在渲染页面：1 / 1");
+                        } finally {
+                            rendered.recycle();
+                        }
                     }
                 }
-                updateProgress((int) ((i + 1) * 1000L / pageCount),
-                        "正在渲染页面：" + (i + 1) + " / " + pageCount);
+                while (!pendingEncodes.isEmpty()) {
+                    checkCancelled();
+                    outputs.add(pendingEncodes.removeFirst().get());
+                    completed++;
+                    updateProgress((int) (completed * 1000L / pageCount),
+                            "正在渲染页面：" + completed + " / " + pageCount);
+                }
+            } catch (java.util.concurrent.ExecutionException execErr) {
+                if (execErr.getCause() instanceof Exception) throw (Exception) execErr.getCause();
+                throw new IOException(execErr.getCause());
+            } finally {
+                if (encodePool != null) encodePool.shutdownNow();
             }
         } catch (Throwable error) {
             deleteBatchFiles(outputs);
@@ -13230,12 +13384,12 @@ public class MainActivity extends Activity {
                 8L * 1024 * 1024, saturatingMultiply(2L * 1024 * 1024, items.size())));
         File output = cacheFile(".pdf");
         try (SimplePdfWriter pdf = new SimplePdfWriter(output)) {
-            for (int i = 0; i < items.size(); i++) {
+            int total = items.size();
+            if (total <= 1) {
+                SelectedItem item = items.get(0);
                 checkCancelled();
-                SelectedItem item = items.get(i);
-                updateProgress((int) (i * 800L / items.size()),
-                        "正在处理图片：" + (i + 1) + " / " + items.size());
-                int[] bounds = rasterExportBounds(item.uri,false);
+                updateProgress(200, "正在处理图片：1 / 1");
+                int[] bounds = rasterExportBounds(item.uri, false);
                 Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 80_000_000L);
                 checkCancelled();
                 if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
@@ -13246,20 +13400,75 @@ public class MainActivity extends Activity {
                         int effectiveQuality = resolvedImageQuality(
                                 item, flat, 0, quality, qualityWasTouched);
                         ByteArrayOutputStream bytes = new ByteArrayOutputStream(256 * 1024);
-                        updateProgress((int) ((i * 800L + 400) / items.size()),
-                                "正在压缩页面图片……");
+                        updateProgress(550, "正在压缩页面图片……");
                         boolean success = flat.compress(
                                 Bitmap.CompressFormat.JPEG, effectiveQuality, bytes);
                         if (!success || bytes.size() == 0) {
                             throw new IOException("页面图片编码失败：" + item.name);
                         }
-                        pdf.writePage(bytes.toByteArray(),
-                                flat.getWidth(), flat.getHeight());
+                        pdf.writePage(bytes.toByteArray(), flat.getWidth(), flat.getHeight());
                     } finally {
                         if (borrowed) flat.recycle();
                     }
                 } finally {
                     bitmap.recycle();
+                }
+            } else {
+                int workers = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
+                ExecutorService imgPool = Executors.newFixedThreadPool(workers);
+                ArrayDeque<Future<Object[]>> window = new ArrayDeque<>();
+                int written = 0;
+                try {
+                    for (int i = 0; i < total; i++) {
+                        checkCancelled();
+                        final SelectedItem item = items.get(i);
+                        window.addLast(imgPool.submit(() -> {
+                            checkCancelled();
+                            int[] bounds = rasterExportBounds(item.uri, false);
+                            Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 40_000_000L);
+                            checkCancelled();
+                            if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
+                            try {
+                                Bitmap flat = flatten(bitmap, 0xFFFFFFFF);
+                                boolean borrowed = flat != bitmap;
+                                try {
+                                    int effectiveQuality = resolvedImageQuality(
+                                            item, flat, 0, quality, qualityWasTouched);
+                                    ByteArrayOutputStream bytes = new ByteArrayOutputStream(256 * 1024);
+                                    boolean success = flat.compress(
+                                            Bitmap.CompressFormat.JPEG, effectiveQuality, bytes);
+                                    if (!success || bytes.size() == 0) {
+                                        throw new IOException("页面图片编码失败：" + item.name);
+                                    }
+                                    return new Object[]{bytes.toByteArray(), flat.getWidth(), flat.getHeight()};
+                                } finally {
+                                    if (borrowed) flat.recycle();
+                                }
+                            } finally {
+                                bitmap.recycle();
+                            }
+                        }));
+                        if (window.size() >= workers) {
+                            Object[] pageData = window.removeFirst().get();
+                            pdf.writePage((byte[]) pageData[0], (Integer) pageData[1], (Integer) pageData[2]);
+                            written++;
+                            updateProgress((int) (written * 850L / total),
+                                    "正在处理图片：" + written + " / " + total);
+                        }
+                    }
+                    while (!window.isEmpty()) {
+                        checkCancelled();
+                        Object[] pageData = window.removeFirst().get();
+                        pdf.writePage((byte[]) pageData[0], (Integer) pageData[1], (Integer) pageData[2]);
+                        written++;
+                        updateProgress((int) (written * 850L / total),
+                                "正在处理图片：" + written + " / " + total);
+                    }
+                } catch (java.util.concurrent.ExecutionException execErr) {
+                    if (execErr.getCause() instanceof Exception) throw (Exception) execErr.getCause();
+                    throw new IOException(execErr.getCause());
+                } finally {
+                    imgPool.shutdownNow();
                 }
             }
             checkCancelled();
@@ -13347,9 +13556,8 @@ public class MainActivity extends Activity {
             for (PendingBatchFile file : files) {
                 checkCancelled();
                 zip.putNextEntry(new ZipEntry(file.fileName));
-                try (InputStream in = new BufferedInputStream(
-                        new FileInputStream(file.file))) {
-                    byte[] buffer = new byte[64 * 1024];
+                try (InputStream in = new FileInputStream(file.file)) {
+                    byte[] buffer = new byte[128 * 1024];
                     int read;
                     while ((read = in.read(buffer)) != -1) {
                         checkCancelled();zip.write(buffer, 0, read);
@@ -15823,6 +16031,670 @@ public class MainActivity extends Activity {
     private static final class CancelledException extends Exception {
         private static final long serialVersionUID = 1L;
     }
+
+    // ==================== 其他功能（可扩展选项卡）与身份证复印件制作 ====================
+    private static final class OtherFeatureItem {
+        final String title;
+        final String subtitle;
+        final Runnable action;
+        OtherFeatureItem(String title, String subtitle, Runnable action) {
+            this.title = title;
+            this.subtitle = subtitle;
+            this.action = action;
+        }
+    }
+
+    private void showOtherFeaturesDropdown(View anchor) {
+        List<OtherFeatureItem> items = new ArrayList<>();
+        items.add(new OtherFeatureItem(
+                "身份证复印件制作",
+                "正反面排版 · 自动裁切 · 白底 A4 打印页",
+                () -> {
+                    if (idCardDialog != null) idCardDialog.dismiss();
+                    idCardDialog = new IdCardCopyDialog();
+                    idCardDialog.show();
+                }));
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(6), dp(6), dp(6), dp(6));
+        GradientDrawable bg = roundRect(0xFFFFFFFF, 14);
+        bg.setStroke(dp(1), 0xFFE2E3E8);
+        card.setBackground(bg);
+        card.setElevation(dp(8));
+
+        PopupWindow popup = new PopupWindow(
+                card,
+                dp(236),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                true);
+        popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        popup.setOutsideTouchable(true);
+        popup.setElevation(dp(8));
+
+        for (int i = 0; i < items.size(); i++) {
+            OtherFeatureItem item = items.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(ripple(roundRect(Color.TRANSPARENT, 10), 0x1A5757D9, 10));
+            TextView titleView = text(item.title, 15, PRIMARY_TEXT, true);
+            TextView subView = text(item.subtitle, 11, SECONDARY_TEXT, false);
+            subView.setPadding(0, dp(2), 0, 0);
+            row.addView(titleView, matchWrap());
+            row.addView(subView, matchWrap());
+            row.setOnClickListener(v -> {
+                popup.dismiss();
+                item.action.run();
+            });
+            card.addView(row, matchWrap());
+            if (i < items.size() - 1) {
+                View divider = new View(this);
+                divider.setBackgroundColor(0xFFECEEF3);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, dp(1));
+                dlp.setMargins(dp(10), dp(2), dp(10), dp(2));
+                card.addView(divider, dlp);
+            }
+        }
+
+        // Smooth downward expand animation
+        card.setPivotX(dp(190));
+        card.setPivotY(0f);
+        card.setScaleY(0.82f);
+        card.setAlpha(0f);
+        int xOff = anchor.getWidth() - dp(236);
+        popup.showAsDropDown(anchor, xOff, dp(6));
+        card.animate().scaleY(1f).alpha(1f).setDuration(150).start();
+    }
+
+    private final class IdCardCopyDialog {
+        private static final String HABIT_KEY = "ID_CARD_COPY";
+        private final int[] EXPORT_FORMATS = {0, 1, 11, 7, 8, 2, 29};
+        private final String[] EXPORT_LABELS = {
+                "JPG（默认）",
+                "PNG",
+                "PDF（A4 打印文档）",
+                "WebP（有损）",
+                "WebP（无损）",
+                "BMP",
+                "TIFF（无损）"
+        };
+
+        private final android.app.Dialog dialog;
+        private final ScrollView scrollView;
+        private final FrameLayout[] slotCards = new FrameLayout[2];
+        private final ImageView[] slotImages = new ImageView[2];
+        private final LinearLayout[] slotPlaceholders = new LinearLayout[2];
+        private final View[] slotCloseButtons = new View[2];
+        private final TextView[] slotBadges = new TextView[2];
+        private final ImageView previewImage;
+        private final TextView previewHint;
+        private final CheckBox autoCropBox;
+        private final Spinner exportFormatSpinner;
+        private final Button exportButton;
+
+        private final Uri[] slotUris = new Uri[2];
+        private final Bitmap[] rawBitmaps = new Bitmap[2];
+        private final Bitmap[] processedBitmaps = new Bitmap[2];
+        private Bitmap previewBitmap;
+        private int pendingSlot = -1;
+        private File pendingCameraFile;
+        private boolean autoCropEnabled = true;
+        private boolean exporting = false;
+        private int selectedExportIdx = 0;
+
+        IdCardCopyDialog() {
+            dialog = new android.app.Dialog(MainActivity.this, android.R.style.Theme_Material_Light_NoActionBar);
+            dialog.setOnDismissListener(d -> {
+                recycleAll();
+                if (idCardDialog == this) idCardDialog = null;
+            });
+
+            scrollView = new ScrollView(MainActivity.this);
+            scrollView.setFillViewport(true);
+            scrollView.setFitsSystemWindows(true);
+            scrollView.setBackgroundColor(0xFFF6F7FB);
+
+            LinearLayout root = new LinearLayout(MainActivity.this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setPadding(dp(16), dp(10), dp(16), dp(28));
+            scrollView.addView(root, new ScrollView.LayoutParams(-1, -2));
+
+            // Top bar
+            LinearLayout topBar = horizontalRow();
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            topBar.setPadding(0, 0, 0, dp(10));
+            TextView backBtn = text("←", 22, PRIMARY_TEXT, true);
+            backBtn.setGravity(Gravity.CENTER);
+            backBtn.setBackground(ripple(roundRect(Color.TRANSPARENT, 12), 0x225757D9, 12));
+            backBtn.setContentDescription("返回");
+            backBtn.setOnClickListener(v -> dialog.dismiss());
+            topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+            TextView title = text("身份证复印件制作", 21, PRIMARY_TEXT, true);
+            title.setPadding(dp(6), 0, 0, 0);
+            topBar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+            root.addView(topBar, matchWrap());
+
+            // Upload card panel
+            LinearLayout uploadPanel = new LinearLayout(MainActivity.this);
+            uploadPanel.setOrientation(LinearLayout.VERTICAL);
+            uploadPanel.setPadding(dp(14), dp(14), dp(14), dp(14));
+            uploadPanel.setBackground(roundRect(0xFFFFFFFF, 18));
+            uploadPanel.setClipChildren(false);
+            uploadPanel.setClipToPadding(false);
+
+            TextView guide = text("分别上传身份证正反面（顺序自定，长按拖动可互换位置）", 13, SECONDARY_TEXT, false);
+            guide.setPadding(0, 0, 0, dp(10));
+            uploadPanel.addView(guide, matchWrap());
+
+            for (int i = 0; i < 2; i++) {
+                FrameLayout slot = buildSlotView(i);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(164));
+                if (i == 0) lp.bottomMargin = dp(12);
+                uploadPanel.addView(slot, lp);
+            }
+
+            // Auto-crop toggle
+            autoCropBox = new CheckBox(MainActivity.this);
+            autoCropBox.setText("自动识别身份证边缘并裁切矫正");
+            autoCropBox.setTextSize(14);
+            autoCropBox.setTextColor(PRIMARY_TEXT);
+            autoCropBox.setChecked(true);
+            LinearLayout.LayoutParams cropLp = matchWrap();
+            cropLp.topMargin = dp(10);
+            uploadPanel.addView(autoCropBox, cropLp);
+            autoCropBox.setOnCheckedChangeListener((btn, checked) -> {
+                autoCropEnabled = checked;
+                reprocessAllSlots();
+            });
+
+            root.addView(uploadPanel, matchWrap());
+
+            // Live A4 white-background print preview panel
+            LinearLayout previewPanel = new LinearLayout(MainActivity.this);
+            previewPanel.setOrientation(LinearLayout.VERTICAL);
+            previewPanel.setPadding(dp(14), dp(14), dp(14), dp(14));
+            previewPanel.setBackground(roundRect(0xFFFFFFFF, 18));
+            LinearLayout.LayoutParams previewPanelLp = matchWrap();
+            previewPanelLp.topMargin = dp(12);
+
+            TextView previewLabel = text("A4 白底打印页预览", 15, PRIMARY_TEXT, true);
+            previewPanel.addView(previewLabel, matchWrap());
+
+            previewHint = text("上传正反面后将自动排版为标准 A4 白底复印件", 12, SECONDARY_TEXT, false);
+            previewHint.setPadding(0, dp(3), 0, dp(10));
+            previewPanel.addView(previewHint, matchWrap());
+
+            FrameLayout paperFrame = new FrameLayout(MainActivity.this);
+            GradientDrawable paperBorder = roundRect(0xFFFFFFFF, 10);
+            paperBorder.setStroke(dp(1), 0xFFE0E2EA);
+            paperFrame.setBackground(paperBorder);
+            paperFrame.setElevation(dp(2));
+            paperFrame.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+            previewImage = new ImageView(MainActivity.this);
+            previewImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            previewImage.setAdjustViewBounds(true);
+            paperFrame.addView(previewImage, new FrameLayout.LayoutParams(-1, dp(300)));
+            LinearLayout.LayoutParams paperLp = new LinearLayout.LayoutParams(dp(212), dp(300));
+            paperLp.gravity = Gravity.CENTER_HORIZONTAL;
+            previewPanel.addView(paperFrame, paperLp);
+
+            // Export format selector (integrated with FormatHabit learning)
+            TextView fmtLabel = text("导出格式", 14, PRIMARY_TEXT, true);
+            fmtLabel.setPadding(0, dp(14), 0, dp(6));
+            previewPanel.addView(fmtLabel, matchWrap());
+
+            exportFormatSpinner = createSpinner(EXPORT_LABELS);
+            int learned = FormatHabit.predict(
+                    getSharedPreferences("formatVotes", MODE_PRIVATE).getString(HABIT_KEY, ""));
+            selectedExportIdx = 0;
+            if (learned >= 0) {
+                for (int i = 0; i < EXPORT_FORMATS.length; i++) {
+                    if (EXPORT_FORMATS[i] == learned) {
+                        selectedExportIdx = i;
+                        break;
+                    }
+                }
+            }
+            exportFormatSpinner.setSelection(selectedExportIdx);
+            exportFormatSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                    selectedExportIdx = pos;
+                }
+                @Override public void onNothingSelected(AdapterView<?> parent) {}
+            });
+            previewPanel.addView(exportFormatSpinner, new LinearLayout.LayoutParams(-1, dp(44)));
+
+            exportButton = createButton("生成并导出复印件", true);
+            LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(-1, dp(48));
+            expLp.topMargin = dp(12);
+            previewPanel.addView(exportButton, expLp);
+            exportButton.setOnClickListener(v -> startExport());
+
+            root.addView(previewPanel, previewPanelLp);
+            dialog.setContentView(scrollView);
+            refreshPreview();
+        }
+
+        void show() {
+            dialog.show();
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT);
+            }
+        }
+
+        void dismiss() {
+            if (dialog.isShowing()) dialog.dismiss();
+        }
+
+        private FrameLayout buildSlotView(final int slotIndex) {
+            FrameLayout card = new FrameLayout(MainActivity.this);
+            GradientDrawable bg = roundRect(0xFFF7F8FC, 14);
+            bg.setStroke(dp(1), 0xFFDADCE5);
+            card.setBackground(bg);
+            card.setClipToOutline(false);
+            slotCards[slotIndex] = card;
+
+            ImageView img = new ImageView(MainActivity.this);
+            img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            img.setPadding(dp(8), dp(8), dp(8), dp(8));
+            img.setVisibility(View.GONE);
+            card.addView(img, new FrameLayout.LayoutParams(-1, -1));
+            slotImages[slotIndex] = img;
+
+            LinearLayout placeholder = new LinearLayout(MainActivity.this);
+            placeholder.setOrientation(LinearLayout.VERTICAL);
+            placeholder.setGravity(Gravity.CENTER);
+            TextView plus = text("+", 28, 0xFF5757D9, true);
+            plus.setGravity(Gravity.CENTER);
+            TextView label = text(slotIndex == 0 ? "上传身份证（上方）" : "上传身份证（下方）", 14, PRIMARY_TEXT, true);
+            label.setGravity(Gravity.CENTER);
+            TextView sub = text("点击拍摄或从相册选择", 12, SECONDARY_TEXT, false);
+            sub.setGravity(Gravity.CENTER);
+            sub.setPadding(0, dp(3), 0, 0);
+            placeholder.addView(plus, matchWrap());
+            placeholder.addView(label, matchWrap());
+            placeholder.addView(sub, matchWrap());
+            card.addView(placeholder, new FrameLayout.LayoutParams(-1, -1));
+            slotPlaceholders[slotIndex] = placeholder;
+
+            // Corner position badge
+            TextView badge = text(slotIndex == 0 ? "上方" : "下方", 11, 0xFFFFFFFF, true);
+            badge.setPadding(dp(8), dp(2), dp(8), dp(2));
+            badge.setBackground(roundRect(0x995757D9, 8));
+            badge.setVisibility(View.GONE);
+            FrameLayout.LayoutParams badgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+            badgeLp.setMargins(dp(10), dp(10), 0, 0);
+            card.addView(badge, badgeLp);
+            slotBadges[slotIndex] = badge;
+
+            // Gray circular '×' clear button at top-right corner
+            View closeBtn = new View(MainActivity.this) {
+                final Paint circlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                final Paint crossPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override protected void onDraw(Canvas canvas) {
+                    float cx = getWidth() * 0.5f, cy = getHeight() * 0.5f;
+                    float r = Math.min(cx, cy) - dp(1);
+                    circlePaint.setColor(0xCC7B808C);
+                    canvas.drawCircle(cx, cy, r, circlePaint);
+                    crossPaint.setColor(Color.WHITE);
+                    crossPaint.setStrokeWidth(dp(2));
+                    crossPaint.setStrokeCap(Paint.Cap.ROUND);
+                    float d = r * 0.38f;
+                    canvas.drawLine(cx - d, cy - d, cx + d, cy + d, crossPaint);
+                    canvas.drawLine(cx + d, cy - d, cx - d, cy + d, crossPaint);
+                }
+            };
+            closeBtn.setContentDescription("清除该面照片");
+            closeBtn.setVisibility(View.GONE);
+            FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(28), dp(28), Gravity.TOP | Gravity.END);
+            closeLp.setMargins(0, dp(8), dp(8), 0);
+            card.addView(closeBtn, closeLp);
+            closeBtn.setOnClickListener(v -> clearSlot(slotIndex));
+            slotCloseButtons[slotIndex] = closeBtn;
+
+            // Unified touch handler: short tap -> choose/retake/reupload; long press -> pull-out lift & drag-to-swap
+            attachSlotTouchHandler(card, slotIndex);
+            return card;
+        }
+
+        private void attachSlotTouchHandler(final FrameLayout card, final int slotIndex) {
+            final Handler handler = new Handler(Looper.getMainLooper());
+            final int touchSlop = ViewConfiguration.get(MainActivity.this).getScaledTouchSlop();
+            final long longPressDelay = ViewConfiguration.getLongPressTimeout();
+
+            card.setOnTouchListener(new View.OnTouchListener() {
+                float downRawX, downRawY;
+                boolean dragging = false;
+                boolean swapPreviewActive = false;
+                boolean movedBeyondSlop = false;
+
+                final Runnable longPressTrigger = () -> {
+                    if (slotUris[slotIndex] == null) return;
+                    dragging = true;
+                    scrollView.requestDisallowInterceptTouchEvent(true);
+                    card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                    card.bringToFront();
+                    GradientDrawable lifted = roundRect(0xFFFFFFFF, 14);
+                    lifted.setStroke(dp(2), 0xFF5757D9);
+                    card.setBackground(lifted);
+                    card.animate()
+                            .scaleX(1.06f)
+                            .scaleY(1.06f)
+                            .alpha(0.96f)
+                            .translationZ(dp(12))
+                            .setDuration(140)
+                            .start();
+                };
+
+                @Override
+                public boolean onTouch(View v, MotionEvent event) {
+                    int other = 1 - slotIndex;
+                    FrameLayout otherCard = slotCards[other];
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downRawX = event.getRawX();
+                            downRawY = event.getRawY();
+                            dragging = false;
+                            swapPreviewActive = false;
+                            movedBeyondSlop = false;
+                            if (slotUris[slotIndex] != null) {
+                                handler.postDelayed(longPressTrigger, longPressDelay);
+                            }
+                            return true;
+
+                        case MotionEvent.ACTION_MOVE: {
+                            float dx = event.getRawX() - downRawX;
+                            float dy = event.getRawY() - downRawY;
+                            if (!dragging) {
+                                if (Math.hypot(dx, dy) > touchSlop) {
+                                    movedBeyondSlop = true;
+                                    handler.removeCallbacks(longPressTrigger);
+                                }
+                                return false;
+                            }
+                            card.setTranslationX(dx * 0.25f);
+                            card.setTranslationY(dy);
+                            float threshold = card.getHeight() * 0.45f;
+                            boolean shouldSwap = (slotIndex == 0 && dy > threshold)
+                                    || (slotIndex == 1 && dy < -threshold);
+                            if (shouldSwap != swapPreviewActive) {
+                                swapPreviewActive = shouldSwap;
+                                float shift = shouldSwap ? (slotIndex == 0 ? -(card.getHeight() + dp(12)) : (card.getHeight() + dp(12))) : 0f;
+                                otherCard.animate().translationY(shift).setDuration(150).start();
+                            }
+                            return true;
+                        }
+
+                        case MotionEvent.ACTION_UP:
+                        case MotionEvent.ACTION_CANCEL: {
+                            handler.removeCallbacks(longPressTrigger);
+                            scrollView.requestDisallowInterceptTouchEvent(false);
+                            if (dragging) {
+                                boolean doSwap = swapPreviewActive && event.getActionMasked() == MotionEvent.ACTION_UP;
+                                dragging = false;
+                                swapPreviewActive = false;
+                                GradientDrawable normal = roundRect(0xFFF7F8FC, 14);
+                                normal.setStroke(dp(1), 0xFFDADCE5);
+                                card.setBackground(normal);
+                                card.animate()
+                                        .scaleX(1f).scaleY(1f).alpha(1f)
+                                        .translationX(0f).translationY(0f).translationZ(0f)
+                                        .setDuration(160).start();
+                                otherCard.animate().translationY(0f).setDuration(160).start();
+                                if (doSwap) {
+                                    swapSlots();
+                                }
+                                return true;
+                            }
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP && !movedBeyondSlop) {
+                                showSlotActionDialog(slotIndex, slotUris[slotIndex] != null);
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                    return false;
+                }
+            });
+        }
+
+        private void showSlotActionDialog(int slotIndex, boolean isReplace) {
+            String[] options = isReplace
+                    ? new String[]{"重新拍摄", "重新上传"}
+                    : new String[]{"拍摄", "从相册上传"};
+            new AlertDialog.Builder(MainActivity.this)
+                    .setTitle(isReplace ? "更换身份证图片" : (slotIndex == 0 ? "上传身份证（上方）" : "上传身份证（下方）"))
+                    .setItems(options, (d, which) -> {
+                        if (which == 0) launchCamera(slotIndex);
+                        else launchImagePicker(slotIndex);
+                    })
+                    .show();
+        }
+
+        private void launchCamera(int slotIndex) {
+            pendingSlot = slotIndex;
+            try {
+                File photoFile = IdCardPhotoProvider.createCaptureFile(MainActivity.this, slotIndex);
+                pendingCameraFile = photoFile;
+                Uri photoUri = IdCardPhotoProvider.uriFor(MainActivity.this, photoFile);
+                Intent intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
+                intent.putExtra(MediaStore.EXTRA_OUTPUT, photoUri);
+                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(intent, REQUEST_ID_CARD_CAMERA);
+            } catch (Exception e) {
+                pendingCameraFile = null;
+                toast("当前设备无法调用相机，请使用相册上传");
+                launchImagePicker(slotIndex);
+            }
+        }
+
+        private void launchImagePicker(int slotIndex) {
+            pendingSlot = slotIndex;
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("image/*");
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(intent, REQUEST_ID_CARD_PICK);
+            } catch (Exception e) {
+                toast("无法打开图片选择器");
+            }
+        }
+
+        void onImagePicked(Uri uri) {
+            if (uri == null || pendingSlot < 0 || pendingSlot > 1) return;
+            loadSlotImage(pendingSlot, uri);
+        }
+
+        void onCameraCaptured(boolean ok) {
+            if (!ok || pendingCameraFile == null || !pendingCameraFile.exists()
+                    || pendingCameraFile.length() == 0 || pendingSlot < 0 || pendingSlot > 1) {
+                if (pendingCameraFile != null && pendingCameraFile.exists()) pendingCameraFile.delete();
+                pendingCameraFile = null;
+                return;
+            }
+            Uri uri = Uri.fromFile(pendingCameraFile);
+            pendingCameraFile = null;
+            loadSlotImage(pendingSlot, uri);
+        }
+
+        private void loadSlotImage(final int slotIndex, final Uri uri) {
+            executor.submit(() -> {
+                try {
+                    Bitmap raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, uri, 2200);
+                    if (raw == null) throw new IOException("无法解码图片");
+                    Bitmap processed = IdCardProcessor.processCard(raw, autoCropEnabled);
+                    runOnUiThread(() -> {
+                        if (!dialog.isShowing()) {
+                            raw.recycle();
+                            if (processed != null && processed != raw) processed.recycle();
+                            return;
+                        }
+                        recycleSlot(slotIndex);
+                        slotUris[slotIndex] = uri;
+                        rawBitmaps[slotIndex] = raw;
+                        processedBitmaps[slotIndex] = processed;
+                        updateSlotUi(slotIndex);
+                        refreshPreview();
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> toast("读取图片失败：" + safeMessage(e)));
+                }
+            });
+        }
+
+        private void reprocessAllSlots() {
+            final Bitmap r0 = rawBitmaps[0];
+            final Bitmap r1 = rawBitmaps[1];
+            final boolean crop = autoCropEnabled;
+            if (r0 == null && r1 == null) return;
+            executor.submit(() -> {
+                Bitmap p0 = r0 != null ? IdCardProcessor.processCard(r0, crop) : null;
+                Bitmap p1 = r1 != null ? IdCardProcessor.processCard(r1, crop) : null;
+                runOnUiThread(() -> {
+                    if (!dialog.isShowing()) {
+                        if (p0 != null) p0.recycle();
+                        if (p1 != null) p1.recycle();
+                        return;
+                    }
+                    if (processedBitmaps[0] != null && processedBitmaps[0] != rawBitmaps[0]) processedBitmaps[0].recycle();
+                    if (processedBitmaps[1] != null && processedBitmaps[1] != rawBitmaps[1]) processedBitmaps[1].recycle();
+                    processedBitmaps[0] = p0;
+                    processedBitmaps[1] = p1;
+                    updateSlotUi(0);
+                    updateSlotUi(1);
+                    refreshPreview();
+                });
+            });
+        }
+
+        private void swapSlots() {
+            Uri tmpU = slotUris[0]; slotUris[0] = slotUris[1]; slotUris[1] = tmpU;
+            Bitmap tmpR = rawBitmaps[0]; rawBitmaps[0] = rawBitmaps[1]; rawBitmaps[1] = tmpR;
+            Bitmap tmpP = processedBitmaps[0]; processedBitmaps[0] = processedBitmaps[1]; processedBitmaps[1] = tmpP;
+            updateSlotUi(0);
+            updateSlotUi(1);
+            refreshPreview();
+            toast("已交换位置");
+        }
+
+        private void clearSlot(int slotIndex) {
+            recycleSlot(slotIndex);
+            slotUris[slotIndex] = null;
+            updateSlotUi(slotIndex);
+            refreshPreview();
+        }
+
+        private void updateSlotUi(int i) {
+            boolean has = processedBitmaps[i] != null;
+            slotImages[i].setImageBitmap(has ? processedBitmaps[i] : null);
+            slotImages[i].setVisibility(has ? View.VISIBLE : View.GONE);
+            slotPlaceholders[i].setVisibility(has ? View.GONE : View.VISIBLE);
+            slotCloseButtons[i].setVisibility(has ? View.VISIBLE : View.GONE);
+            slotBadges[i].setVisibility(has ? View.VISIBLE : View.GONE);
+        }
+
+        private void refreshPreview() {
+            Bitmap old = previewBitmap;
+            previewBitmap = IdCardProcessor.composeA4Page(processedBitmaps[0], processedBitmaps[1], true);
+            previewImage.setImageBitmap(previewBitmap);
+            if (old != null && !old.isRecycled()) old.recycle();
+            boolean ready = processedBitmaps[0] != null && processedBitmaps[1] != null;
+            boolean any = processedBitmaps[0] != null || processedBitmaps[1] != null;
+            exportButton.setEnabled(any && !exporting);
+            exportButton.setAlpha(any && !exporting ? 1f : 0.45f);
+            previewHint.setText(ready
+                    ? "已就绪：标准 A4 白底复印件（300 DPI 高清打印）"
+                    : any ? "已上传 1 面，建议继续上传另一面后再导出"
+                    : "上传正反面后将自动排版为标准 A4 白底复印件");
+        }
+
+        private void startExport() {
+            if (exporting) return;
+            if (processedBitmaps[0] == null && processedBitmaps[1] == null) {
+                toast("请先上传身份证照片");
+                return;
+            }
+            exporting = true;
+            exportButton.setEnabled(false);
+            exportButton.setText("正在生成……");
+            final int fmt = EXPORT_FORMATS[clamp(selectedExportIdx, 0, EXPORT_FORMATS.length - 1)];
+            final Bitmap top = processedBitmaps[0];
+            final Bitmap bot = processedBitmaps[1];
+
+            executor.submit(() -> {
+                Bitmap fullPage = null;
+                try {
+                    fullPage = IdCardProcessor.composeA4Page(top, bot, false);
+                    OutputSpec spec = outputSpec(fmt);
+                    File out = cacheFile(spec.extension);
+                    if (fmt == 11) {
+                        // A4 PDF export
+                        ByteArrayOutputStream jpeg = new ByteArrayOutputStream(512 * 1024);
+                        if (!fullPage.compress(Bitmap.CompressFormat.JPEG, 92, jpeg)) {
+                            throw new IOException("PDF 页面编码失败");
+                        }
+                        try (SimplePdfWriter pdf = new SimplePdfWriter(out)) {
+                            pdf.writePage(jpeg.toByteArray(), fullPage.getWidth(), fullPage.getHeight());
+                            pdf.finish();
+                        }
+                    } else {
+                        try (OutputStream os = new BufferedOutputStream(new FileOutputStream(out), 256 * 1024)) {
+                            encodeBitmap(fullPage, fmt, 94, os);
+                        }
+                    }
+                    if (out.length() == 0) throw new IOException("生成输出文件失败");
+                    final ConversionResult result = new ConversionResult(
+                            out, spec.mime, "身份证复印件" + spec.extension);
+                    runOnUiThread(() -> {
+                        exporting = false;
+                        exportButton.setText("生成并导出复印件");
+                        exportButton.setEnabled(true);
+                        pendingHabit = HABIT_KEY;
+                        pendingFormat = fmt;
+                        pendingOutput = result.file;
+                        pendingFileName = result.fileName;
+                        launchSavePicker(result);
+                    });
+                } catch (Throwable err) {
+                    runOnUiThread(() -> {
+                        exporting = false;
+                        exportButton.setText("生成并导出复印件");
+                        exportButton.setEnabled(true);
+                        toast("导出失败：" + safeMessage(err));
+                    });
+                } finally {
+                    if (fullPage != null && !fullPage.isRecycled()) fullPage.recycle();
+                }
+            });
+        }
+
+        private void recycleSlot(int i) {
+            if (processedBitmaps[i] != null && processedBitmaps[i] != rawBitmaps[i] && !processedBitmaps[i].isRecycled()) {
+                processedBitmaps[i].recycle();
+            }
+            if (rawBitmaps[i] != null && !rawBitmaps[i].isRecycled()) {
+                rawBitmaps[i].recycle();
+            }
+            processedBitmaps[i] = null;
+            rawBitmaps[i] = null;
+        }
+
+        private void recycleAll() {
+            recycleSlot(0);
+            recycleSlot(1);
+            if (previewBitmap != null && !previewBitmap.isRecycled()) {
+                previewBitmap.recycle();
+            }
+            previewBitmap = null;
+        }
+    }
+
 }
 ''',
     'app/src/main/java/com/qi/formatconverter/Mp4Encoder.java': r'''package com.qi.formatconverter;
@@ -24744,9 +25616,11 @@ import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject;
 import com.tom_roush.pdfbox.pdmodel.graphics.image.*;
 import java.io.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 /** Recompress embedded photos without rendering pages or discarding selectable text. */
 final class PdfOptimizer {
+    private static final int BATCH_PAGES = 24;
     private final IdentityHashMap<COSBase,PDImageXObject> done=new IdentityHashMap<>();
     private final Set<COSBase> visited=Collections.newSetFromMap(new IdentityHashMap<>());
     private final int longEdge,quality;
@@ -24754,10 +25628,13 @@ final class PdfOptimizer {
     PdfOptimizer(int edge,int quality,AudioPipeline.Check check){
         longEdge=edge;this.quality=quality;this.check=check;
     }
+    private static int workerCount(){
+        return Math.max(2,Math.min(4,Runtime.getRuntime().availableProcessors()-1));
+    }
     static int[] describe(Context c,Uri uri)throws IOException{
         PDFBoxResourceLoader.init(c.getApplicationContext());
         try(InputStream in=c.getContentResolver().openInputStream(uri);
-            PDDocument doc=PDDocument.load(in,MemoryUsageSetting.setupMixed(8L<<20).setTempDir(c.getCacheDir()))){
+            PDDocument doc=PDDocument.load(new BufferedInputStream(in,65536),MemoryUsageSetting.setupMixed(16L<<20).setTempDir(c.getCacheDir()))){
             if(doc.getNumberOfPages()==0)throw new IOException("PDF 没有页面");
             com.tom_roush.pdfbox.pdmodel.common.PDRectangle box=doc.getPage(0).getCropBox();
             int n=doc.getNumberOfPages(),w=0,h=0,scans=0,photos=0;long faxBytes=0,photoBytes=0;
@@ -24782,24 +25659,224 @@ final class PdfOptimizer {
                     (int)Math.round(1000.0*photoBytes/Math.max(1,faxBytes+photoBytes))};
         }
     }
-    void compress(Context c,Uri source,File out,AudioPipeline.Progress progress)throws Exception{
+
+    /** Fast in-memory calibration on sampled pages so adaptive compression converges in one full pass. */
+    static int[] calibrate(Context c,File sourceFile,long sourceBytes,long limit,boolean customTier,
+                           boolean scan,int initEdge,int initQuality,boolean manualQuality,
+                           AudioPipeline.Check check,AudioPipeline.Progress progress)throws Exception{
         PDFBoxResourceLoader.init(c.getApplicationContext());
-        MemoryUsageSetting memory=MemoryUsageSetting.setupMixed(12L<<20).setTempDir(c.getCacheDir());
+        MemoryUsageSetting memory=MemoryUsageSetting.setupMixed(24L<<20).setTempDir(c.getCacheDir());
+        try(PDDocument doc=PDDocument.load(sourceFile,memory)){
+            if(doc.isEncrypted()||!doc.getCurrentAccessPermission().canModify())return null;
+            int pages=doc.getNumberOfPages();
+            if(pages<=12)return null;
+            int sampleCount=Math.min(10,pages);
+            Set<Integer> samplePageSet=new HashSet<>();
+            for(int i=0;i<sampleCount;i++)samplePageSet.add((int)((long)i*(pages-1)/(sampleCount-1)));
+
+            Set<COSBase> seenAll=Collections.newSetFromMap(new IdentityHashMap<>());
+            Set<COSBase> seenSample=Collections.newSetFromMap(new IdentityHashMap<>());
+            long totalImageBytes=0;
+            List<SampleImage> samples=new ArrayList<>();
+
+            for(int p=0;p<pages;p++){
+                check.check();
+                boolean take=samplePageSet.contains(p);
+                PDResources res=doc.getPage(p).getResources();
+                if(res==null)continue;
+                for(COSName k:res.getXObjectNames()){
+                    PDXObject obj;
+                    try{obj=res.getXObject(k);}catch(IOException|RuntimeException skip){continue;}
+                    if(!(obj instanceof PDImageXObject))continue;
+                    PDImageXObject im=(PDImageXObject)obj;
+                    COSStream st=im.getCOSObject();
+                    long len=Math.max(0,st.getLength());
+                    if(seenAll.add(st))totalImageBytes+=len;
+                    if(take&&seenSample.add(st)){
+                        SampleImage s=extractSample(im,st);
+                        if(s!=null)samples.add(s);
+                    }
+                }
+            }
+            if(samples.isEmpty()||totalImageBytes<=0)return null;
+            long sampleOrigBytes=0;
+            for(SampleImage s:samples)sampleOrigBytes+=s.origLen;
+            if(sampleOrigBytes<=0)return null;
+            long nonImageBytes=Math.max(4096L,sourceBytes-totalImageBytes);
+
+            int edge=initEdge,q=initQuality;
+            int lowEdge=0,highEdge=0,lowQ=0,highQ=0;
+            int bestEdge=edge,bestQ=q;
+            long bestPred=-1;
+            ExecutorService pool=samples.size()>1?Executors.newFixedThreadPool(workerCount()):null;
+            try{
+                for(int iter=0;iter<4;iter++){
+                    check.check();
+                    if(progress!=null)progress.update((iter+1)*240,"");
+                    final int curEdge=edge,curQ=q;
+                    long sampleOut=0;
+                    if(pool!=null){
+                        List<Future<Long>> futures=new ArrayList<>(samples.size());
+                        for(SampleImage s:samples){
+                            futures.add(pool.submit(()->s.estimateCompressedLength(curEdge,curQ)));
+                        }
+                        for(Future<Long> f:futures){
+                            check.check();
+                            sampleOut+=f.get();
+                        }
+                    }else{
+                        for(SampleImage s:samples)sampleOut+=s.estimateCompressedLength(curEdge,curQ);
+                    }
+                    long predicted=nonImageBytes+Math.round(totalImageBytes*(sampleOut/(double)sampleOrigBytes));
+                    long maxAllowed=customTier?limit:SizePlan.ceiling(limit);
+                    boolean over=predicted>maxAllowed;
+                    if(!over&&predicted>bestPred){bestPred=predicted;bestEdge=edge;bestQ=q;}
+                    if((customTier&&predicted<=limit&&predicted>=limit*.92)||(!customTier&&SizePlan.near(predicted,limit))){
+                        return new int[]{edge,q};
+                    }
+                    double ratio=limit*.95/Math.max(1L,predicted);
+                    if(!scan){
+                        if(over){highEdge=edge;highQ=q;}else{lowEdge=edge;lowQ=q;}
+                        if(highEdge>0&&lowEdge>0){
+                            edge=Math.max(16,Math.min(8192,(lowEdge+highEdge)/2));
+                            if(!manualQuality)q=(lowQ+highQ+1)/2;
+                            continue;
+                        }
+                    }
+                    if(!scan&&!manualQuality&&(over&&q>45||!over&&q<97)){
+                        int step=(int)Math.round(Math.max(2,Math.min(28,Math.abs(Math.log(ratio))*23)));
+                        q=Math.max(15,Math.min(97,q+(over?-step:step)));
+                        ratio=Math.pow(ratio,.65);
+                    }
+                    double scale=scan?Math.max(.05,Math.min(2.0,ratio)):Math.sqrt(Math.max(.04,Math.min(4.0,ratio)));
+                    int nextEdge=Math.max(16,Math.min(8192,(int)Math.round(edge*scale)));
+                    if(nextEdge==edge&&q==curQ)break;
+                    edge=nextEdge;
+                }
+            }finally{
+                if(pool!=null)pool.shutdownNow();
+            }
+            return bestPred>0?new int[]{bestEdge,bestQ}:new int[]{edge,q};
+        }
+    }
+
+    private static SampleImage extractSample(PDImageXObject im,COSStream stream)throws IOException{
+        int w=im.getWidth(),h=im.getHeight();
+        long len=stream.getLength();
+        if(w<1||h<1||len<2||len>16000000)return null;
+        if(im.getBitsPerComponent()==1){
+            if(!COSName.CCITTFAX_DECODE.equals(stream.getDictionaryObject(COSName.FILTER)))return null;
+            COSBase options=stream.getDictionaryObject(COSName.DECODE_PARMS);
+            if(!(options instanceof COSDictionary))return null;
+            COSDictionary params=(COSDictionary)options;
+            if(params.getInt(COSName.K,0)>=0||params.getInt(COSName.COLUMNS,1728)!=w||
+                    params.getBoolean(COSName.getPDFName("EncodedByteAlign"),false))return null;
+            byte[] data=new byte[(int)len];
+            try(DataInputStream in=new DataInputStream(stream.createRawInputStream())){in.readFully(data);}
+            return new SampleImage(true,data,w,h,(int)len);
+        }
+        if(len<4096||im.isStencil()||im.getBitsPerComponent()!=8||
+                stream.containsKey(COSName.MASK)||stream.containsKey(COSName.SMASK)||stream.containsKey(COSName.DECODE)||
+                stream.containsKey(COSName.OC)||stream.containsKey(COSName.STRUCT_PARENT))return null;
+        if(!isSupportedColorSpace(stream))return null;
+        if(COSName.DCT_DECODE.equals(stream.getDictionaryObject(COSName.FILTER))){
+            byte[] data=new byte[(int)len];
+            try(DataInputStream in=new DataInputStream(stream.createRawInputStream())){in.readFully(data);}
+            return new SampleImage(false,data,w,h,(int)len);
+        }
+        return null;
+    }
+
+    private static final class SampleImage {
+        final boolean fax;
+        final byte[] raw;
+        final int w,h,origLen;
+        SampleImage(boolean fax,byte[] raw,int w,int h,int origLen){
+            this.fax=fax;this.raw=raw;this.w=w;this.h=h;this.origLen=origLen;
+        }
+        long estimateCompressedLength(int longEdge,int quality){
+            if(fax){
+                int edge=Math.max(w,h);
+                if(edge<=longEdge)return origLen;
+                int tw=Math.max(1,(int)Math.round(w*(double)longEdge/edge));
+                int th=Math.max(1,(int)Math.round(h*(double)longEdge/edge));
+                byte[] enc=FaxScan.resize(raw,w,h,tw,th);
+                return enc==null||enc.length>=origLen?origLen:enc.length;
+            }
+            byte[] enc=recompressJpegBytes(raw,w,h,longEdge,quality,origLen);
+            return enc==null?origLen:enc.length;
+        }
+    }
+
+    void compress(Context c,Uri source,File out,AudioPipeline.Progress progress)throws Exception{
+        compress(c,source,out,progress,false);
+    }
+    void compress(Context c,Uri source,File out,AudioPipeline.Progress progress,boolean percentOnly)throws Exception{
+        PDFBoxResourceLoader.init(c.getApplicationContext());
+        MemoryUsageSetting memory=MemoryUsageSetting.setupMixed(24L<<20).setTempDir(c.getCacheDir());
         try(InputStream input=c.getContentResolver().openInputStream(source)){
             if(input==null)throw new IOException("无法读取 PDF");
-            try(PDDocument doc=PDDocument.load(new BufferedInputStream(input),memory)){
-                if(doc.isEncrypted()||!doc.getCurrentAccessPermission().canModify())throw new IOException("无法修改受保护的 PDF");
-                int pages=doc.getNumberOfPages(),i=0;
-                if(pages<1)throw new IOException("PDF 没有页面");
-                for(PDPage page:doc.getPages()){
-                    check.check();visit(doc,page.getResources(),0);
-                    progress.update((int)(920L*++i/pages),"压缩 PDF · "+i+" / "+pages);
-                }
-                check.check();doc.save(out);
+            try(PDDocument doc=PDDocument.load(new BufferedInputStream(input,65536),memory)){
+                compressDocument(doc,out,progress,percentOnly);
             }
         }
     }
-    private void visit(PDDocument doc,PDResources resources,int depth)throws Exception{
+    void compressFile(Context c,File sourceFile,File out,AudioPipeline.Progress progress,boolean percentOnly)throws Exception{
+        PDFBoxResourceLoader.init(c.getApplicationContext());
+        MemoryUsageSetting memory=MemoryUsageSetting.setupMixed(24L<<20).setTempDir(c.getCacheDir());
+        try(PDDocument doc=PDDocument.load(sourceFile,memory)){
+            compressDocument(doc,out,progress,percentOnly);
+        }
+    }
+
+    private void compressDocument(PDDocument doc,File out,AudioPipeline.Progress progress,boolean percentOnly)throws Exception{
+        if(doc.isEncrypted()||!doc.getCurrentAccessPermission().canModify())throw new IOException("无法修改受保护的 PDF");
+        int pages=doc.getNumberOfPages();
+        if(pages<1)throw new IOException("PDF 没有页面");
+        int workers=pages>1?workerCount():1;
+        ExecutorService pool=workers>1?Executors.newFixedThreadPool(workers):null;
+        try{
+            int processed=0;
+            while(processed<pages){
+                check.check();
+                int batchEnd=Math.min(pages,processed+BATCH_PAGES);
+                List<ImageJob> jobs=new ArrayList<>();
+                Map<COSBase,ImageJob> batchMap=new IdentityHashMap<>();
+                for(int p=processed;p<batchEnd;p++){
+                    check.check();
+                    collect(doc.getPage(p).getResources(),0,jobs,batchMap);
+                }
+                if(!jobs.isEmpty()){
+                    if(pool!=null&&jobs.size()>1){
+                        List<Future<JobResult>> futures=new ArrayList<>(jobs.size());
+                        for(ImageJob job:jobs){
+                            futures.add(pool.submit(job::execute));
+                        }
+                        for(int j=0;j<jobs.size();j++){
+                            check.check();
+                            JobResult res=futures.get(j).get();
+                            applyResult(doc,jobs.get(j),res);
+                        }
+                    }else{
+                        for(ImageJob job:jobs){
+                            check.check();
+                            applyResult(doc,job,job.execute());
+                        }
+                    }
+                }
+                processed=batchEnd;
+                int pVal=(int)(920L*processed/pages);
+                progress.update(pVal,percentOnly?"":"压缩 PDF · "+processed+" / "+pages);
+            }
+            check.check();
+            doc.save(out);
+            progress.update(1000,percentOnly?"":"压缩 PDF · "+pages+" / "+pages);
+        }finally{
+            if(pool!=null)pool.shutdownNow();
+        }
+    }
+
+    private void collect(PDResources resources,int depth,List<ImageJob> jobs,Map<COSBase,ImageJob> batchMap)throws Exception{
         if(resources==null||depth>32||!visited.add(resources.getCOSObject()))return;
         List<COSName> keys=new ArrayList<>();
         for(COSName k:resources.getXObjectNames())keys.add(k);
@@ -24807,72 +25884,185 @@ final class PdfOptimizer {
             check.check();
             PDXObject obj;
             try{obj=resources.getXObject(key);}catch(IOException|RuntimeException unsupported){continue;}
-            if(obj instanceof PDFormXObject){visit(doc,((PDFormXObject)obj).getResources(),depth+1);continue;}
+            if(obj instanceof PDFormXObject){collect(((PDFormXObject)obj).getResources(),depth+1,jobs,batchMap);continue;}
             if(!(obj instanceof PDImageXObject))continue;
             PDImageXObject photo=(PDImageXObject)obj;
             COSStream stream=photo.getCOSObject();
-            if(!done.containsKey(stream)){
-                PDImageXObject next=null;
-                if(photo.getBitsPerComponent()==1)compressFax(stream,photo);
-                else try{next=smaller(doc,photo,stream);}catch(IOException|RuntimeException unsupported){/* retain original */}
-                done.put(stream,next);
+            if(done.containsKey(stream)){
+                PDImageXObject cached=done.get(stream);
+                if(cached!=null)resources.put(key,cached);
+                continue;
             }
-            if(done.get(stream)!=null)resources.put(key,done.get(stream));
+            ImageJob existing=batchMap.get(stream);
+            if(existing!=null){
+                existing.refs.add(new ResourceRef(resources,key));
+                continue;
+            }
+            ImageJob job=prepareJob(photo,stream,resources,key);
+            if(job!=null){
+                jobs.add(job);
+                batchMap.put(stream,job);
+            }else{
+                done.put(stream,null);
+            }
         }
     }
-    // Preserve the image mask, its colour, transform and page text. Only the
-    // fax data and its pixel dimensions change. Never reuse a shared parameter
-    // dictionary for an image with a different number of columns.
-    private void compressFax(COSStream stream,PDImageXObject photo)throws IOException{
-        if(!COSName.CCITTFAX_DECODE.equals(stream.getDictionaryObject(COSName.FILTER)))return;
-        COSBase options=stream.getDictionaryObject(COSName.DECODE_PARMS);
-        if(!(options instanceof COSDictionary))return;
-        COSDictionary params=(COSDictionary)options;
-        int w=photo.getWidth(),h=photo.getHeight(),edge=Math.max(w,h);
-        if(edge<=longEdge||w<1||h<1||stream.getLength()>16000000||
-                params.getInt(COSName.K,0)>=0||params.getInt(COSName.COLUMNS,1728)!=w||
-                params.getBoolean(COSName.getPDFName("EncodedByteAlign"),false))return;
-        int tw=Math.max(1,(int)Math.round(w*(double)longEdge/edge));
-        int th=Math.max(1,(int)Math.round(h*(double)longEdge/edge));
-        byte[] data=new byte[(int)stream.getLength()];
-        try(DataInputStream in=new DataInputStream(stream.createRawInputStream())){in.readFully(data);}
-        byte[] encoded=FaxScan.resize(data,w,h,tw,th);
-        if(encoded==null||encoded.length>=data.length)return;
-        COSDictionary next=new COSDictionary(params);
-        next.setInt(COSName.COLUMNS,tw);next.setInt(COSName.ROWS,th);
-        try(OutputStream out=stream.createRawOutputStream()){out.write(encoded);}
-        stream.setItem(COSName.DECODE_PARMS,next);
-        stream.setInt(COSName.WIDTH,tw);stream.setInt(COSName.HEIGHT,th);
+
+    private ImageJob prepareJob(PDImageXObject photo,COSStream stream,PDResources resources,COSName key){
+        try{
+            if(photo.getBitsPerComponent()==1){
+                if(!COSName.CCITTFAX_DECODE.equals(stream.getDictionaryObject(COSName.FILTER)))return null;
+                COSBase options=stream.getDictionaryObject(COSName.DECODE_PARMS);
+                if(!(options instanceof COSDictionary))return null;
+                COSDictionary params=(COSDictionary)options;
+                int w=photo.getWidth(),h=photo.getHeight(),edge=Math.max(w,h);
+                if(edge<=longEdge||w<1||h<1||stream.getLength()>16000000||
+                        params.getInt(COSName.K,0)>=0||params.getInt(COSName.COLUMNS,1728)!=w||
+                        params.getBoolean(COSName.getPDFName("EncodedByteAlign"),false))return null;
+                int tw=Math.max(1,(int)Math.round(w*(double)longEdge/edge));
+                int th=Math.max(1,(int)Math.round(h*(double)longEdge/edge));
+                byte[] data=new byte[(int)stream.getLength()];
+                try(DataInputStream in=new DataInputStream(stream.createRawInputStream())){in.readFully(data);}
+                ImageJob job=ImageJob.fax(stream,params,data,w,h,tw,th);
+                job.refs.add(new ResourceRef(resources,key));
+                return job;
+            }
+            int w=photo.getWidth(),h=photo.getHeight();
+            long origLen=stream.getLength();
+            if(w<=0||h<=0||origLen<4096||photo.isStencil()||photo.getBitsPerComponent()!=8||
+                    stream.containsKey(COSName.MASK)||stream.containsKey(COSName.SMASK)||stream.containsKey(COSName.DECODE)||
+                    stream.containsKey(COSName.OC)||stream.containsKey(COSName.STRUCT_PARENT))return null;
+            if(!isSupportedColorSpace(stream))return null;
+            if(COSName.DCT_DECODE.equals(stream.getDictionaryObject(COSName.FILTER))){
+                if(origLen>32000000)return null;
+                byte[] raw=new byte[(int)origLen];
+                try(DataInputStream in=new DataInputStream(stream.createRawInputStream())){in.readFully(raw);}
+                ImageJob job=ImageJob.jpeg(stream,raw,w,h,(int)origLen,longEdge,quality);
+                job.refs.add(new ResourceRef(resources,key));
+                return job;
+            }
+            long safe=Math.min(12_000_000L,Runtime.getRuntime().maxMemory()/32);
+            if((long)w*h<=safe){
+                Bitmap bmp=photo.getImage();
+                if(bmp==null)return null;
+                ImageJob job=ImageJob.bitmap(stream,bmp,(int)origLen,longEdge,quality);
+                job.refs.add(new ResourceRef(resources,key));
+                return job;
+            }
+        }catch(IOException|RuntimeException unsupported){
+            /* retain original */
+        }
+        return null;
     }
-    private PDImageXObject smaller(PDDocument doc,PDImageXObject image,COSStream stream)throws IOException{
-        int w=image.getWidth(),h=image.getHeight();
-        if(w<=0||h<=0||stream.getLength()<4096||image.isStencil()||image.getBitsPerComponent()!=8||
-                stream.containsKey(COSName.MASK)||stream.containsKey(COSName.SMASK)||stream.containsKey(COSName.DECODE)||
-                stream.containsKey(COSName.OC)||stream.containsKey(COSName.STRUCT_PARENT))return null;
+
+    private void applyResult(PDDocument doc,ImageJob job,JobResult res)throws IOException{
+        if(res==null||res.bytes==null){
+            done.put(job.stream,null);
+            return;
+        }
+        if(job.isFax){
+            COSDictionary next=new COSDictionary(job.faxParams);
+            next.setInt(COSName.COLUMNS,job.tw);next.setInt(COSName.ROWS,job.th);
+            try(OutputStream out=job.stream.createRawOutputStream()){out.write(res.bytes);}
+            job.stream.setItem(COSName.DECODE_PARMS,next);
+            job.stream.setInt(COSName.WIDTH,job.tw);job.stream.setInt(COSName.HEIGHT,job.th);
+            done.put(job.stream,null);
+        }else{
+            PDImageXObject replacement=JPEGFactory.createFromByteArray(doc,res.bytes);
+            done.put(job.stream,replacement);
+            for(ResourceRef ref:job.refs)ref.resources.put(ref.key,replacement);
+        }
+    }
+
+    private static boolean isSupportedColorSpace(COSStream stream){
         COSBase color=stream.getDictionaryObject(COSName.COLORSPACE);
         boolean rgbProfile=color instanceof COSArray&&((COSArray)color).size()>1&&
                 COSName.ICCBASED.equals(((COSArray)color).getObject(0))&&((COSArray)color).getObject(1) instanceof COSDictionary&&
                 ((COSDictionary)((COSArray)color).getObject(1)).getInt(COSName.N)==3;
-        if(!rgbProfile&&!COSName.DEVICERGB.equals(color)&&!COSName.DEVICEGRAY.equals(color))return null;
+        return rgbProfile||COSName.DEVICERGB.equals(color)||COSName.DEVICEGRAY.equals(color);
+    }
+
+    private static byte[] recompressJpegBytes(byte[] raw,int w,int h,int longEdge,int quality,int origLen){
         int edge=Math.max(w,h),sample=1;
         long safe=Math.min(12_000_000L,Runtime.getRuntime().maxMemory()/32);
         while(edge/(2*sample)>=longEdge||(long)(w/sample)*(h/sample)>safe)sample*=2;
         Bitmap original=null,scaled=null;
         try{
-            if(COSName.DCT_DECODE.equals(stream.getDictionaryObject(COSName.FILTER))){
-                BitmapFactory.Options opts=new BitmapFactory.Options();opts.inSampleSize=sample;
-                try(InputStream in=stream.createRawInputStream()){original=BitmapFactory.decodeStream(in,null,opts);}
-            }else if((long)w*h<=safe)original=image.getImage();
+            BitmapFactory.Options opts=new BitmapFactory.Options();
+            opts.inSampleSize=sample;
+            original=BitmapFactory.decodeByteArray(raw,0,raw.length,opts);
             if(original==null)return null;
             double scale=Math.min(1,longEdge/(double)Math.max(original.getWidth(),original.getHeight()));
             scaled=scale==1?original:Bitmap.createScaledBitmap(original,Math.max(1,(int)Math.round(original.getWidth()*scale)),
                     Math.max(1,(int)Math.round(original.getHeight()*scale)),true);
-            ByteArrayOutputStream out=new ByteArrayOutputStream();
-            if(!scaled.compress(Bitmap.CompressFormat.JPEG,quality,out)||out.size()+128>=stream.getLength())return null;
-            return JPEGFactory.createFromByteArray(doc,out.toByteArray());
+            ByteArrayOutputStream out=new ByteArrayOutputStream(Math.min(origLen,256*1024));
+            if(!scaled.compress(Bitmap.CompressFormat.JPEG,quality,out)||out.size()+128>=origLen)return null;
+            return out.toByteArray();
+        }catch(RuntimeException ignored){
+            return null;
         }finally{
             if(scaled!=null&&scaled!=original)scaled.recycle();
             if(original!=null)original.recycle();
+        }
+    }
+
+    private static final class ResourceRef {
+        final PDResources resources;
+        final COSName key;
+        ResourceRef(PDResources r,COSName k){resources=r;key=k;}
+    }
+
+    private static final class JobResult {
+        final byte[] bytes;
+        JobResult(byte[] b){bytes=b;}
+    }
+
+    private static final class ImageJob {
+        final boolean isFax;
+        final COSStream stream;
+        final COSDictionary faxParams;
+        final byte[] raw;
+        final Bitmap bitmap;
+        final int w,h,tw,th,origLen,longEdge,quality;
+        final List<ResourceRef> refs=new ArrayList<>(1);
+
+        private ImageJob(boolean isFax,COSStream stream,COSDictionary faxParams,byte[] raw,Bitmap bitmap,
+                         int w,int h,int tw,int th,int origLen,int longEdge,int quality){
+            this.isFax=isFax;this.stream=stream;this.faxParams=faxParams;this.raw=raw;this.bitmap=bitmap;
+            this.w=w;this.h=h;this.tw=tw;this.th=th;this.origLen=origLen;this.longEdge=longEdge;this.quality=quality;
+        }
+        static ImageJob fax(COSStream stream,COSDictionary params,byte[] raw,int w,int h,int tw,int th){
+            return new ImageJob(true,stream,params,raw,null,w,h,tw,th,raw.length,0,0);
+        }
+        static ImageJob jpeg(COSStream stream,byte[] raw,int w,int h,int origLen,int longEdge,int quality){
+            return new ImageJob(false,stream,null,raw,null,w,h,0,0,origLen,longEdge,quality);
+        }
+        static ImageJob bitmap(COSStream stream,Bitmap bitmap,int origLen,int longEdge,int quality){
+            return new ImageJob(false,stream,null,null,bitmap,bitmap.getWidth(),bitmap.getHeight(),0,0,origLen,longEdge,quality);
+        }
+        JobResult execute(){
+            if(isFax){
+                byte[] enc=FaxScan.resize(raw,w,h,tw,th);
+                return (enc==null||enc.length>=origLen)?null:new JobResult(enc);
+            }
+            if(raw!=null){
+                byte[] enc=recompressJpegBytes(raw,w,h,longEdge,quality,origLen);
+                return enc==null?null:new JobResult(enc);
+            }
+            Bitmap scaled=null;
+            try{
+                double scale=Math.min(1,longEdge/(double)Math.max(bitmap.getWidth(),bitmap.getHeight()));
+                scaled=scale==1?bitmap:Bitmap.createScaledBitmap(bitmap,Math.max(1,(int)Math.round(bitmap.getWidth()*scale)),
+                        Math.max(1,(int)Math.round(bitmap.getHeight()*scale)),true);
+                ByteArrayOutputStream out=new ByteArrayOutputStream(Math.min(origLen,256*1024));
+                if(!scaled.compress(Bitmap.CompressFormat.JPEG,quality,out)||out.size()+128>=origLen)return null;
+                return new JobResult(out.toByteArray());
+            }catch(RuntimeException ignored){
+                return null;
+            }finally{
+                if(scaled!=null&&scaled!=bitmap)scaled.recycle();
+                if(bitmap!=null&&!bitmap.isRecycled())bitmap.recycle();
+            }
         }
     }
 }
@@ -25324,21 +26514,35 @@ final class FaxScan {
         int[] refRow=new int[w+4],row=new int[w+4],last=new int[tw+4],next=new int[tw+4],ink=new int[tw];
         refRow[0]=refRow[1]=refRow[2]=w;last[0]=last[1]=last[2]=tw;
         int threshold=(int)((long)w*h*40/100);
+        int rowRem=h;
         for(int y=0;y<h;y++){
             int n=decode(refRow,row,w);
-            int top=y*th,end=top+th;
-            while(top<end){
-                int bottom=Math.min(end,(top/h+1)*h),height=bottom-top;
-                for(int i=0;i<n;i+=2){
-                    int start=row[i]*tw,stop=row[i+1]*tw;
-                    int k=start/w;
-                    while(start<stop){
-                        int right=Math.min(stop,(k+1)*w);
-                        ink[k++]+=(right-start)*height;start=right;
+            int rem=th;
+            while(rem>0){
+                int height=rem<rowRem?rem:rowRem;
+                if(n>0){
+                    int fullCell=w*height;
+                    for(int i=0;i<n;i+=2){
+                        int start=row[i]*tw,stop=row[i+1]*tw;
+                        int k=start/w;
+                        int edge=(k+1)*w;
+                        if(stop<=edge){
+                            ink[k]+=(stop-start)*height;
+                        }else{
+                            ink[k++]+=(edge-start)*height;
+                            start=edge;
+                            while(start+w<=stop){
+                                ink[k++]+=fullCell;
+                                start+=w;
+                            }
+                            if(start<stop)ink[k]+=(stop-start)*height;
+                        }
                     }
                 }
-                top=bottom;
-                if(bottom%h==0){
+                rem-=height;
+                rowRem-=height;
+                if(rowRem==0){
+                    rowRem=h;
                     int m=0;
                     for(int j=0;j<tw;j++){
                         if((ink[j]>threshold)!=((m&1)!=0))next[m++]=j;
@@ -25933,6 +27137,593 @@ public class DoodleStrokeTest {
         assertSame(s, same);
         DoodleStroke moved = s.append(0.25, 0.75, 1000, 1000);
         assertEquals(4, moved.points.length);
+    }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/IdCardPhotoProvider.java': r'''package com.qi.formatconverter;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
+import java.io.File;
+import java.io.FileNotFoundException;
+
+/** Zero-dependency ContentProvider serving temporary camera capture files for ID card photos. */
+public final class IdCardPhotoProvider extends ContentProvider {
+    static final String DIR_NAME = "id_card_capture";
+
+    static Uri uriFor(Context context, File file) {
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(context.getPackageName() + ".idcardprovider")
+                .appendPath(file.getName())
+                .build();
+    }
+
+    static File createCaptureFile(Context context, int slot) {
+        File dir = new File(context.getCacheDir(), DIR_NAME);
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, "idcard_slot_" + slot + "_" + System.currentTimeMillis() + ".jpg");
+    }
+
+    private File resolveFile(Uri uri) throws FileNotFoundException {
+        Context c = getContext();
+        if (c == null || uri == null) throw new FileNotFoundException("Invalid URI");
+        String name = uri.getLastPathSegment();
+        if (name == null || name.isEmpty() || name.contains("/") || name.contains("..")) {
+            throw new FileNotFoundException("Invalid path");
+        }
+        File dir = new File(c.getCacheDir(), DIR_NAME);
+        if (!dir.exists()) dir.mkdirs();
+        return new File(dir, name);
+    }
+
+    @Override public boolean onCreate() { return true; }
+
+    @Override
+    public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+        File file = resolveFile(uri);
+        int flags = ParcelFileDescriptor.parseMode(mode == null ? "r" : mode);
+        return ParcelFileDescriptor.open(file, flags);
+    }
+
+    @Override
+    public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
+        try {
+            File file = resolveFile(uri);
+            String[] cols = projection == null
+                    ? new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}
+                    : projection;
+            MatrixCursor cursor = new MatrixCursor(cols, 1);
+            Object[] row = new Object[cols.length];
+            for (int i = 0; i < cols.length; i++) {
+                if (OpenableColumns.DISPLAY_NAME.equals(cols[i])) row[i] = file.getName();
+                else if (OpenableColumns.SIZE.equals(cols[i])) row[i] = file.exists() ? file.length() : 0L;
+            }
+            cursor.addRow(row);
+            return cursor;
+        } catch (FileNotFoundException e) {
+            return null;
+        }
+    }
+
+    @Override public String getType(Uri uri) { return "image/jpeg"; }
+    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+    @Override public int delete(Uri uri, String selection, String[] selectionArgs) {
+        try {
+            File file = resolveFile(uri);
+            return file.delete() ? 1 : 0;
+        } catch (FileNotFoundException e) {
+            return 0;
+        }
+    }
+    @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/IdCardProcessor.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.graphics.*;
+import android.net.Uri;
+import java.io.File;
+import java.io.IOException;
+import java.util.*;
+
+/**
+ * Smart ID card edge detection, auto-cropping / perspective deskew,
+ * and standard A4 (210mm x 297mm) white-background print page composition.
+ * Real Chinese Resident ID card physical dimensions: 85.6mm x 54.0mm (ratio ~1.5852).
+ */
+final class IdCardProcessor {
+    // 300 DPI A4 dimensions: 210mm x 297mm -> 2480 x 3508 px
+    static final int A4_WIDTH = 2480;
+    static final int A4_HEIGHT = 3508;
+    // Standard Chinese ID card 85.6mm x 54.0mm at 300 DPI -> 1011 x 638 px
+    static final int CARD_WIDTH = 1011;
+    static final int CARD_HEIGHT = 638;
+    static final float CARD_ASPECT = 85.6f / 54.0f;
+    static final float CORNER_RADIUS_RATIO = 3.18f / 85.6f;
+
+    static final int PREVIEW_WIDTH = 620;
+    static final int PREVIEW_HEIGHT = 877;
+
+    private IdCardProcessor() {}
+
+    /** Decodes a Uri with automatic EXIF orientation applied (API 28+ ImageDecoder). */
+    static Bitmap decodeOrientedBitmap(Context context, Uri uri, int maxEdge) throws IOException {
+        ImageDecoder.Source source = "file".equals(uri.getScheme()) && uri.getPath() != null
+                ? ImageDecoder.createSource(new File(uri.getPath()))
+                : ImageDecoder.createSource(context.getContentResolver(), uri);
+        return ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+            int w = info.getSize().getWidth();
+            int h = info.getSize().getHeight();
+            int edge = Math.max(w, h);
+            if (edge > maxEdge && edge > 0) {
+                double scale = maxEdge / (double) edge;
+                decoder.setTargetSize(
+                        Math.max(1, (int) Math.round(w * scale)),
+                        Math.max(1, (int) Math.round(h * scale)));
+            }
+            decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            decoder.setMutableRequired(false);
+        });
+    }
+
+    /**
+     * Automatically detects an ID card on a cluttered or plain background, crops & deskews it
+     * to standard landscape 85.6:54 proportions. If the photo is already tightly cropped or
+     * no confident card boundary is found, safely preserves the whole image (rotated to landscape).
+     */
+    static Bitmap processCard(Bitmap src, boolean autoCrop) {
+        if (src == null) return null;
+        if (!autoCrop) {
+            return ensureLandscape(src);
+        }
+        int sw = src.getWidth(), sh = src.getHeight();
+        if (sw < 40 || sh < 40) return ensureLandscape(src);
+
+        int maxDim = 300;
+        double scale = Math.min(1.0, maxDim / (double) Math.max(sw, sh));
+        int aw = Math.max(24, (int) Math.round(sw * scale));
+        int ah = Math.max(24, (int) Math.round(sh * scale));
+        Bitmap small = (aw == sw && ah == sh) ? src : Bitmap.createScaledBitmap(src, aw, ah, true);
+        int[] pixels = new int[aw * ah];
+        small.getPixels(pixels, 0, aw, 0, 0, aw, ah);
+        if (small != src) small.recycle();
+
+        float[] quad = detectCardQuad(pixels, aw, ah);
+        if (quad == null) {
+            return ensureLandscape(src);
+        }
+
+        // Map detected 4 corners (in normalized [0..1] coordinates) back to source pixel coords.
+        float[] srcPts = new float[8];
+        for (int i = 0; i < 4; i++) {
+            srcPts[i * 2] = quad[i * 2] * sw;
+            srcPts[i * 2 + 1] = quad[i * 2 + 1] * sh;
+        }
+        // Determine whether top edge is longer than left edge; if portrait quad, rotate 90 deg into landscape.
+        double topLen = dist(srcPts[0], srcPts[1], srcPts[2], srcPts[3]);
+        double botLen = dist(srcPts[6], srcPts[7], srcPts[4], srcPts[5]);
+        double leftLen = dist(srcPts[0], srcPts[1], srcPts[6], srcPts[7]);
+        double rightLen = dist(srcPts[2], srcPts[3], srcPts[4], srcPts[5]);
+        double avgW = (topLen + botLen) * 0.5;
+        double avgH = (leftLen + rightLen) * 0.5;
+        if (avgH > avgW * 1.05) {
+            // Rotate corner order 90 degrees clockwise so long edge becomes horizontal
+            float[] rot = new float[]{
+                    srcPts[6], srcPts[7],
+                    srcPts[0], srcPts[1],
+                    srcPts[2], srcPts[3],
+                    srcPts[4], srcPts[5]
+            };
+            srcPts = rot;
+        }
+
+        int outW = CARD_WIDTH;
+        int outH = CARD_HEIGHT;
+        float[] dstPts = new float[]{
+                0, 0,
+                outW, 0,
+                outW, outH,
+                0, outH
+        };
+        Matrix matrix = new Matrix();
+        if (!matrix.setPolyToPoly(srcPts, 0, dstPts, 0, 4)) {
+            return ensureLandscape(src);
+        }
+        Bitmap warped = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(warped);
+        canvas.drawColor(Color.WHITE);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        canvas.drawBitmap(src, matrix, paint);
+        return warped;
+    }
+
+    /**
+     * Pure-Java card quadrilateral detector (unit-testable without Android dependencies).
+     * Returns 8 floats [tlX, tlY, trX, trY, brX, brY, blX, blY] normalized to [0..1],
+     * or null if the image is already tightly cropped or no confident card is detected.
+     */
+    static float[] detectCardQuad(int[] argb, int w, int h) {
+        if (argb == null || w < 24 || h < 24 || argb.length < w * h) return null;
+
+        // 1. Estimate border background color from outer 4% ring
+        int marginX = Math.max(2, w / 25);
+        int marginY = Math.max(2, h / 25);
+        long sumR = 0, sumG = 0, sumB = 0;
+        int borderCount = 0;
+        int[] borderLum = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
+                    int c = argb[y * w + x];
+                    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                    sumR += r; sumG += g; sumB += b;
+                    borderLum[borderCount++] = (r * 77 + g * 150 + b * 29) >> 8;
+                }
+            }
+        }
+        if (borderCount == 0) return null;
+        int bgR = (int) (sumR / borderCount);
+        int bgG = (int) (sumG / borderCount);
+        int bgB = (int) (sumB / borderCount);
+
+        // Compute border color standard deviation to check if image is already tightly cropped
+        double borderVar = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
+                    int c = argb[y * w + x];
+                    int dr = ((c >> 16) & 255) - bgR;
+                    int dg = ((c >> 8) & 255) - bgG;
+                    int db = (c & 255) - bgB;
+                    borderVar += dr * dr + dg * dg + db * db;
+                }
+            }
+        }
+        double borderStd = Math.sqrt(borderVar / borderCount);
+
+        // If aspect ratio is already close to an ID card AND border isn't a uniform background, skip cropping
+        double imgAspect = Math.max(w, h) / (double) Math.min(w, h);
+        if (Math.abs(imgAspect - CARD_ASPECT) <= 0.22 && borderStd > 38.0) {
+            return null;
+        }
+
+        // 2. Compute per-pixel distance from background + grayscale for Sobel edges
+        int[] distMap = new int[w * h];
+        int[] gray = new int[w * h];
+        int[] hist = new int[256];
+        for (int i = 0; i < w * h; i++) {
+            int c = argb[i];
+            int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+            gray[i] = (r * 77 + g * 150 + b * 29) >> 8;
+            int d = (Math.abs(r - bgR) * 3 + Math.abs(g - bgG) * 4 + Math.abs(b - bgB) * 3) / 10;
+            if (d > 255) d = 255;
+            distMap[i] = d;
+            hist[d]++;
+        }
+
+        // Otsu threshold on background-distance map (with minimum floor to ignore subtle lighting gradients)
+        int otsu = otsuThreshold(hist, w * h);
+        int thresh = Math.max(22, Math.min(95, Math.max(otsu, (int) (borderStd * 1.15 + 14))));
+
+        // 3. Build foreground mask + 3x3 morphological closing/opening via simple neighbor vote
+        byte[] mask = new byte[w * h];
+        int fgCount = 0;
+        for (int i = 0; i < w * h; i++) {
+            if (distMap[i] >= thresh) {
+                mask[i] = 1;
+                fgCount++;
+            }
+        }
+
+        // Also boost foreground where strong Sobel edges surround a bright/card-like center
+        if (fgCount < (w * h) * 0.08 || fgCount > (w * h) * 0.94) {
+            return null;
+        }
+
+        // Smooth noise with a 3x3 majority filter
+        byte[] clean = new byte[w * h];
+        for (int y = 1; y < h - 1; y++) {
+            int row = y * w;
+            for (int x = 1; x < w - 1; x++) {
+                int sum = mask[row - w + x - 1] + mask[row - w + x] + mask[row - w + x + 1]
+                        + mask[row + x - 1] + mask[row + x] + mask[row + x + 1]
+                        + mask[row + w + x - 1] + mask[row + w + x] + mask[row + w + x + 1];
+                if (sum >= 5) clean[row + x] = 1;
+            }
+        }
+
+        // 4. Find largest connected component (BFS) — the ID card subject
+        int[] visited = new int[w * h];
+        int[] queue = new int[w * h];
+        int bestLabel = 0, bestSize = 0;
+        int label = 0;
+        for (int i = 0; i < w * h; i++) {
+            if (clean[i] == 0 || visited[i] != 0) continue;
+            label++;
+            int head = 0, tail = 0;
+            queue[tail++] = i;
+            visited[i] = label;
+            while (head < tail) {
+                int cur = queue[head++];
+                int cx = cur % w, cy = cur / w;
+                if (cx > 0 && clean[cur - 1] == 1 && visited[cur - 1] == 0) { visited[cur - 1] = label; queue[tail++] = cur - 1; }
+                if (cx + 1 < w && clean[cur + 1] == 1 && visited[cur + 1] == 0) { visited[cur + 1] = label; queue[tail++] = cur + 1; }
+                if (cy > 0 && clean[cur - w] == 1 && visited[cur - w] == 0) { visited[cur - w] = label; queue[tail++] = cur - w; }
+                if (cy + 1 < h && clean[cur + w] == 1 && visited[cur + w] == 0) { visited[cur + w] = label; queue[tail++] = cur + w; }
+            }
+            if (tail > bestSize) {
+                bestSize = tail;
+                bestLabel = label;
+            }
+        }
+
+        double areaRatio = bestSize / (double) (w * h);
+        if (bestLabel == 0 || areaRatio < 0.10 || areaRatio > 0.94) {
+            return null;
+        }
+
+        // 5. Extract 4 extreme corners of the largest component:
+        //    TL minimizes (x + y), BR maximizes (x + y),
+        //    TR maximizes (x - y), BL minimizes (x - y).
+        int tlX = w, tlY = h, brX = 0, brY = 0;
+        int trX = 0, trY = h, blX = w, blY = 0;
+        int minSum = Integer.MAX_VALUE, maxSum = Integer.MIN_VALUE;
+        int maxDiff = Integer.MIN_VALUE, minDiff = Integer.MAX_VALUE;
+        int minX = w, maxX = 0, minY = h, maxY = 0;
+
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            for (int x = 0; x < w; x++) {
+                if (visited[row + x] != bestLabel) continue;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+                int s = x + y;
+                int d = x - y;
+                if (s < minSum) { minSum = s; tlX = x; tlY = y; }
+                if (s > maxSum) { maxSum = s; brX = x; brY = y; }
+                if (d > maxDiff) { maxDiff = d; trX = x; trY = y; }
+                if (d < minDiff) { minDiff = d; blX = x; blY = y; }
+            }
+        }
+
+        // Check if bounding box covers virtually the entire image already
+        double boxW = maxX - minX + 1;
+        double boxH = maxY - minY + 1;
+        if (boxW / w > 0.95 && boxH / h > 0.95) {
+            return null;
+        }
+
+        // Check whether the 4-corner quad is a clean convex quadrilateral matching card proportions
+        double quadArea = Math.abs(
+                (tlX * trY - trX * tlY) +
+                (trX * brY - brX * trY) +
+                (brX * blY - blX * brY) +
+                (blX * tlY - tlX * blY)) * 0.5;
+        double fillRatio = bestSize / Math.max(1.0, quadArea);
+
+        double topL = dist(tlX, tlY, trX, trY);
+        double botL = dist(blX, blY, brX, brY);
+        double leftL = dist(tlX, tlY, blX, blY);
+        double rightL = dist(trX, trY, brX, brY);
+        double avgW = (topL + botL) * 0.5;
+        double avgH = (leftL + rightL) * 0.5;
+        double quadAspect = Math.max(avgW, avgH) / Math.max(1.0, Math.min(avgW, avgH));
+
+        boolean quadValid = fillRatio >= 0.72 && fillRatio <= 1.25
+                && quadArea >= w * h * 0.10
+                && quadAspect >= 1.22 && quadAspect <= 2.15
+                && isReasonableQuadAngles(tlX, tlY, trX, trY, brX, brY, blX, blY);
+
+        if (quadValid) {
+            // Slight 1% outward pad to avoid clipping rounded card corners
+            float cx = (tlX + trX + brX + blX) * 0.25f;
+            float cy = (tlY + trY + brY + blY) * 0.25f;
+            float pad = 1.012f;
+            return new float[]{
+                    clamp01((cx + (tlX - cx) * pad) / w), clamp01((cy + (tlY - cy) * pad) / h),
+                    clamp01((cx + (trX - cx) * pad) / w), clamp01((cy + (trY - cy) * pad) / h),
+                    clamp01((cx + (brX - cx) * pad) / w), clamp01((cy + (brY - cy) * pad) / h),
+                    clamp01((cx + (blX - cx) * pad) / w), clamp01((cy + (blY - cy) * pad) / h)
+            };
+        }
+
+        // Fallback: axis-aligned bounding box if well-proportioned and tightly filled
+        double boxAspect = Math.max(boxW, boxH) / Math.max(1.0, Math.min(boxW, boxH));
+        double boxFill = bestSize / Math.max(1.0, boxW * boxH);
+        if (boxFill >= 0.68 && boxAspect >= 1.22 && boxAspect <= 2.15 && (boxW * boxH) >= w * h * 0.12) {
+            float x0 = clamp01((minX - 1f) / w);
+            float y0 = clamp01((minY - 1f) / h);
+            float x1 = clamp01((maxX + 2f) / w);
+            float y1 = clamp01((maxY + 2f) / h);
+            return new float[]{x0, y0, x1, y0, x1, y1, x0, y1};
+        }
+        return null;
+    }
+
+    private static boolean isReasonableQuadAngles(float x0, float y0, float x1, float y1,
+                                                  float x2, float y2, float x3, float y3) {
+        return angleOk(x3, y3, x0, y0, x1, y1)
+                && angleOk(x0, y0, x1, y1, x2, y2)
+                && angleOk(x1, y1, x2, y2, x3, y3)
+                && angleOk(x2, y2, x3, y3, x0, y0);
+    }
+
+    private static boolean angleOk(float ax, float ay, float bx, float by, float cx, float cy) {
+        double v1x = ax - bx, v1y = ay - by;
+        double v2x = cx - bx, v2y = cy - by;
+        double m1 = Math.hypot(v1x, v1y), m2 = Math.hypot(v2x, v2y);
+        if (m1 < 4 || m2 < 4) return false;
+        double cos = (v1x * v2x + v1y * v2y) / (m1 * m2);
+        // Roughly 60 to 120 degrees -> |cos| <= 0.50
+        return Math.abs(cos) <= 0.50;
+    }
+
+    private static int otsuThreshold(int[] hist, int total) {
+        double sum = 0;
+        for (int i = 0; i < 256; i++) sum += i * (double) hist[i];
+        double sumB = 0, maxVar = 0;
+        int wB = 0, threshold = 32;
+        for (int i = 0; i < 256; i++) {
+            wB += hist[i];
+            if (wB == 0) continue;
+            int wF = total - wB;
+            if (wF == 0) break;
+            sumB += i * (double) hist[i];
+            double mB = sumB / wB;
+            double mF = (sum - sumB) / wF;
+            double var = (double) wB * (double) wF * (mB - mF) * (mB - mF);
+            if (var > maxVar) {
+                maxVar = var;
+                threshold = i;
+            }
+        }
+        return threshold;
+    }
+
+    private static Bitmap ensureLandscape(Bitmap src) {
+        if (src.getHeight() > src.getWidth() * 1.08f) {
+            Matrix m = new Matrix();
+            m.postRotate(90f);
+            return Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+        }
+        return src.copy(Bitmap.Config.ARGB_8888, false);
+    }
+
+    /**
+     * Composes a crisp white-background A4 print page containing the two ID card sides
+     * centered vertically in standard 1:1 physical print proportions (85.6mm x 54mm on 210mm x 297mm).
+     */
+    static Bitmap composeA4Page(Bitmap topCard, Bitmap bottomCard, boolean preview) {
+        int pageW = preview ? PREVIEW_WIDTH : A4_WIDTH;
+        int pageH = preview ? PREVIEW_HEIGHT : A4_HEIGHT;
+        int cardW = Math.round(pageW * (85.6f / 210.0f));
+        int cardH = Math.round(cardW / CARD_ASPECT);
+        float radius = cardW * CORNER_RADIUS_RATIO;
+
+        Bitmap page = Bitmap.createBitmap(pageW, pageH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(page);
+        canvas.drawColor(Color.WHITE);
+
+        int left = (pageW - cardW) / 2;
+        int top1 = Math.round(pageH * 0.225f);
+        int top2 = Math.round(pageH * 0.545f);
+
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        if (topCard != null) {
+            drawRoundedCard(canvas, topCard, new RectF(left, top1, left + cardW, top1 + cardH), radius, paint);
+        }
+        if (bottomCard != null) {
+            drawRoundedCard(canvas, bottomCard, new RectF(left, top2, left + cardW, top2 + cardH), radius, paint);
+        }
+        return page;
+    }
+
+    private static void drawRoundedCard(Canvas canvas, Bitmap card, RectF dest, float radius, Paint paint) {
+        int save = canvas.save();
+        Path clip = new Path();
+        clip.addRoundRect(dest, radius, radius, Path.Direction.CW);
+        canvas.clipPath(clip);
+
+        // Center-crop / fit cleanly into the exact ID card rectangle
+        float bw = card.getWidth(), bh = card.getHeight();
+        float targetRatio = dest.width() / dest.height();
+        float srcRatio = bw / Math.max(1f, bh);
+        Rect srcRect;
+        if (Math.abs(srcRatio - targetRatio) <= 0.14f) {
+            // Very close to card ratio: draw full image cleanly
+            srcRect = new Rect(0, 0, card.getWidth(), card.getHeight());
+        } else if (srcRatio > targetRatio) {
+            int cropW = Math.max(1, Math.round(bh * targetRatio));
+            int dx = (card.getWidth() - cropW) / 2;
+            srcRect = new Rect(dx, 0, dx + cropW, card.getHeight());
+        } else {
+            int cropH = Math.max(1, Math.round(bw / targetRatio));
+            int dy = (card.getHeight() - cropH) / 2;
+            srcRect = new Rect(0, dy, card.getWidth(), dy + cropH);
+        }
+        canvas.drawBitmap(card, srcRect, dest, paint);
+        canvas.restoreToCount(save);
+    }
+
+    private static double dist(double x1, double y1, double x2, double y2) {
+        return Math.hypot(x2 - x1, y2 - y1);
+    }
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/IdCardProcessorTest.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class IdCardProcessorTest {
+    @Test
+    public void detectsCardOnUniformDeskBackground() {
+        int w = 240, h = 180;
+        int[] pixels = new int[w * h];
+        // Wooden desk background
+        int desk = 0xFF5A4030;
+        for (int i = 0; i < pixels.length; i++) pixels[i] = desk;
+        // White-blue ID card centered inside (128 x 81, aspect ~1.58)
+        int x0 = 56, y0 = 50, cw = 128, ch = 81;
+        for (int y = y0; y < y0 + ch; y++) {
+            for (int x = x0; x < x0 + cw; x++) {
+                pixels[y * w + x] = 0xFFEAF2FA;
+            }
+        }
+        float[] quad = IdCardProcessor.detectCardQuad(pixels, w, h);
+        assertNotNull("Should detect ID card on contrasting background", quad);
+        assertEquals(8, quad.length);
+        // Top-left corner should be near (56/240, 50/180)
+        assertEquals(x0 / (float) w, quad[0], 0.05f);
+        assertEquals(y0 / (float) h, quad[1], 0.05f);
+        // Bottom-right corner should be near ((56+128)/240, (50+81)/180)
+        assertEquals((x0 + cw) / (float) w, quad[4], 0.05f);
+        assertEquals((y0 + ch) / (float) h, quad[5], 0.05f);
+    }
+
+    @Test
+    public void doesNotOverCropAlreadyCroppedCard() {
+        int w = 159, h = 100; // Exact 1.59 card aspect ratio
+        int[] pixels = new int[w * h];
+        // Rich varied content all the way to the border
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int r = (x * 13 + y * 7) & 255;
+                int g = (x * 5 + y * 17) & 255;
+                int b = (x * 11 + y * 3) & 255;
+                pixels[y * w + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        float[] quad = IdCardProcessor.detectCardQuad(pixels, w, h);
+        assertNull("Already-cropped card image should not be cropped again", quad);
+    }
+
+    @Test
+    public void idCardExportFormatFollowsFormatHabit() {
+        String record = "";
+        assertEquals(-1, FormatHabit.predict(record));
+        // 10 consecutive PDF (format 11) exports should establish a learned preference
+        for (int i = 0; i < 10; i++) {
+            record = FormatHabit.add(record, 11);
+        }
+        assertEquals(11, FormatHabit.predict(record));
+        // One occasional JPG (0) export is tolerated without forgetting PDF
+        record = FormatHabit.add(record, 0);
+        assertEquals(11, FormatHabit.predict(record));
     }
 }
 ''',
