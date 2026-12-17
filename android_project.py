@@ -1739,6 +1739,12 @@ android {
         }
     }
 
+    externalNativeBuild {
+        ndkBuild {
+            path file('src/main/jni/Android.mk')
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -1768,6 +1774,7 @@ dependencies {
 ''',
     'app/proguard-rules.pro': r'''-keep class pl.droidsonroids.gif.** { *; }
 -keep class com.qi.formatconverter.LameNative { native <methods>; }
+-keep class com.qi.formatconverter.GifNative { native <methods>; }
 -dontwarn javax.sound.sampled.**
 -dontwarn java.beans.**
 
@@ -5108,12 +5115,13 @@ final class ExtraTextFormats {
 ''',
     'app/src/main/java/com/qi/formatconverter/FastGifEncoder.java': r'''package com.qi.formatconverter;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.util.Arrays;
 
-/** GIF89a streaming encoder. Local palettes travel with cached frames. */
+/** GIF89a streaming encoder. Uses native C quantization + LZW when available, with pure-Java fallback. */
 final class FastGifEncoder implements AutoCloseable {
     interface CancelCheck {
         boolean isCancelled();
@@ -5133,6 +5141,8 @@ final class FastGifEncoder implements AutoCloseable {
     private final int pixelCount;
     private final CancelCheck cancelCheck;
     private final LzwWriter lzwWriter;
+    private long nativeHandle;
+    private byte[] nativeLzwBuffer;
     private boolean finished;
     private boolean closed;
 
@@ -5156,6 +5166,9 @@ final class FastGifEncoder implements AutoCloseable {
         this.cancelCheck = cancelCheck;
         this.palette = new GifPalette(cancelCheck);
         this.lzwWriter = new LzwWriter(output, cancelCheck);
+        if (GifNative.isAvailable()) {
+            this.nativeHandle = GifNative.createContext();
+        }
         writeHeader(Math.max(-1, Math.min(65535, loopCount)));
     }
 
@@ -5168,6 +5181,11 @@ final class FastGifEncoder implements AutoCloseable {
     void indexPixels(int[] argb, byte[] indexed) throws IOException {
         ensureOpen();
         if(argb.length<pixelCount || indexed.length<frameBytes())throw new IllegalArgumentException("GIF 缓冲区尺寸不足");
+        checkCancelled();
+        if (nativeHandle != 0 && GifNative.quantize(nativeHandle, argb, indexed, pixelCount) == 0) {
+            checkCancelled();
+            return;
+        }
         palette.map(argb,indexed,pixelCount);
     }
 
@@ -5187,8 +5205,49 @@ final class FastGifEncoder implements AutoCloseable {
         writeGraphicControlExtension(delayMs,local && indexed[pixelCount+768]!=0);
         writeImageDescriptor(local);
         if(local)output.write(indexed,pixelCount,768);
+        if (nativeHandle != 0) {
+            int written = encodeNativeLzw(indexed);
+            if (written > 0) {
+                output.write(nativeLzwBuffer, 0, written);
+                checkCancelled();
+                return;
+            }
+        }
         lzwWriter.write(indexed, pixelCount);
         checkCancelled();
+    }
+
+    /** Writes a frame whose local palette and LZW sub-blocks were already computed on a worker thread. */
+    void addPreEncodedFrame(byte[] indexed, byte[] lzwBytes, int lzwLength, int delayMs) throws IOException {
+        ensureOpen();
+        if (indexed == null || indexed.length < pixelCount) {
+            throw new IllegalArgumentException("GIF 索引帧尺寸不足");
+        }
+        if (lzwBytes == null || lzwLength <= 0) {
+            addIndexedFrame(indexed, delayMs);
+            return;
+        }
+        checkCancelled();
+        boolean local = indexed.length >= frameBytes();
+        writeGraphicControlExtension(delayMs, local && indexed[pixelCount + 768] != 0);
+        writeImageDescriptor(local);
+        if (local) output.write(indexed, pixelCount, 768);
+        output.write(lzwBytes, 0, lzwLength);
+        checkCancelled();
+    }
+
+    private int encodeNativeLzw(byte[] indexed) {
+        int cap = Math.max(4096, pixelCount + (pixelCount >>> 1) + 4096);
+        if (nativeLzwBuffer == null || nativeLzwBuffer.length < cap) {
+            nativeLzwBuffer = new byte[cap];
+        }
+        int written = GifNative.lzwEncode(nativeHandle, indexed, pixelCount, nativeLzwBuffer, nativeLzwBuffer.length);
+        if (written == -2) {
+            int grown = Math.max(nativeLzwBuffer.length * 2, pixelCount * 2 + 8192);
+            nativeLzwBuffer = new byte[grown];
+            written = GifNative.lzwEncode(nativeHandle, indexed, pixelCount, nativeLzwBuffer, nativeLzwBuffer.length);
+        }
+        return written;
     }
 
     void finish() throws IOException {
@@ -5266,8 +5325,66 @@ final class FastGifEncoder implements AutoCloseable {
     @Override public void close() throws IOException {
         if (closed) return;
         closed = true;
+        long h = nativeHandle;
+        nativeHandle = 0;
+        if (h != 0) GifNative.destroyContext(h);
+        nativeLzwBuffer = null;
         // The caller owns the stream. A failed/cancelled partial GIF is intentionally not finalized.
         output.flush();
+    }
+
+    /** Thread-owned reusable quantizer + LZW encoder for parallel GIF pipelines. */
+    static final class FrameCodec implements AutoCloseable {
+        private final CancelCheck cancelCheck;
+        private final GifPalette fallbackPalette;
+        private long nativeHandle;
+        private byte[] lzwScratch;
+
+        FrameCodec(CancelCheck cancelCheck) {
+            this.cancelCheck = cancelCheck;
+            this.fallbackPalette = new GifPalette(cancelCheck);
+            if (GifNative.isAvailable()) {
+                this.nativeHandle = GifNative.createContext();
+            }
+        }
+
+        void quantize(int[] argb, byte[] indexed, int pixelCount) throws IOException {
+            if (nativeHandle != 0 && GifNative.quantize(nativeHandle, argb, indexed, pixelCount) == 0) {
+                return;
+            }
+            fallbackPalette.map(argb, indexed, pixelCount);
+        }
+
+        byte[] quantizeAndLzw(int[] argb, byte[] indexed, int pixelCount) throws IOException {
+            if (nativeHandle != 0) {
+                int cap = Math.max(4096, pixelCount + (pixelCount >>> 1) + 4096);
+                if (lzwScratch == null || lzwScratch.length < cap) {
+                    lzwScratch = new byte[cap];
+                }
+                int written = GifNative.quantizeAndLzw(
+                        nativeHandle, argb, indexed, pixelCount, lzwScratch, lzwScratch.length);
+                if (written == -2) {
+                    int grown = Math.max(lzwScratch.length * 2, pixelCount * 2 + 8192);
+                    lzwScratch = new byte[grown];
+                    written = GifNative.lzwEncode(
+                            nativeHandle, indexed, pixelCount, lzwScratch, lzwScratch.length);
+                }
+                if (written > 0) {
+                    return Arrays.copyOf(lzwScratch, written);
+                }
+            }
+            fallbackPalette.map(argb, indexed, pixelCount);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.max(4096, pixelCount >>> 1));
+            new LzwWriter(bos, cancelCheck).write(indexed, pixelCount);
+            return bos.toByteArray();
+        }
+
+        @Override public void close() {
+            long h = nativeHandle;
+            nativeHandle = 0;
+            if (h != 0) GifNative.destroyContext(h);
+            lzwScratch = null;
+        }
     }
 
     private static byte[] createPalette() {
@@ -6453,6 +6570,51 @@ public class MainActivity extends Activity {
     private volatile Future<?> currentTask;
     private volatile File activeWorkFile;
     private volatile ConversionSettings runningSettings;
+    private final ThreadLocal<ConversionSettings> workerRunningSettings = new ThreadLocal<>();
+    private final ThreadLocal<Long> workerActiveLimit = new ThreadLocal<>();
+    private final ThreadLocal<Long> workerDecodePixelCap = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> suppressWorkerProgress = new ThreadLocal<>();
+    private final java.util.concurrent.atomic.AtomicLong cacheFileSeq = new java.util.concurrent.atomic.AtomicLong();
+
+    private ConversionSettings effectiveRunningSettings() {
+        ConversionSettings local = workerRunningSettings.get();
+        return local != null ? local : runningSettings;
+    }
+
+    private void setEffectiveRunningSettings(ConversionSettings settings) {
+        if (workerRunningSettings.get() != null) workerRunningSettings.set(settings);
+        else runningSettings = settings;
+    }
+
+    private long effectiveActiveLimit() {
+        Long local = workerActiveLimit.get();
+        return local != null ? local : activeLimit;
+    }
+
+    private long effectiveDecodePixelCap(long defaultCap) {
+        Long local = workerDecodePixelCap.get();
+        return local != null ? Math.min(defaultCap, local) : defaultCap;
+    }
+
+    private static int batchImageWorkerCount() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int target = cores >= 6 ? 4 : cores >= 4 ? 3 : 2;
+        long maxMem = Runtime.getRuntime().maxMemory();
+        if (maxMem < 128L * 1024 * 1024) return 1;
+        if (maxMem < 192L * 1024 * 1024) return Math.min(2, target);
+        if (maxMem < 320L * 1024 * 1024) return Math.min(3, target);
+        return Math.max(2, Math.min(4, target));
+    }
+
+    private static long workerPixelBudget(int workers) {
+        int safeWorkers = Math.max(1, workers);
+        Runtime rt = Runtime.getRuntime();
+        long maxMem = rt.maxMemory();
+        long used = rt.totalMemory() - rt.freeMemory();
+        long avail = Math.max(16L * 1024 * 1024, maxMem - used);
+        long budget = Math.min(maxMem / 3L, (avail * 2L) / 3L);
+        return Math.max(4_000_000L, Math.min(80_000_000L / safeWorkers, budget / (8L * safeWorkers)));
+    }
     private volatile long lastProgressPostNanos;
     private volatile int lastProgressPostValue = -1;
     private volatile int progressMapStart;
@@ -12094,10 +12256,12 @@ public class MainActivity extends Activity {
     private ConversionResult render(List<SelectedItem> items,int f,int quality,boolean touched,int fps,
                                     int bitrate,int loops,int repeats,int reverse,byte[] artwork)throws Exception{
         SelectedItem first=items.get(0);
-        boolean preserve=keepOriginalTier&&items.size()==1&&first.size>0&&first.size<=activeLimit&&
+        ConversionSettings curSettings=effectiveRunningSettings();
+        long curLimit=effectiveActiveLimit();
+        boolean preserve=keepOriginalTier&&items.size()==1&&first.size>0&&first.size<=curLimit&&
                 (isExactNoOp(first,f,true,false)||f==11&&first.sourceFormat==SourceFormat.PDF )&&
-                runningSettings.resolutionPosition==7&&(f==1||quality==94);
-        if(f==ORIGINAL||preserve||isStaticOutputFormat(f)&&isExactNoOp(first,f,runningSettings.resolutionPosition<=1,touched)){
+                curSettings.resolutionPosition==7&&(f==1||quality==94);
+        if(f==ORIGINAL||preserve||isStaticOutputFormat(f)&&isExactNoOp(first,f,curSettings.resolutionPosition<=1,touched)){
             String ext=lockedFileSuffix(first.name).replaceAll("[^A-Za-z0-9.]","");
             File copy=cacheFile(ext);
             try(OutputStream stream=new BufferedOutputStream(new FileOutputStream(copy))){copyUriToStream(first.uri,stream);}
@@ -12165,10 +12329,10 @@ public class MainActivity extends Activity {
     }
     private ConversionResult bounded(List<SelectedItem> items,int f,int quality,boolean touched,int fps,
                      int bitrate,int loops,int repeats,int reverse,byte[] artwork,boolean zip)throws Exception{
-        final ConversionSettings initial=runningSettings;
+        final ConversionSettings initial=effectiveRunningSettings();
         final boolean video=f>=4&&f<=6;
         ConversionResult best=null,smallest=null;
-        long limit=activeLimit;
+        long limit=effectiveActiveLimit();
         SelectedItem only=items.get(0);
         if(items.size()==1&&limit>0&&only.size>0&&only.size<=limit&&
                 (f==11&&only.sourceFormat==SourceFormat.PDF&&!activeManualPlan||sizePlanUnchanged&&isStaticOutputFormat(f)&&isExactNoOp(only,f,true,false))){
@@ -12320,7 +12484,7 @@ public class MainActivity extends Activity {
                     int nw=clamp((int)Math.round(probeW*k),16,8192),nh=clamp((int)Math.round(probeH*k),16,8192);
                     if(nw==probeW&&nh==probeH)break;
                     probeW=nw;probeH=nh;
-                    runningSettings=new ConversionSettings(7,nw,nh,initial.edits,initial.gifLoopCount,false);
+                    setEffectiveRunningSettings(new ConversionSettings(7,nw,nh,initial.edits,initial.gifLoopCount,false));
                     continue;
                 }
                 if(video){
@@ -12330,8 +12494,9 @@ public class MainActivity extends Activity {
                     if(next==bitrate)break;bitrate=next;
                 }else{
                     double ratio=limit*.95/actual;
-                    int w=runningSettings.customWidth,h=runningSettings.customHeight;
-                    if(runningSettings.resolutionPosition!=7){
+                    ConversionSettings curRun=effectiveRunningSettings();
+                    int w=curRun.customWidth,h=curRun.customHeight;
+                    if(curRun.resolutionPosition!=7){
                         int[] bounds=selectedBounds(0,0,false);w=bounds[0];h=bounds[1];
                     }
                     if(document&&!scan){
@@ -12352,8 +12517,8 @@ public class MainActivity extends Activity {
                         ratio=Math.pow(ratio,.65);
                     }
                     double scale=scan?Math.max(.05,Math.min(2,ratio)):Math.sqrt(Math.max(.04,Math.min(4,ratio)));
-                    runningSettings=new ConversionSettings(7,clamp((int)(w*scale),16,8192),clamp((int)(h*scale),16,8192),
-                            initial.edits,initial.gifLoopCount,false);
+                    setEffectiveRunningSettings(new ConversionSettings(7,clamp((int)(w*scale),16,8192),clamp((int)(h*scale),16,8192),
+                            initial.edits,initial.gifLoopCount,false));
                 }
             }
             if(best==null&&(activeTier!=4||batchCount>1)&&smallest!=null){
@@ -12363,7 +12528,7 @@ public class MainActivity extends Activity {
             if(best==null)throw new IOException("无法压到 "+SizePlan.mb(limit)+" 以内，请提高目标大小或降低分辨率");
             smallResult=best.file.length()<limit*.9&&!customImage;ConversionResult smaller=best;best=null;return smaller;
         }finally{
-            runningSettings=initial;
+            setEffectiveRunningSettings(initial);
             if(best!=null)best.file.delete();
             if(smallest!=null)smallest.file.delete();
             if(pdfUnified){
@@ -12384,7 +12549,99 @@ public class MainActivity extends Activity {
         final CaptionTrack words=exportTitles;final Inset pip=exportInset;final AudioPipeline.Settings sound=exportAudioSettings;
         long offset=0;batchCount=split?items.size():1;
         try{
-            for(int i=0;i<batchCount;i++){
+            boolean canParallelImages = split && batchCount > 1
+                    && (isStaticOutputFormat(f) || f == 12);
+            if (canParallelImages) {
+                for (int i = 0; i < batchCount; i++) {
+                    if (isPdfToStaticImagesMode(f, java.util.Collections.singletonList(items.get(i)))) {
+                        canParallelImages = false;
+                        break;
+                    }
+                }
+            }
+            int batchWorkers = canParallelImages ? Math.min(batchCount, batchImageWorkerCount()) : 1;
+            if (canParallelImages && batchWorkers > 1) {
+                final ConversionSettings baseSettings = runningSettings;
+                final long baseLimit = activeLimit;
+                final long perWorkerPixels = workerPixelBudget(batchWorkers);
+                ExecutorService batchPool = Executors.newFixedThreadPool(batchWorkers, r -> {
+                    Thread t = new Thread(r, "batch-img");
+                    t.setDaemon(true);
+                    return t;
+                });
+                ArrayDeque<Future<ConversionResult>> pending = new ArrayDeque<>();
+                final java.util.concurrent.atomic.AtomicInteger doneCount = new java.util.concurrent.atomic.AtomicInteger();
+                progressMapStart = 0;
+                progressMapSpan = 980;
+                progressMapPrefix = "";
+                updateProgress(0, "正在并发处理图片：0 / " + batchCount + "（" + batchWorkers + " 线程）");
+                try {
+                    for (int i = 0; i < batchCount; i++) {
+                        checkCancelled();
+                        final SelectedItem item = items.get(i);
+                        final List<SelectedItem> group = java.util.Collections.singletonList(item);
+                        ConversionSettings taskSettings = baseSettings;
+                        long taskLimit = baseLimit;
+                        int taskQuality = quality, taskFps = fps, taskRate = bitrate;
+                        if (activeReferenceLimit > 0) {
+                            SizePlan profile = null;
+                            if (i < activeModelItems.size() && i < activeModels.size() && activeModelItems.get(i) == item) profile = activeModels.get(i);
+                            else for (int j = 0; j < activeModelItems.size() && j < activeModels.size(); j++)
+                                if (activeModelItems.get(j) == item || activeModelItems.get(j).origin == item.origin) { profile = activeModels.get(j); break; }
+                            if (profile != null) {
+                                long cap = targetFor(profile, activeReferenceLimit, activeTier);
+                                taskLimit = ManualParameterPolicy.limit(cap, activeTier, activeManualPlan);
+                                SizePlan per = profile.plan(f, cap, activeTier < 0 ? 4 : activeTier);
+                                if (!activeManualPlan || activeAdaptiveResolution)
+                                    taskSettings = new ConversionSettings(7, per.w, per.h, baseSettings.edits, baseSettings.gifLoopCount, false);
+                                if (!activeManualPlan || !activeManualQuality) taskQuality = per.q;
+                                if (!activeManualPlan || activeAdaptiveFps) taskFps = per.fps;
+                                if (!activeManualPlan || activeAdaptiveRate) taskRate = per.rate;
+                            }
+                        }
+                        final ConversionSettings fSettings = taskSettings;
+                        final long fLimit = taskLimit;
+                        final int fQuality = taskQuality, fFps = taskFps, fRate = taskRate;
+                        pending.addLast(batchPool.submit(() -> {
+                            workerRunningSettings.set(fSettings);
+                            workerActiveLimit.set(fLimit);
+                            workerDecodePixelCap.set(perWorkerPixels);
+                            suppressWorkerProgress.set(Boolean.TRUE);
+                            try {
+                                checkCancelled();
+                                ConversionResult r = bounded(group, f, fQuality, touched, fFps, fRate, loops, repeats, reverse, artwork, false);
+                                int finishedNow = doneCount.incrementAndGet();
+                                suppressWorkerProgress.remove();
+                                updateProgress((int) (finishedNow * 1000L / batchCount),
+                                        "正在并发处理图片：" + finishedNow + " / " + batchCount + "（" + batchWorkers + " 线程）");
+                                return r;
+                            } finally {
+                                workerRunningSettings.remove();
+                                workerActiveLimit.remove();
+                                workerDecodePixelCap.remove();
+                                suppressWorkerProgress.remove();
+                            }
+                        }));
+                        if (pending.size() >= batchWorkers) {
+                            ConversionResult r = pending.removeFirst().get();
+                            files.add(new PendingBatchFile(r.file, r.mime, uniqueEntryName(r.fileName, used)));
+                        }
+                    }
+                    while (!pending.isEmpty()) {
+                        checkCancelled();
+                        ConversionResult r = pending.removeFirst().get();
+                        files.add(new PendingBatchFile(r.file, r.mime, uniqueEntryName(r.fileName, used)));
+                    }
+                } catch (java.util.concurrent.ExecutionException execErr) {
+                    Throwable cause = execErr.getCause();
+                    if (cause instanceof Exception) throw (Exception) cause;
+                    if (cause instanceof Error) throw (Error) cause;
+                    throw new IOException(cause);
+                } finally {
+                    for (Future<ConversionResult> fut : pending) fut.cancel(true);
+                    batchPool.shutdownNow();
+                }
+            } else for(int i=0;i<batchCount;i++){
                 checkCancelled();
                 progressMapStart=i*980/batchCount;progressMapSpan=980/batchCount;
                 progressMapPrefix=batchCount>1?"["+ (i+1)+" / "+batchCount+"] ":"";
@@ -12640,7 +12897,7 @@ public class MainActivity extends Activity {
         updateProgress(60, "正在读取图片……");
         checkCancelled();
         int[] bounds = rasterExportBounds(item.uri,false);
-        Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 80_000_000L);
+        Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], effectiveDecodePixelCap(80_000_000L));
         checkCancelled();
         if (bitmap == null) throw new IOException("无法解码图片");
         ensureCacheCapacity(estimatedStaticOutputBytes(
@@ -12708,37 +12965,46 @@ public class MainActivity extends Activity {
         double playbackFps = Math.min(100.0, requestedFps * edits.speed);
         double delayMs = Math.max(10,1000.0/playbackFps);
         ensureCacheCapacity(estimatedGifOutputBytes(canvasWidth, canvasHeight, count));
-        int[] gifPixels = new int[canvasWidth * canvasHeight];
-        byte[] gifIndexes = new byte[canvasWidth * canvasHeight+GifPalette.EXTRA];
         Bitmap renderedFrame = Bitmap.createBitmap(
                 canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888);
         Canvas renderedCanvas = new Canvas(renderedFrame);
         Paint editPaint = FrameEditor.createPaint(edits);
+        final int[] writtenCount = {0};
 
         try (OutputStream out = new BufferedOutputStream(
                      new FileOutputStream(output), 256 * 1024);
              FastGifEncoder encoder = new FastGifEncoder(
                      out, canvasWidth, canvasHeight, currentGifLoopCount(), this::isCancellationRequested)) {
             SeamlessGifWriter gifWriter = new SeamlessGifWriter(encoder, delayMs);
-            for (int i = 0; i < count; i++) {
-                checkCancelled();
-                Bitmap raw = i == 0 ? firstRaw : decodeBitmap(
-                        keptItems.get(i).uri,
-                        Math.max(canvasWidth, requested[0]),
-                        Math.max(canvasHeight, requested[1]), 24_000_000L);
-                if (raw == null) continue;
-                try {
-                    FrameEditor.drawBitmap(
-                            renderedCanvas, raw, Color.TRANSPARENT, edits, editPaint);
-                    Spot.finish(renderedFrame,raw,edits);
-                    offerGifFrame(
-                            encoder, gifWriter, renderedFrame, gifPixels, gifIndexes);
-                } finally {
-                    raw.recycle();
+            try (GifFramePipeline pipeline = new GifFramePipeline(
+                    canvasWidth * canvasHeight, true, this::isCancellationRequested,
+                    (indexed, lzw, frameDelay, rep) -> {
+                        for (int r = 0; r < rep; r++) {
+                            gifWriter.offerPreEncoded(indexed, lzw, lzw == null ? 0 : lzw.length, frameDelay);
+                        }
+                        writtenCount[0]++;
+                        updateProgress((int) (writtenCount[0] * 1000L / count),
+                                "正在生成 GIF：" + writtenCount[0] + " / " + count);
+                    })) {
+                for (int i = 0; i < count; i++) {
+                    checkCancelled();
+                    Bitmap raw = i == 0 ? firstRaw : decodeBitmap(
+                            keptItems.get(i).uri,
+                            Math.max(canvasWidth, requested[0]),
+                            Math.max(canvasHeight, requested[1]), 24_000_000L);
+                    if (raw == null) continue;
+                    int[] framePixels = new int[canvasWidth * canvasHeight];
+                    try {
+                        FrameEditor.drawBitmap(
+                                renderedCanvas, raw, Color.TRANSPARENT, edits, editPaint);
+                        Spot.finish(renderedFrame, raw, edits);
+                        renderedFrame.getPixels(framePixels, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight);
+                    } finally {
+                        raw.recycle();
+                    }
+                    pipeline.submit(framePixels, delayMs, 1);
                 }
-                checkCancelled();
-                updateProgress((int) ((i + 1) * 1000L / count),
-                        "正在生成 GIF：" + (i + 1) + " / " + count);
+                pipeline.flush();
             }
             checkCancelled();
             gifWriter.finishFrames(currentGifLoopCount() == 0);
@@ -12818,7 +13084,6 @@ public class MainActivity extends Activity {
         File output=cacheFile(".gif");
         Bitmap frame=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
         Canvas canvas=new Canvas(frame);
-        int[] pixels=new int[w*h];
         byte[] indexed=new byte[bytes];
         try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),262144);
             FastGifEncoder encoder=new FastGifEncoder(out,w,h,currentGifLoopCount(),this::isCancellationRequested);
@@ -12826,50 +13091,85 @@ public class MainActivity extends Activity {
             IndexedFrameStore store=cache?new IndexedFrameStore(new File(getCacheDir(),
                     "gif_frames_"+System.nanoTime()+".cache"),bytes,this::isCancellationRequested):null){
             SeamlessGifWriter writer=new SeamlessGifWriter(encoder,1000.0/requestedFps);
-            for(int i=0;i<count;i++){
-                checkCancelled();
-                SelectedItem item=items.get(i);
-                VideoFrameDecoder.Info src=timeline.infos.get(i);
-                final AnimationEdits localEdits=item.visualOr(currentAnimationEdits());
-                final Paint localPaint=FrameEditor.createPaint(localEdits);
-                int[] decode=FrameEditor.decodeBounds(src.orientedWidth(),src.orientedHeight(),w,h,localEdits);
-                long start=timeline.startsUs.get(i),end=timeline.endsUs.get(i);
-                int planned=counts[i],base=offsets[i];
-                int[] produced={0};
-                double hz=planned*1e6/(end-start);
-                double delay=durations[i]/1000.0/rates[i]/planned;
-                double span=durations[i]/1e6/rates[i];
-                int incoming=i>0?items.get(i-1).transition:0,outgoing=i+1<count?item.transition:0;
-                double a=incoming==0?0:BoundaryEffect.half(items.get(i-1).transitionSeconds,durations[i-1]/1e6/rates[i-1],span);
-                double b=outgoing==0?0:BoundaryEffect.half(item.transitionSeconds,span,durations[i+1]/1e6/rates[i+1]);
-                final long cueStart=cueStarts[i];
-                boolean fx=incoming!=0||outgoing!=0||(exportInset!=null&&exportInset.start<cueStarts[i+1]&&exportInset.end>cueStart)||exportTitles.overlaps(cueStart,cueStarts[i+1]);
-                TimedMedia.decode(this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still(),start,end,hz,planned,decode[0],decode[1],
-                        this::isCancellationRequested,(bitmap,index,expected,pts)->{
+            final int[] encodedCount={0};
+            try(GifFramePipeline pipeline=new GifFramePipeline(w*h,store==null,this::isCancellationRequested,
+                    (frameIdx,lzw,frameDelay,rep)->{
+                        for(int r=0;r<rep;r++){
+                            if(store==null)writer.offerPreEncoded(frameIdx,lzw,lzw==null?0:lzw.length,frameDelay);
+                            else store.add(frameIdx);
+                        }
+                        encodedCount[0]+=rep;
+                        updateProgress((int)((store==null?980L:450L)*encodedCount[0]/offsets[count]),
+                                "处理画面 "+encodedCount[0]+" / "+offsets[count]);
+                    })){
+                for(int i=0;i<count;i++){
+                    checkCancelled();
+                    SelectedItem item=items.get(i);
+                    VideoFrameDecoder.Info src=timeline.infos.get(i);
+                    final AnimationEdits localEdits=item.visualOr(currentAnimationEdits());
+                    final Paint localPaint=FrameEditor.createPaint(localEdits);
+                    int[] decode=FrameEditor.decodeBounds(src.orientedWidth(),src.orientedHeight(),w,h,localEdits);
+                    long start=timeline.startsUs.get(i),end=timeline.endsUs.get(i);
+                    int planned=counts[i];
+                    int[] produced={0};
+                    final int[][] lastPixels={null};
+                    double hz=planned*1e6/(end-start);
+                    double delay=durations[i]/1000.0/rates[i]/planned;
+                    double span=durations[i]/1e6/rates[i];
+                    int incoming=i>0?items.get(i-1).transition:0,outgoing=i+1<count?item.transition:0;
+                    double a=incoming==0?0:BoundaryEffect.half(items.get(i-1).transitionSeconds,durations[i-1]/1e6/rates[i-1],span);
+                    double b=outgoing==0?0:BoundaryEffect.half(item.transitionSeconds,span,durations[i+1]/1e6/rates[i+1]);
+                    final long cueStart=cueStarts[i];
+                    boolean fx=incoming!=0||outgoing!=0||(exportInset!=null&&exportInset.start<cueStarts[i+1]&&exportInset.end>cueStart)||exportTitles.overlaps(cueStart,cueStarts[i+1]);
+                    TimedMedia.decode(this,item.uri,item.sourceFormat==SourceFormat.GIF,item.still(),start,end,hz,planned,decode[0],decode[1],
+                            this::isCancellationRequested,(bitmap,index,expected,pts)->{
+                                checkCancelled();
+                                try{FrameEditor.drawBitmap(canvas,bitmap,Color.TRANSPARENT,localEdits,localPaint);Spot.finish(frame,bitmap,localEdits);}
+                                finally{bitmap.recycle();}
+                                if(item.reversed&&outgoing>=6&&index==0)effects.remember(frame,true);
+                                int desired=item.isVideo()?(int)Math.min(planned,1+Math.round((pts-start)*hz/1e6)):index+1;
+                                int emitCount=Math.max(0,desired-produced[0]);
+                                if(!fx){
+                                    int[] px=new int[w*h];
+                                    frame.getPixels(px,0,w,0,0,w,h);
+                                    lastPixels[0]=px;
+                                    if(emitCount>0){
+                                        pipeline.submit(px,delay,emitCount);
+                                        produced[0]+=emitCount;
+                                    }
+                                }else{
+                                    while(produced[0]<desired){
+                                        double pos=(produced[0]+.5)*span/planned;if(item.reversed)pos=span-pos;
+                                        int[] px=new int[w*h];
+                                        effects.apply(frame,BoundaryEffect.color(incoming,outgoing,a,b,span,pos),exportTitles,
+                                            cueStart+Math.round((item.reversed?planned-1-produced[0]:produced[0])*span*1e6/planned)).getPixels(px,0,w,0,0,w,h);
+                                        pipeline.submit(px,delay,1);
+                                        produced[0]++;
+                                    }
+                                }
+                            });
+                    if(produced[0]==0)throw new IOException("无法读取画面："+item.name);
+                    if(produced[0]<planned){
+                        int remain=planned-produced[0];
+                        if(!fx && lastPixels[0]!=null){
                             checkCancelled();
-                            try{FrameEditor.drawBitmap(canvas,bitmap,Color.TRANSPARENT,localEdits,localPaint);Spot.finish(frame,bitmap,localEdits);}
-                            finally{bitmap.recycle();}
-                            if(item.reversed&&outgoing>=6&&index==0)effects.remember(frame,true);
-                            if(!fx){frame.getPixels(pixels,0,w,0,0,w,h);encoder.indexPixels(pixels,indexed);}
-                            int desired=item.isVideo()?(int)Math.min(planned,1+Math.round((pts-start)*hz/1e6)):index+1;
-                            while(produced[0]<desired){
-                                if(fx){double pos=(produced[0]+.5)*span/planned;if(item.reversed)pos=span-pos;
-                                    effects.apply(frame,BoundaryEffect.color(incoming,outgoing,a,b,span,pos),exportTitles,
-                                        cueStart+Math.round((item.reversed?planned-1-produced[0]:produced[0])*span*1e6/planned)).getPixels(pixels,0,w,0,0,w,h);encoder.indexPixels(pixels,indexed);}
-                                if(store==null)writer.offer(indexed,delay);else store.add(indexed);
+                            pipeline.submit(lastPixels[0],delay,remain);
+                            produced[0]=planned;
+                        }else{
+                            while(produced[0]<planned){
+                                checkCancelled();
+                                double pos=(produced[0]+.5)*span/planned;if(item.reversed)pos=span-pos;
+                                int[] px=new int[w*h];
+                                effects.apply(frame,BoundaryEffect.color(incoming,outgoing,a,b,span,pos),exportTitles,
+                                        cueStart+Math.round((item.reversed?planned-1-produced[0]:produced[0])*span*1e6/planned)).getPixels(px,0,w,0,0,w,h);
+                                pipeline.submit(px,delay,1);
                                 produced[0]++;
                             }
-                            int n=base+produced[0];
-                            updateProgress((int)((store==null?980L:450L)*n/offsets[count]),"处理画面 "+n+" / "+offsets[count]);
-                        });
-                if(produced[0]==0)throw new IOException("无法读取画面："+item.name);
-                while(produced[0]<planned){
-                    checkCancelled();if(fx){double pos=(produced[0]+.5)*span/planned;if(item.reversed)pos=span-pos;
-                        effects.apply(frame,BoundaryEffect.color(incoming,outgoing,a,b,span,pos),exportTitles,
-                                        cueStart+Math.round((item.reversed?planned-1-produced[0]:produced[0])*span*1e6/planned)).getPixels(pixels,0,w,0,0,w,h);encoder.indexPixels(pixels,indexed);}
-                    produced[0]++;if(store==null)writer.offer(indexed,delay);else store.add(indexed);
+                        }
+                    }
+                    if(outgoing>=6){if(item.reversed)effects.endReverse();else effects.remember(frame,false);}
                 }
-                if(outgoing>=6){if(item.reversed)effects.endReverse();else effects.remember(frame,false);}
+                pipeline.flush();
             }
             if(store!=null){
                 long written=0;
@@ -13617,7 +13917,8 @@ public class MainActivity extends Activity {
                     bitmap.recycle();
                 }
             } else {
-                int workers = Math.max(2, Math.min(3, Runtime.getRuntime().availableProcessors() - 1));
+                int workers = Math.min(total, batchImageWorkerCount());
+                long perWorkerCap = Math.min(40_000_000L, workerPixelBudget(workers));
                 ExecutorService imgPool = Executors.newFixedThreadPool(workers);
                 ArrayDeque<Future<Object[]>> window = new ArrayDeque<>();
                 int written = 0;
@@ -13628,7 +13929,7 @@ public class MainActivity extends Activity {
                         window.addLast(imgPool.submit(() -> {
                             checkCancelled();
                             int[] bounds = rasterExportBounds(item.uri, false);
-                            Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 40_000_000L);
+                            Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], perWorkerCap);
                             checkCancelled();
                             if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
                             try {
@@ -13689,7 +13990,7 @@ public class MainActivity extends Activity {
     /** Builds the square PNG frames for one image, in ascending icon sizes. */
     private List<IcoWriter.Frame> icoFramesFor(SelectedItem item) throws Exception {
         int[] bounds = rasterExportBounds(item.uri,false);
-        Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], 40_000_000L);
+        Bitmap bitmap = decodeBitmap(item.uri, bounds[0], bounds[1], effectiveDecodePixelCap(40_000_000L));
         checkCancelled();
         if (bitmap == null) throw new IOException("无法解码图片：" + item.name);
         try {
@@ -13905,12 +14206,12 @@ public class MainActivity extends Activity {
     }
 
     private boolean isSmartResolution() {
-        ConversionSettings settings = runningSettings;
+        ConversionSettings settings = effectiveRunningSettings();
         return settings != null && settings.resolutionPosition == 0;
     }
 
     private AnimationEdits currentAnimationEdits() {
-        ConversionSettings settings = runningSettings;
+        ConversionSettings settings = effectiveRunningSettings();
         if (settings != null && settings.edits != null) return settings.edits;
         return animationEdits == null ? freshAnimationEdits() : animationEdits;
     }
@@ -14044,16 +14345,18 @@ public class MainActivity extends Activity {
         if(sample!=null)sample.recycle();return size;
     }
     private int[] rasterExportBounds(Uri uri,boolean gifSafe)throws IOException{
-        if(runningSettings!=null){
-            int pos=runningSettings.resolutionPosition;
-            if(pos>=2&&pos<=6||pos==7&&(activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
+        ConversionSettings settings = effectiveRunningSettings();
+        long limit = effectiveActiveLimit();
+        if(settings!=null){
+            int pos=settings.resolutionPosition;
+            if(pos>=2&&pos<=6||pos==7&&(limit<=0||activeManualPlan&&!activeAdaptiveResolution)){
                 int[] original=readRasterDimensions(uri);return selectedBounds(original[0],original[1],gifSafe);
             }
         }
         return selectedBounds(0,0,gifSafe);
     }
     private int[] selectedBounds(int sourceWidth, int sourceHeight, boolean gifSafe) {
-        ConversionSettings settings = runningSettings;
+        ConversionSettings settings = effectiveRunningSettings();
         int position = settings != null ? settings.resolutionPosition
                 : actualResolution(resolutionSpinner.getSelectedItemPosition());
         return outputBounds(sourceWidth,sourceHeight,gifSafe,position,
@@ -14087,8 +14390,10 @@ public class MainActivity extends Activity {
                 break;
         }
         if(position>=2&&position<=6){int[] preset=ResolutionPolicy.presetBounds(position,sourceWidth,sourceHeight);width=preset[0];height=preset[1];}
+        ConversionSettings curSettings = effectiveRunningSettings();
+        long curLimit = effectiveActiveLimit();
         if(position==7&&ResolutionPolicy.exceeded(sourceWidth,sourceHeight,customW,customH)
-                &&(runningSettings==null||activeLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
+                &&(curSettings==null||curLimit<=0||activeManualPlan&&!activeAdaptiveResolution)){
             width=sourceWidth;height=sourceHeight;
         }
         if (gifSafe) return gifMemorySafeBounds(width, height);
@@ -15260,6 +15565,7 @@ public class MainActivity extends Activity {
     }
 
     private synchronized void updateProgress(int progress, String message) {
+        if (Boolean.TRUE.equals(suppressWorkerProgress.get())) return;
         int localProgress = clamp(progress, 0, 1000);
         int mappedProgress = progressMapStart
                 + (int) (localProgress * (long) progressMapSpan / 1000L);
@@ -15407,8 +15713,9 @@ public class MainActivity extends Activity {
     }
 
     private File cacheFile(String extension) {
-        File file = new File(getCacheDir(), "converted_" + System.nanoTime() + extension);
-        activeWorkFile = file;
+        File file = new File(getCacheDir(),
+                "converted_" + System.nanoTime() + "_" + cacheFileSeq.incrementAndGet() + extension);
+        if (!Boolean.TRUE.equals(suppressWorkerProgress.get())) activeWorkFile = file;
         return file;
     }
 
@@ -16322,7 +16629,7 @@ public class MainActivity extends Activity {
                 }));
         items.add(new OtherFeatureItem(
                 "文档扫描",
-                "自动拉直 · 去阴影",
+                "一键导出黑白文档",
                 () -> {
                     if (docScanDialog != null) docScanDialog.dismiss();
                     docScanDialog = new DocScanDialog();
@@ -16429,7 +16736,7 @@ public class MainActivity extends Activity {
         private volatile boolean closed;
         private File pendingCameraFile;
         private String markText = "";
-        private int markStyle;
+        private int markStyle, markScope;
         private final String[] markLabels = {"斜向平铺", "横向平铺", "居中斜排", "右下角"};
 
         private final class PageHolder extends RecyclerView.ViewHolder {
@@ -16454,7 +16761,8 @@ public class MainActivity extends Activity {
                         getImageMatrix().mapRect(bounds);
                         bounds.offset(getPaddingLeft(), getPaddingTop());
                         DocumentScanner.drawStrength(canvas,bounds,page.plain,page.thumb,strengths[filterMode],boost);
-                        if (!markText.isEmpty()) DocumentScanner.drawWatermark(canvas,bounds,markText,markStyle);
+                        if (!markText.isEmpty() && DocumentScanner.includesPage(markScope,getBindingAdapterPosition(),pages.size()))
+                            DocumentScanner.drawWatermark(canvas,bounds,markText,markStyle);
                     }
                 };
                 image.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -16505,6 +16813,7 @@ public class MainActivity extends Activity {
                 holder.itemView.setAlpha(pages.get(pos) == draggedPage ? .34f : 1f);
                 holder.image.setTag(pages.get(pos));
                 holder.image.setImageBitmap(pages.get(pos).thumb);
+                holder.image.invalidate();
                 holder.number(pos);
             }
             @Override public void onViewAttachedToWindow(PageHolder holder) {
@@ -16648,7 +16957,8 @@ public class MainActivity extends Activity {
                     c.drawRoundRect(box.left-dp(4),box.top-dp(4),box.right+dp(4),box.bottom+dp(4),dp(7),dp(7),pen);
                     pen.setFilterBitmap(true);
                     DocumentScanner.drawStrength(c,box,draggedPage.plain,src,strengths[filterMode],boost);
-                    if (!markText.isEmpty()) DocumentScanner.drawWatermark(c,box,markText,markStyle);
+                    if (!markText.isEmpty() && DocumentScanner.includesPage(markScope,pages.indexOf(draggedPage),pages.size()))
+                        DocumentScanner.drawWatermark(c,box,markText,markStyle);
                     if (gap<0) return;
                     float y = Math.min(rv.getHeight()-dp(5), Math.max(dp(5), lineY));
                     float l = dp(17), r = rv.getWidth() - l;
@@ -16796,7 +17106,10 @@ public class MainActivity extends Activity {
             // Bottom export row
             LinearLayout bottomBar = horizontalRow();
             bottomBar.setPadding(dp(14), dp(8), dp(14), dp(14));
-            exportImgBtn = createButton("保存主界面", true);
+            exportImgBtn = createButton("保存到主界面", true);
+            exportImgBtn.setSingleLine(true);
+            exportImgBtn.setPadding(dp(3),0,dp(3),0);
+            exportImgBtn.setAutoSizeTextTypeUniformWithConfiguration(10,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             exportImgBtn.setOnClickListener(v -> startExport(false));
             exportPdfBtn = createButton("导出 PDF", true);
             exportPdfBtn.setOnClickListener(v -> startExport(true));
@@ -16918,9 +17231,41 @@ public class MainActivity extends Activity {
             input.setText(markText);
             input.setSelection(markText.length());
             body.addView(input, matchWrap());
-            TextView hint = text("样式 · 应用于全部页面", 13, SECONDARY_TEXT, false);
-            hint.setPadding(0, dp(10), 0, dp(3));
-            body.addView(hint, matchWrap());
+            int[] scope = {markScope};
+            LinearLayout scopeRow = horizontalRow();
+            scopeRow.setGravity(Gravity.CENTER_VERTICAL);
+            scopeRow.addView(text("样式 · ",13,SECONDARY_TEXT,false),new LinearLayout.LayoutParams(-2,-2));
+            TextView scopeText = text(DocumentScanner.SCOPE_NAMES[scope[0]],13,SECONDARY_TEXT,false);
+            scopeRow.addView(scopeText,new LinearLayout.LayoutParams(-2,-2));
+            View arrow = new View(MainActivity.this) {
+                final Paint pen = new Paint(Paint.ANTI_ALIAS_FLAG);
+                final android.graphics.Path path = new android.graphics.Path();
+                @Override protected void onDraw(Canvas c) {
+                    float x=getWidth()*.5f,y=getHeight()*.5f;
+                    pen.setColor(SECONDARY_TEXT);
+                    path.rewind();
+                    path.moveTo(x-dp(5),y-dp(2));
+                    path.lineTo(x+dp(5),y-dp(2));
+                    path.lineTo(x,y+dp(3));
+                    path.close();
+                    c.drawPath(path,pen);
+                }
+            };
+            scopeRow.addView(arrow,new LinearLayout.LayoutParams(dp(22),dp(24)));
+            scopeRow.setOnClickListener(anchor -> {
+                PopupMenu popup=new PopupMenu(MainActivity.this,anchor);
+                for(int i=0;i<DocumentScanner.SCOPE_NAMES.length;i++)
+                    popup.getMenu().add(1,i,i,DocumentScanner.SCOPE_NAMES[i]);
+                popup.getMenu().setGroupCheckable(1,true,true);
+                popup.getMenu().findItem(scope[0]).setChecked(true);
+                popup.setOnMenuItemClickListener(item -> {
+                    scope[0]=item.getItemId();
+                    scopeText.setText(DocumentScanner.SCOPE_NAMES[scope[0]]);
+                    return true;
+                });
+                popup.show();
+            });
+            body.addView(scopeRow,new LinearLayout.LayoutParams(-1,dp(40)));
             int[] choice = {markStyle};
             View[] tiles = new View[4];
             TextView[] labels = new TextView[4];
@@ -16977,10 +17322,11 @@ public class MainActivity extends Activity {
                     .setPositiveButton("确认",(d,which) -> {
                         markText=input.getText().toString().trim();
                         markStyle=choice[0];
+                        markScope=scope[0];
                         adapter.notifyDataSetChanged();
                     });
             if (!markText.isEmpty()) builder.setNeutralButton("移除水印", (d,i) -> {
-                markText="";
+                markText=""; markScope=0;
                 adapter.notifyDataSetChanged();
             });
             AlertDialog box = builder.show();
@@ -17046,39 +17392,96 @@ public class MainActivity extends Activity {
             refreshUi();
             executor.submit(() -> {
                 List<Page> added = new ArrayList<>();
-                String problem = null;
-                for (Uri u : uris) {
-                    if (closed) break;
-                    Bitmap raw = null;
+                final String[] problem = {null};
+                int workers = uris.size() > 1 ? Math.min(uris.size(), Math.min(3, batchImageWorkerCount())) : 1;
+                if (workers <= 1) {
+                    for (Uri u : uris) {
+                        if (closed) break;
+                        Bitmap raw = null;
+                        try {
+                            Page p = new Page();
+                            p.uri = u;
+                            p.camera = capture;
+                            raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
+                            if (raw == null) throw new IOException("图片读取失败");
+                            p.detected = DocumentScanner.detectDocument(raw);
+                            if (p.detected != null) {
+                                Bitmap warped = DocumentScanner.warpDocument(raw, p.detected);
+                                if (warped != null && warped != raw) { raw.recycle(); raw=warped; }
+                            }
+                            Bitmap filtered = DocumentScanner.applyFilter(raw, mode);
+                            p.plain = thumbnail(raw);
+                            p.thumb = filtered==raw ? p.plain : thumbnail(filtered);
+                            raw = null;
+                            added.add(p);
+                        } catch (Throwable error) {
+                            problem[0] = safeMessage(error);
+                            if (error instanceof OutOfMemoryError) break;
+                        } finally { if (raw != null) raw.recycle(); }
+                    }
+                } else {
+                    ExecutorService pool = Executors.newFixedThreadPool(workers);
+                    ArrayDeque<Future<Page>> window = new ArrayDeque<>();
                     try {
-                        Page p = new Page();
-                        p.uri = u;
-                        p.camera = capture;
-                        raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
-                        if (raw == null) throw new IOException("图片读取失败");
-                        p.detected = DocumentScanner.detectDocument(raw);
-                        if (p.detected != null) {
-                            Bitmap warped = DocumentScanner.warpDocument(raw, p.detected);
-                            if (warped != null && warped != raw) { raw.recycle(); raw=warped; }
+                        for (Uri u : uris) {
+                            if (closed) break;
+                            window.addLast(pool.submit(() -> {
+                                if (closed) return null;
+                                Bitmap raw = null;
+                                try {
+                                    Page p = new Page();
+                                    p.uri = u;
+                                    p.camera = capture;
+                                    raw = IdCardProcessor.decodeOrientedBitmap(MainActivity.this, u, 2200);
+                                    if (raw == null) throw new IOException("图片读取失败");
+                                    p.detected = DocumentScanner.detectDocument(raw);
+                                    if (p.detected != null) {
+                                        Bitmap warped = DocumentScanner.warpDocument(raw, p.detected);
+                                        if (warped != null && warped != raw) { raw.recycle(); raw = warped; }
+                                    }
+                                    Bitmap filtered = DocumentScanner.applyFilter(raw, mode);
+                                    p.plain = thumbnail(raw);
+                                    p.thumb = filtered == raw ? p.plain : thumbnail(filtered);
+                                    raw = null;
+                                    return p;
+                                } finally { if (raw != null) raw.recycle(); }
+                            }));
+                            if (window.size() >= workers) {
+                                try {
+                                    Page p = window.removeFirst().get();
+                                    if (p != null) added.add(p);
+                                } catch (Throwable err) {
+                                    Throwable cause = err instanceof java.util.concurrent.ExecutionException && err.getCause() != null ? err.getCause() : err;
+                                    problem[0] = safeMessage(cause);
+                                    if (cause instanceof OutOfMemoryError) break;
+                                }
+                            }
                         }
-                        Bitmap filtered = DocumentScanner.applyFilter(raw, mode);
-                        p.plain = thumbnail(raw);
-                        p.thumb = filtered==raw ? p.plain : thumbnail(filtered);
-                        raw = null;
-                        added.add(p);
-                    } catch (Throwable error) {
-                        problem = safeMessage(error);
-                        if (error instanceof OutOfMemoryError) break;
-                    } finally { if (raw != null) raw.recycle(); }
+                        while (!window.isEmpty()) {
+                            try {
+                                Page p = window.removeFirst().get();
+                                if (p != null) added.add(p);
+                            } catch (Throwable err) {
+                                Throwable cause = err instanceof java.util.concurrent.ExecutionException && err.getCause() != null ? err.getCause() : err;
+                                problem[0] = safeMessage(cause);
+                                if (cause instanceof OutOfMemoryError) break;
+                            }
+                        }
+                    } finally {
+                        for (Future<Page> f : window) f.cancel(true);
+                        pool.shutdownNow();
+                    }
                 }
                 if (capture != null && added.isEmpty()) capture.delete();
-                final String issue = problem;
+                final String problemStr = problem[0];
+                final String issue = problemStr;
                 runOnUiThread(() -> {
                     loading = false;
                     if (closed || !dialog.isShowing()) { for (Page p : added) p.dispose(); return; }
                     int first = pages.size();
                     pages.addAll(added);
                     adapter.notifyItemRangeInserted(first, added.size());
+                    if (first>0 && !added.isEmpty()) adapter.notifyItemChanged(first-1);
                     refreshUi();
                     if (issue != null) toast("未能读取 " + (uris.size()-added.size()) + " 张图片：" + issue);
                 });
@@ -17096,8 +17499,24 @@ public class MainActivity extends Activity {
             refreshUi();
             executor.submit(() -> {
                 try {
-                    List<Bitmap> thumbs = new ArrayList<>();
-                    for (Page p : snap) thumbs.add(mode==0 ? p.plain : thumbnail(render(p,mode,100,"",0)));
+                    List<Bitmap> thumbs = new ArrayList<>(snap.size());
+                    int workers = mode == 0 || snap.size() <= 1 ? 1 : Math.min(snap.size(), Math.min(3, batchImageWorkerCount()));
+                    if (workers <= 1) {
+                        for (Page p : snap) thumbs.add(mode == 0 ? p.plain : thumbnail(render(p, mode, 100, "", 0)));
+                    } else {
+                        ExecutorService pool = Executors.newFixedThreadPool(workers);
+                        ArrayDeque<Future<Bitmap>> window = new ArrayDeque<>();
+                        try {
+                            for (Page p : snap) {
+                                window.addLast(pool.submit(() -> thumbnail(render(p, mode, 100, "", 0))));
+                                if (window.size() >= workers) thumbs.add(window.removeFirst().get());
+                            }
+                            while (!window.isEmpty()) thumbs.add(window.removeFirst().get());
+                        } finally {
+                            for (Future<Bitmap> f : window) f.cancel(true);
+                            pool.shutdownNow();
+                        }
+                    }
                     runOnUiThread(() -> {
                         if (closed || !dialog.isShowing()) return;
                         for (int i=0; i<snap.size(); i++) snap.get(i).thumb = thumbs.get(i);
@@ -17135,7 +17554,7 @@ public class MainActivity extends Activity {
             countText.setText(loading ? "正在处理…" : (empty ? "" : "共 " + pages.size() + " 页 · ") + "点击图像可编辑");
             if (!exporting) {
                 exportPdfBtn.setText("导出 PDF");
-                exportImgBtn.setText("保存主界面");
+                exportImgBtn.setText("保存到主界面");
             }
             strengthBar.setEnabled(!loading && !exporting);
             exportPdfBtn.setEnabled(ready);
@@ -17149,6 +17568,7 @@ public class MainActivity extends Activity {
             pages.remove(idx).dispose();
             adapter.notifyItemRemoved(idx);
             adapter.notifyItemRangeChanged(idx, pages.size()-idx);
+            if (idx>0 && idx==pages.size()) adapter.notifyItemChanged(idx-1);
             refreshUi();
         }
 
@@ -17250,7 +17670,7 @@ public class MainActivity extends Activity {
             else cropView.setBitmap(source, null);
 
             final CornerView cornerView = new CornerView(MainActivity.this,
-                    previous != null ? previous : source, previous != null ? new double[]{0,0,1,0,1,1,0,1} : p.detected);
+                    previous != null ? previous : source, previous != null || p.detected == null ? new double[]{0,0,1,0,1,1,0,1} : p.detected);
             cornerView.setVisibility(View.GONE);
             stage.addView(cropView, new FrameLayout.LayoutParams(-1, -1));
             stage.addView(cornerView, new FrameLayout.LayoutParams(-1, -1));
@@ -17349,29 +17769,80 @@ public class MainActivity extends Activity {
             final List<Page> snap = new ArrayList<>(pages);
             final int mode = filterMode, style = markStyle, strength = strengths[mode];
             final String mark = markText;
+            final int scope = markScope;
             executor.submit(() -> {
                 List<File> files = new ArrayList<>();
                 try {
                     checkOpen();
                     if (asPdf) files.add(File.createTempFile("document_", ".pdf", getCacheDir()));
                     try (SimplePdfWriter pdf = asPdf ? new SimplePdfWriter(files.get(0)) : null) {
-                        for (Page p : snap) {
-                            Bitmap bmp = render(p,mode,strength,mark,style);
+                        int workers = snap.size() > 1 ? Math.min(snap.size(), Math.min(3, batchImageWorkerCount())) : 1;
+                        if (workers <= 1) {
+                            for (int i = 0; i < snap.size(); i++) {
+                                String text = DocumentScanner.includesPage(scope, i, snap.size()) ? mark : "";
+                                Bitmap bmp = render(snap.get(i), mode, strength, text, style);
+                                try {
+                                    checkOpen();
+                                    if (pdf != null) {
+                                        ByteArrayOutputStream jpeg = new ByteArrayOutputStream(256 * 1024);
+                                        if (!bmp.compress(Bitmap.CompressFormat.JPEG, 92, jpeg)) throw new IOException("PDF 页面编码失败");
+                                        double scale = Math.min(595.0 / bmp.getWidth(), 14400.0 / bmp.getHeight());
+                                        int pw = Math.max(1, (int) Math.round(scale * bmp.getWidth()));
+                                        int ph = Math.max(1, (int) Math.round(scale * bmp.getHeight()));
+                                        pdf.writePage(jpeg.toByteArray(), bmp.getWidth(), bmp.getHeight(), pw, ph);
+                                    } else {
+                                        File out = File.createTempFile("document_", ".png", getCacheDir());
+                                        files.add(out);
+                                        writeScanPng(bmp, out);
+                                    }
+                                } finally { bmp.recycle(); }
+                            }
+                        } else {
+                            ExecutorService pool = Executors.newFixedThreadPool(workers);
+                            ArrayDeque<Future<Object[]>> window = new ArrayDeque<>();
                             try {
-                                checkOpen();
-                                if (pdf != null) {
-                                    ByteArrayOutputStream jpeg = new ByteArrayOutputStream(256 * 1024);
-                                    if (!bmp.compress(Bitmap.CompressFormat.JPEG,92,jpeg)) throw new IOException("PDF 页面编码失败");
-                                    double scale = Math.min(595.0/bmp.getWidth(),14400.0/bmp.getHeight());
-                                    int pw = Math.max(1,(int)Math.round(scale*bmp.getWidth()));
-                                    int ph = Math.max(1,(int)Math.round(scale*bmp.getHeight()));
-                                    pdf.writePage(jpeg.toByteArray(),bmp.getWidth(),bmp.getHeight(),pw,ph);
-                                } else {
-                                    File out = File.createTempFile("document_",".png",getCacheDir());
-                                    files.add(out);
-                                    writeScanPng(bmp,out);
+                                for (int i = 0; i < snap.size(); i++) {
+                                    checkOpen();
+                                    final int pageIdx = i;
+                                    window.addLast(pool.submit(() -> {
+                                        checkOpen();
+                                        String text = DocumentScanner.includesPage(scope, pageIdx, snap.size()) ? mark : "";
+                                        Bitmap bmp = render(snap.get(pageIdx), mode, strength, text, style);
+                                        try {
+                                            checkOpen();
+                                            if (asPdf) {
+                                                ByteArrayOutputStream jpeg = new ByteArrayOutputStream(256 * 1024);
+                                                if (!bmp.compress(Bitmap.CompressFormat.JPEG, 92, jpeg)) throw new IOException("PDF 页面编码失败");
+                                                double scale = Math.min(595.0 / bmp.getWidth(), 14400.0 / bmp.getHeight());
+                                                int pw = Math.max(1, (int) Math.round(scale * bmp.getWidth()));
+                                                int ph = Math.max(1, (int) Math.round(scale * bmp.getHeight()));
+                                                return new Object[]{jpeg.toByteArray(), bmp.getWidth(), bmp.getHeight(), pw, ph};
+                                            } else {
+                                                File out = File.createTempFile("document_", ".png", getCacheDir());
+                                                writeScanPng(bmp, out);
+                                                return new Object[]{out};
+                                            }
+                                        } finally { bmp.recycle(); }
+                                    }));
+                                    if (window.size() >= workers) {
+                                        Object[] res = window.removeFirst().get();
+                                        if (pdf != null) pdf.writePage((byte[]) res[0], (Integer) res[1], (Integer) res[2], (Integer) res[3], (Integer) res[4]);
+                                        else files.add((File) res[0]);
+                                    }
                                 }
-                            } finally { bmp.recycle(); }
+                                while (!window.isEmpty()) {
+                                    checkOpen();
+                                    Object[] res = window.removeFirst().get();
+                                    if (pdf != null) pdf.writePage((byte[]) res[0], (Integer) res[1], (Integer) res[2], (Integer) res[3], (Integer) res[4]);
+                                    else files.add((File) res[0]);
+                                }
+                            } catch (java.util.concurrent.ExecutionException ee) {
+                                if (ee.getCause() instanceof Exception) throw (Exception) ee.getCause();
+                                throw new IOException(ee.getCause());
+                            } finally {
+                                for (Future<Object[]> f : window) f.cancel(true);
+                                pool.shutdownNow();
+                            }
                         }
                         if (pdf != null) pdf.finish();
                     }
@@ -18840,6 +19311,759 @@ final class LameNative {
     static native void close(long handle);
 }
 ''',
+    'app/src/main/jni/gif_jni.c': r'''#include <jni.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define GIF_PALETTE_EXTRA 769
+#define GIF_HIST_SIZE 32768
+#define GIF_EXACT_HASH 1024
+#define GIF_EXACT_MASK 1023
+
+#define LZW_MIN_CODE_SIZE 8
+#define LZW_CLEAR_CODE 256
+#define LZW_END_CODE 257
+#define LZW_FIRST_CODE 258
+#define LZW_MAX_CODE 4095
+#define LZW_HASH_SIZE 8192
+#define LZW_HASH_MASK 8191
+
+typedef struct {
+    int begin;
+    int end;
+    int shift;
+    int center;
+    double score;
+} ColorBox;
+
+typedef struct {
+    uint32_t count;
+    uint32_t r;
+    uint32_t g;
+    uint32_t b;
+} HistBin;
+
+typedef struct {
+    HistBin hist[GIF_HIST_SIZE];
+    int32_t bins[GIF_HIST_SIZE];
+    uint8_t mapped[GIF_HIST_SIZE];
+    int32_t exactKeys[GIF_EXACT_HASH];
+    uint8_t exactVals[GIF_EXACT_HASH];
+    ColorBox boxes[256];
+    int lastUsed;
+
+    uint32_t lzwKeys[LZW_HASH_SIZE];
+    uint16_t lzwVals[LZW_HASH_SIZE];
+    uint32_t lzwEpoch;
+} GifNativeContext;
+
+static inline uint32_t rgb_bin(uint32_t c) {
+    return ((c >> 9) & 31744u) | ((c >> 6) & 992u) | ((c >> 3) & 31u);
+}
+
+static void measure_box(GifNativeContext *ctx, ColorBox *box, int from, int to) {
+    box->begin = from;
+    box->end = to;
+    box->score = 0.0;
+    if (to - from < 2) return;
+
+    uint64_t sum0 = 0, sq0 = 0;
+    uint64_t sum5 = 0, sq5 = 0;
+    uint64_t sum10 = 0, sq10 = 0;
+    uint64_t w = 0;
+    int min0 = 31, max0 = 0;
+    int min5 = 31, max5 = 0;
+    int min10 = 31, max10 = 0;
+
+    const int32_t *bins = ctx->bins;
+    const HistBin *hist = ctx->hist;
+
+    for (int i = from; i < to; i++) {
+        int k = bins[i];
+        uint64_t weight = hist[k].count;
+        int v0 = k & 31;
+        int v5 = (k >> 5) & 31;
+        int v10 = (k >> 10) & 31;
+        if (v0 < min0) min0 = v0;
+        if (v0 > max0) max0 = v0;
+        if (v5 < min5) min5 = v5;
+        if (v5 > max5) max5 = v5;
+        if (v10 < min10) min10 = v10;
+        if (v10 > max10) max10 = v10;
+        sum0 += (uint64_t)v0 * weight;
+        sq0 += (uint64_t)(v0 * v0) * weight;
+        sum5 += (uint64_t)v5 * weight;
+        sq5 += (uint64_t)(v5 * v5) * weight;
+        sum10 += (uint64_t)v10 * weight;
+        sq10 += (uint64_t)(v10 * v10) * weight;
+        w += weight;
+    }
+    if (w == 0) return;
+
+    double invW = 1.0 / (double)w;
+    if (min0 < max0) {
+        double e = (double)sq0 - (double)sum0 * (double)sum0 * invW;
+        if (e > box->score) {
+            box->score = e;
+            box->shift = 0;
+            int c = (int)(sum0 / w);
+            box->center = c < max0 - 1 ? c : max0 - 1;
+        }
+    }
+    if (min5 < max5) {
+        double e = ((double)sq5 - (double)sum5 * (double)sum5 * invW) * 1.35;
+        if (e > box->score) {
+            box->score = e;
+            box->shift = 5;
+            int c = (int)(sum5 / w);
+            box->center = c < max5 - 1 ? c : max5 - 1;
+        }
+    }
+    if (min10 < max10) {
+        double e = ((double)sq10 - (double)sum10 * (double)sum10 * invW) * 1.1;
+        if (e > box->score) {
+            box->score = e;
+            box->shift = 10;
+            int c = (int)(sum10 / w);
+            box->center = c < max10 - 1 ? c : max10 - 1;
+        }
+    }
+}
+
+static void quantize_frame(GifNativeContext *ctx, const uint32_t *pixels, uint8_t *out, int n) {
+    memset(out + n, 0, GIF_PALETTE_EXTRA);
+    memset(ctx->exactKeys, 0xFF, sizeof(ctx->exactKeys));
+
+    int transparent = 0;
+    int colors = 0;
+    int32_t *exactKeys = ctx->exactKeys;
+    uint8_t *exactVals = ctx->exactVals;
+
+    for (int i = 0; i < n; i++) {
+        uint32_t c = pixels[i];
+        if ((c >> 24) < 128u) {
+            transparent = 1;
+            out[i] = 255;
+            if (colors > 255) break;
+        } else {
+            int32_t key = (int32_t)(c & 0x00FFFFFFu);
+            uint32_t slot = ((uint32_t)key * 0x9E3779B9u) >> 22;
+            while (exactKeys[slot] != -1 && exactKeys[slot] != key) {
+                slot = (slot + 1u) & GIF_EXACT_MASK;
+            }
+            if (exactKeys[slot] == -1) {
+                if (colors >= (transparent ? 255 : 256)) {
+                    colors = 257;
+                    break;
+                }
+                exactKeys[slot] = key;
+                exactVals[slot] = (uint8_t)colors;
+                uint8_t *pal = out + n + colors * 3;
+                pal[0] = (uint8_t)(c >> 16);
+                pal[1] = (uint8_t)(c >> 8);
+                pal[2] = (uint8_t)c;
+                colors++;
+            }
+            out[i] = exactVals[slot];
+        }
+    }
+    if (colors <= (transparent ? 255 : 256)) {
+        out[n + 768] = (uint8_t)(transparent ? 1 : 0);
+        return;
+    }
+
+    memset(out + n, 0, GIF_PALETTE_EXTRA);
+    HistBin *hist = ctx->hist;
+    int32_t *bins = ctx->bins;
+
+    for (int i = 0; i < ctx->lastUsed; i++) {
+        hist[bins[i]].count = 0;
+    }
+    ctx->lastUsed = 0;
+
+    int used = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t c = pixels[i];
+        if ((c >> 24) < 128u) {
+            transparent = 1;
+            continue;
+        }
+        uint32_t k = rgb_bin(c);
+        HistBin *hb = &hist[k];
+        if (hb->count++ == 0) {
+            bins[used++] = (int32_t)k;
+            hb->r = (c >> 16) & 255u;
+            hb->g = (c >> 8) & 255u;
+            hb->b = c & 255u;
+        } else {
+            hb->r += (c >> 16) & 255u;
+            hb->g += (c >> 8) & 255u;
+            hb->b += c & 255u;
+        }
+    }
+    ctx->lastUsed = used;
+
+    int maxColors = transparent ? 255 : 256;
+    int size = 1;
+    measure_box(ctx, &ctx->boxes[0], 0, used);
+
+    while (size < maxColors) {
+        ColorBox *best = &ctx->boxes[0];
+        for (int j = 1; j < size; j++) {
+            if (ctx->boxes[j].score > best->score) {
+                best = &ctx->boxes[j];
+            }
+        }
+        if (best->score == 0.0) break;
+
+        int lo = best->begin;
+        int hi = best->end;
+        int mid = lo;
+        int shift = best->shift;
+        int center = best->center;
+        for (int j = lo; j < hi; j++) {
+            if (((bins[j] >> shift) & 31) <= center) {
+                int32_t t = bins[j];
+                bins[j] = bins[mid];
+                bins[mid++] = t;
+            }
+        }
+        measure_box(ctx, best, lo, mid);
+        measure_box(ctx, &ctx->boxes[size++], mid, hi);
+    }
+
+    uint8_t *mapped = ctx->mapped;
+    for (int j = 0; j < size; j++) {
+        ColorBox *box = &ctx->boxes[j];
+        uint64_t r = 0, g = 0, b = 0, total = 0;
+        for (int i = box->begin; i < box->end; i++) {
+            int k = bins[i];
+            mapped[k] = (uint8_t)j;
+            const HistBin *hb = &hist[k];
+            r += hb->r;
+            g += hb->g;
+            b += hb->b;
+            total += hb->count;
+        }
+        if (total > 0) {
+            uint8_t *pal = out + n + j * 3;
+            pal[0] = (uint8_t)((r + total / 2) / total);
+            pal[1] = (uint8_t)((g + total / 2) / total);
+            pal[2] = (uint8_t)((b + total / 2) / total);
+        }
+    }
+
+    out[n + 768] = (uint8_t)(transparent ? 1 : 0);
+    if (!transparent) {
+        for (int i = 0; i < n; i++) {
+            out[i] = mapped[rgb_bin(pixels[i])];
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            uint32_t c = pixels[i];
+            out[i] = (c >> 24) < 128u ? 255 : mapped[rgb_bin(c)];
+        }
+    }
+}
+
+static int lzw_encode_frame(
+        GifNativeContext *ctx, const uint8_t *pixels, int length,
+        uint8_t *out, int outCapacity) {
+    if (length <= 0 || outCapacity < 8) return -2;
+
+    uint32_t *keys = ctx->lzwKeys;
+    uint16_t *vals = ctx->lzwVals;
+    uint8_t block[255];
+    int blockLen = 0;
+    uint64_t bitBuf = 0;
+    int bitCount = 0;
+    int outPos = 0;
+
+    out[outPos++] = (uint8_t)LZW_MIN_CODE_SIZE;
+
+    int codeSize = LZW_MIN_CODE_SIZE + 1;
+    int nextCode = LZW_FIRST_CODE;
+    int codeLimit = 1 << codeSize;
+    if (++ctx->lzwEpoch > 4095u) {
+        memset(keys, 0, sizeof(ctx->lzwKeys));
+        ctx->lzwEpoch = 1u;
+    }
+    uint32_t tag = ctx->lzwEpoch << 20;
+
+#define FLUSH_BLOCK() do { \
+    if (blockLen > 0) { \
+        if (outPos + 1 + blockLen > outCapacity) return -2; \
+        out[outPos++] = (uint8_t)blockLen; \
+        memcpy(out + outPos, block, (size_t)blockLen); \
+        outPos += blockLen; \
+        blockLen = 0; \
+    } \
+} while (0)
+
+#define WRITE_CODE(code_val) do { \
+    bitBuf |= ((uint64_t)(code_val)) << bitCount; \
+    bitCount += codeSize; \
+    while (bitCount >= 8) { \
+        block[blockLen++] = (uint8_t)(bitBuf & 0xFFu); \
+        bitBuf >>= 8; \
+        bitCount -= 8; \
+        if (blockLen == 255) { \
+            FLUSH_BLOCK(); \
+        } \
+    } \
+} while (0)
+
+    WRITE_CODE(LZW_CLEAR_CODE);
+
+    uint32_t prefix = pixels[0];
+    for (int i = 1; i < length; i++) {
+        uint32_t suffix = pixels[i];
+        uint32_t key = (prefix << 8) | suffix;
+        uint32_t storedKey = tag | key;
+        uint32_t slot = (key * 0x9E3779B9u) & LZW_HASH_MASK;
+        uint32_t cur;
+        while (((cur = keys[slot]) & 0xFFF00000u) == tag && cur != storedKey) {
+            slot = (slot + 1u) & LZW_HASH_MASK;
+        }
+        if (cur == storedKey) {
+            prefix = vals[slot];
+            continue;
+        }
+
+        WRITE_CODE(prefix);
+        if (nextCode <= LZW_MAX_CODE) {
+            keys[slot] = storedKey;
+            vals[slot] = (uint16_t)nextCode++;
+            if (nextCode > codeLimit && codeSize < 12) {
+                codeSize++;
+                codeLimit <<= 1;
+            }
+        } else {
+            WRITE_CODE(LZW_CLEAR_CODE);
+            if (++ctx->lzwEpoch > 4095u) {
+                memset(keys, 0, sizeof(ctx->lzwKeys));
+                ctx->lzwEpoch = 1u;
+            }
+            tag = ctx->lzwEpoch << 20;
+            codeSize = LZW_MIN_CODE_SIZE + 1;
+            nextCode = LZW_FIRST_CODE;
+            codeLimit = 1 << codeSize;
+        }
+        prefix = suffix;
+    }
+
+    WRITE_CODE(prefix);
+    if (nextCode == codeLimit && codeSize < 12) {
+        codeSize++;
+    }
+    WRITE_CODE(LZW_END_CODE);
+
+    if (bitCount > 0) {
+        block[blockLen++] = (uint8_t)(bitBuf & 0xFFu);
+        if (blockLen == 255) {
+            FLUSH_BLOCK();
+        }
+    }
+    FLUSH_BLOCK();
+
+    if (outPos >= outCapacity) return -2;
+    out[outPos++] = 0;
+
+#undef WRITE_CODE
+#undef FLUSH_BLOCK
+
+    return outPos;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_qi_formatconverter_GifNative_createContext(JNIEnv *env, jclass clazz) {
+    (void)env;
+    (void)clazz;
+    GifNativeContext *ctx = (GifNativeContext *)calloc(1, sizeof(GifNativeContext));
+    return (jlong)(intptr_t)ctx;
+}
+
+JNIEXPORT void JNICALL
+Java_com_qi_formatconverter_GifNative_destroyContext(JNIEnv *env, jclass clazz, jlong handle) {
+    (void)env;
+    (void)clazz;
+    GifNativeContext *ctx = (GifNativeContext *)(intptr_t)handle;
+    if (ctx) free(ctx);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_qi_formatconverter_GifNative_quantize(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jintArray pixelsArr, jbyteArray outArr, jint pixelCount) {
+    (void)clazz;
+    GifNativeContext *ctx = (GifNativeContext *)(intptr_t)handle;
+    if (!ctx || !pixelsArr || !outArr || pixelCount <= 0 || pixelCount > 16777216) return -1;
+    if ((*env)->GetArrayLength(env, pixelsArr) < pixelCount) return -1;
+    if ((*env)->GetArrayLength(env, outArr) < pixelCount + GIF_PALETTE_EXTRA) return -1;
+
+    jint *pixels = (*env)->GetIntArrayElements(env, pixelsArr, NULL);
+    if (!pixels) return -1;
+    jbyte *out = (*env)->GetByteArrayElements(env, outArr, NULL);
+    if (!out) {
+        (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
+        return -1;
+    }
+
+    quantize_frame(ctx, (const uint32_t *)pixels, (uint8_t *)out, (int)pixelCount);
+
+    (*env)->ReleaseByteArrayElements(env, outArr, out, 0);
+    (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
+    return 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_qi_formatconverter_GifNative_lzwEncode(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jbyteArray indexedArr, jint pixelCount, jbyteArray outArr, jint outCapacity) {
+    (void)clazz;
+    GifNativeContext *ctx = (GifNativeContext *)(intptr_t)handle;
+    if (!ctx || !indexedArr || !outArr || pixelCount <= 0 || outCapacity <= 0) return -1;
+    if ((*env)->GetArrayLength(env, indexedArr) < pixelCount) return -1;
+    if ((*env)->GetArrayLength(env, outArr) < outCapacity) return -1;
+
+    jbyte *indexed = (*env)->GetByteArrayElements(env, indexedArr, NULL);
+    if (!indexed) return -1;
+    jbyte *out = (*env)->GetByteArrayElements(env, outArr, NULL);
+    if (!out) {
+        (*env)->ReleaseByteArrayElements(env, indexedArr, indexed, JNI_ABORT);
+        return -1;
+    }
+
+    int written = lzw_encode_frame(
+            ctx, (const uint8_t *)indexed, (int)pixelCount, (uint8_t *)out, (int)outCapacity);
+
+    (*env)->ReleaseByteArrayElements(env, outArr, out, written > 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, indexedArr, indexed, JNI_ABORT);
+    return (jint)written;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_qi_formatconverter_GifNative_quantizeAndLzw(
+        JNIEnv *env, jclass clazz, jlong handle,
+        jintArray pixelsArr, jbyteArray outIndexedArr, jint pixelCount,
+        jbyteArray outLzwArr, jint outCapacity) {
+    (void)clazz;
+    GifNativeContext *ctx = (GifNativeContext *)(intptr_t)handle;
+    if (!ctx || !pixelsArr || !outIndexedArr || !outLzwArr
+            || pixelCount <= 0 || pixelCount > 16777216 || outCapacity <= 0) return -1;
+    if ((*env)->GetArrayLength(env, pixelsArr) < pixelCount) return -1;
+    if ((*env)->GetArrayLength(env, outIndexedArr) < pixelCount + GIF_PALETTE_EXTRA) return -1;
+    if ((*env)->GetArrayLength(env, outLzwArr) < outCapacity) return -1;
+
+    jint *pixels = (*env)->GetIntArrayElements(env, pixelsArr, NULL);
+    if (!pixels) return -1;
+    jbyte *indexed = (*env)->GetByteArrayElements(env, outIndexedArr, NULL);
+    if (!indexed) {
+        (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
+        return -1;
+    }
+    jbyte *lzw = (*env)->GetByteArrayElements(env, outLzwArr, NULL);
+    if (!lzw) {
+        (*env)->ReleaseByteArrayElements(env, outIndexedArr, indexed, JNI_ABORT);
+        (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
+        return -1;
+    }
+
+    quantize_frame(ctx, (const uint32_t *)pixels, (uint8_t *)indexed, (int)pixelCount);
+    int written = lzw_encode_frame(
+            ctx, (const uint8_t *)indexed, (int)pixelCount, (uint8_t *)lzw, (int)outCapacity);
+
+    (*env)->ReleaseByteArrayElements(env, outLzwArr, lzw, written > 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, outIndexedArr, indexed, 0);
+    (*env)->ReleaseIntArrayElements(env, pixelsArr, pixels, JNI_ABORT);
+    return (jint)written;
+}
+''',
+    'app/src/main/jni/Android.mk': r'''LOCAL_PATH := $(call my-dir)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := gif_jni
+LOCAL_SRC_FILES := gif_jni.c
+LOCAL_CFLAGS := -O3 -ffast-math -fvisibility=hidden -Wall
+include $(BUILD_SHARED_LIBRARY)
+''',
+    'app/src/main/jni/Application.mk': r'''APP_STL := none
+APP_PLATFORM := android-28
+APP_OPTIM := release
+''',
+    'app/src/main/java/com/qi/formatconverter/GifNative.java': r'''package com.qi.formatconverter;
+
+/** Optional JNI bridge to libgif_jni.so for native C 256-color quantization and LZW encoding. */
+final class GifNative {
+    private static volatile boolean loaded;
+    private static volatile boolean attempted;
+
+    static boolean isAvailable() {
+        if (!attempted) {
+            synchronized (GifNative.class) {
+                if (!attempted) {
+                    try {
+                        System.loadLibrary("gif_jni");
+                        loaded = true;
+                    } catch (Throwable ignored) {
+                        loaded = false;
+                    }
+                    attempted = true;
+                }
+            }
+        }
+        return loaded;
+    }
+
+    static native long createContext();
+
+    static native void destroyContext(long handle);
+
+    static native int quantize(long handle, int[] pixels, byte[] out, int pixelCount);
+
+    static native int lzwEncode(
+            long handle, byte[] indexed, int pixelCount, byte[] out, int outCapacity);
+
+    static native int quantizeAndLzw(
+            long handle, int[] pixels, byte[] outIndexed, int pixelCount,
+            byte[] outLzw, int outCapacity);
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/GifFramePipeline.java': r'''package com.qi.formatconverter;
+
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayDeque;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
+/**
+ * Bounded multi-threaded GIF frame quantization + LZW pipeline.
+ * Runs 2-4 worker threads (capped by heap budget) while preserving exact frame ordering.
+ */
+final class GifFramePipeline implements AutoCloseable {
+    interface FrameConsumer {
+        void accept(byte[] indexed, byte[] lzwBytes, double delayMs, int repeatCount) throws IOException;
+    }
+
+    private static final class Encoded {
+        final byte[] indexed;
+        final byte[] lzw;
+        final double delayMs;
+        final int repeatCount;
+
+        Encoded(byte[] indexed, byte[] lzw, double delayMs, int repeatCount) {
+            this.indexed = indexed;
+            this.lzw = lzw;
+            this.delayMs = delayMs;
+            this.repeatCount = repeatCount;
+        }
+    }
+
+    private final int pixelCount;
+    private final int frameBytes;
+    private final boolean preEncodeLzw;
+    private final FastGifEncoder.CancelCheck cancelCheck;
+    private final FrameConsumer consumer;
+    private final int maxInFlight;
+    private final ExecutorService pool;
+    private final ConcurrentLinkedQueue<FastGifEncoder.FrameCodec> codecs = new ConcurrentLinkedQueue<>();
+    private final ThreadLocal<FastGifEncoder.FrameCodec> threadCodec = new ThreadLocal<>();
+    private final ArrayDeque<Future<Encoded>> window = new ArrayDeque<>();
+    private FastGifEncoder.FrameCodec singleCodec;
+    private boolean closed;
+
+    GifFramePipeline(
+            int pixelCount,
+            boolean preEncodeLzw,
+            FastGifEncoder.CancelCheck cancelCheck,
+            FrameConsumer consumer) {
+        this.pixelCount = pixelCount;
+        this.frameBytes = pixelCount + GifPalette.EXTRA;
+        this.preEncodeLzw = preEncodeLzw;
+        this.cancelCheck = cancelCheck;
+        this.consumer = consumer;
+        int workers = computeWorkerCount(pixelCount, preEncodeLzw);
+        this.maxInFlight = workers;
+        if (workers > 1) {
+            this.pool = Executors.newFixedThreadPool(workers, r -> {
+                Thread t = new Thread(r, "gif-encode");
+                t.setDaemon(true);
+                return t;
+            });
+        } else {
+            this.pool = null;
+            this.singleCodec = new FastGifEncoder.FrameCodec(cancelCheck);
+        }
+    }
+
+    static int computeWorkerCount(int pixelCount, boolean preEncodeLzw) {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int target = cores >= 6 ? 4 : cores >= 4 ? 3 : cores >= 2 ? 2 : 1;
+        long maxMem = Runtime.getRuntime().maxMemory();
+        // Per in-flight frame: ARGB (4B) + indexed (1B) + LZW (~1.5B if pre-encoded) + scratch.
+        long perFrameBytes = Math.max(262_144L, (long) pixelCount * (preEncodeLzw ? 7L : 5L) + 1_500_000L);
+        long budget = Math.max(8L * 1024 * 1024, maxMem / 6L);
+        int memCap = (int) Math.max(1L, Math.min(4L, budget / perFrameBytes));
+        return Math.max(1, Math.min(target, memCap));
+    }
+
+    private FastGifEncoder.FrameCodec codecForCurrentThread() {
+        FastGifEncoder.FrameCodec codec = threadCodec.get();
+        if (codec == null) {
+            codec = new FastGifEncoder.FrameCodec(cancelCheck);
+            threadCodec.set(codec);
+            codecs.add(codec);
+        }
+        return codec;
+    }
+
+    void submit(int[] argbPixels, double delayMs, int repeatCount) throws IOException {
+        if (repeatCount <= 0) return;
+        checkCancelled();
+        if (pool == null) {
+            byte[] indexed = new byte[frameBytes];
+            byte[] lzw = null;
+            if (preEncodeLzw) {
+                lzw = singleCodec.quantizeAndLzw(argbPixels, indexed, pixelCount);
+            } else {
+                singleCodec.quantize(argbPixels, indexed, pixelCount);
+            }
+            consumer.accept(indexed, lzw, delayMs, repeatCount);
+            return;
+        }
+        final int[] pixelsCopy = argbPixels;
+        window.addLast(pool.submit(() -> {
+            checkCancelled();
+            FastGifEncoder.FrameCodec codec = codecForCurrentThread();
+            byte[] indexed = new byte[frameBytes];
+            byte[] lzw = null;
+            if (preEncodeLzw) {
+                lzw = codec.quantizeAndLzw(pixelsCopy, indexed, pixelCount);
+            } else {
+                codec.quantize(pixelsCopy, indexed, pixelCount);
+            }
+            return new Encoded(indexed, lzw, delayMs, repeatCount);
+        }));
+        if (window.size() >= maxInFlight) {
+            drainOne();
+        }
+    }
+
+    void flush() throws IOException {
+        while (!window.isEmpty()) {
+            checkCancelled();
+            drainOne();
+        }
+    }
+
+    private void drainOne() throws IOException {
+        Future<Encoded> future = window.removeFirst();
+        try {
+            Encoded result = future.get();
+            consumer.accept(result.indexed, result.lzw, result.delayMs, result.repeatCount);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("转换已取消");
+        } catch (ExecutionException ee) {
+            Throwable cause = ee.getCause();
+            if (cause instanceof IOException) throw (IOException) cause;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new IOException(cause);
+        }
+    }
+
+    private void checkCancelled() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()
+                || (cancelCheck != null && cancelCheck.isCancelled())) {
+            throw new InterruptedIOException("转换已取消");
+        }
+    }
+
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        for (Future<Encoded> f : window) f.cancel(true);
+        window.clear();
+        if (pool != null) {
+            pool.shutdownNow();
+        }
+        if (singleCodec != null) {
+            singleCodec.close();
+            singleCodec = null;
+        }
+        FastGifEncoder.FrameCodec c;
+        while ((c = codecs.poll()) != null) {
+            c.close();
+        }
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/GifPipelineTest.java': r'''package com.qi.formatconverter;
+
+import org.junit.Test;
+import java.io.ByteArrayOutputStream;
+import java.util.Random;
+import static org.junit.Assert.*;
+
+public class GifPipelineTest {
+    @Test public void parallelPipelineMatchesSequentialOutputExactly() throws Exception {
+        int w = 48, h = 36, n = w * h;
+        Random rng = new Random(12345);
+        int[][] frames = new int[8][n];
+        for (int f = 0; f < frames.length; f++) {
+            if (f == 3) {
+                // Identical consecutive frame to test SeamlessGifWriter coalescing
+                System.arraycopy(frames[2], 0, frames[f], 0, n);
+                continue;
+            }
+            for (int i = 0; i < n; i++) {
+                int r = (i * 3 + f * 29 + rng.nextInt(32)) & 255;
+                int g = (i * 5 + f * 17 + rng.nextInt(32)) & 255;
+                int b = (i * 7 + f * 13 + rng.nextInt(32)) & 255;
+                int a = (f == 5 && i < 20) ? 0 : 255;
+                frames[f][i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        ByteArrayOutputStream seqOut = new ByteArrayOutputStream();
+        try (FastGifEncoder enc = new FastGifEncoder(seqOut, w, h, 0, () -> false)) {
+            SeamlessGifWriter writer = new SeamlessGifWriter(enc, 40.0);
+            byte[] idx = new byte[enc.frameBytes()];
+            for (int[] frame : frames) {
+                enc.indexPixels(frame, idx);
+                writer.offer(idx, 40.0);
+            }
+            writer.finishFrames(true);
+            enc.finish();
+        }
+
+        ByteArrayOutputStream parOut2 = new ByteArrayOutputStream();
+        try (FastGifEncoder enc = new FastGifEncoder(parOut2, w, h, 0, () -> false)) {
+            SeamlessGifWriter writer = new SeamlessGifWriter(enc, 40.0);
+            try (GifFramePipeline pipe = new GifFramePipeline(n, true, () -> false, (indexed, lzw, delay, rep) -> {
+                for (int r = 0; r < rep; r++) {
+                    writer.offerPreEncoded(indexed, lzw, lzw == null ? 0 : lzw.length, delay);
+                }
+            })) {
+                for (int[] frame : frames) {
+                    pipe.submit(frame.clone(), 40.0, 1);
+                }
+                pipe.flush();
+            }
+            writer.finishFrames(true);
+            enc.finish();
+        }
+
+        assertArrayEquals(seqOut.toByteArray(), parOut2.toByteArray());
+    }
+}
+''',
     'app/src/main/java/com/qi/formatconverter/PureJavaMp3Encoder.java': r'''package com.qi.formatconverter;
 
 import java.io.IOException;
@@ -19133,6 +20357,8 @@ final class SeamlessGifWriter {
     private final FastGifEncoder encoder;
     private final double delayMs;
     private byte[] pending;
+    private byte[] pendingLzw;
+    private int pendingLzwLen;
     private long pendingCs,clockCs;
     private int writtenFrames;
     private double elapsedMs;
@@ -19144,12 +20370,17 @@ final class SeamlessGifWriter {
     }
     void offer(byte[] frame)throws IOException{ offer(frame,delayMs); }
     void offer(byte[] frame,double durationMs)throws IOException{
+        offerPreEncoded(frame, null, 0, durationMs);
+    }
+    void offerPreEncoded(byte[] frame, byte[] lzwBytes, int lzwLen, double durationMs)throws IOException{
         if(finished)throw new IllegalStateException("GIF 已完成");
         if(frame.length<encoder.pixelCount())throw new IllegalArgumentException("GIF 帧尺寸不足");
         if(pending==null||!Arrays.equals(pending,frame)){
             flush();
             if(pending==null || pending.length!=frame.length)pending=new byte[frame.length];
             System.arraycopy(frame,0,pending,0,frame.length);
+            pendingLzw = (lzwBytes != null && lzwLen > 0) ? lzwBytes : null;
+            pendingLzwLen = (lzwBytes != null && lzwLen > 0) ? lzwLen : 0;
         }
         elapsedMs+=durationMs;
         long next=Math.max(clockCs+1,Math.round(elapsedMs/10.0));
@@ -19159,7 +20390,11 @@ final class SeamlessGifWriter {
     private void flush()throws IOException{
         while(pendingCs>0){
             int cs=(int)Math.min(pendingCs,65535);
-            encoder.addIndexedFrame(pending,cs*10);
+            if (pendingLzw != null && pendingLzwLen > 0) {
+                encoder.addPreEncodedFrame(pending, pendingLzw, pendingLzwLen, cs * 10);
+            } else {
+                encoder.addIndexedFrame(pending, cs * 10);
+            }
             pendingCs-=cs;writtenFrames++;
         }
     }
@@ -29879,6 +31114,25 @@ final class DocumentScanner {
 
     private DocumentScanner() {}
 
+    // Page positions are evaluated against the current order, including after a drag.
+    static final String[] SCOPE_NAMES = {"应用于全部页面","仅应用首页","跳过首页",
+            "仅应用末页","仅应用奇数页","仅应用偶数页","跳过首尾页"};
+    static boolean includesPage(int scope,int index,int count) {
+        if (index<0 || index>=count) return false;
+        switch (scope) {
+            case 0: return true;
+            case 1: return index==0;
+            case 2: return index>0;
+            case 3: return index==count-1;
+            case 4: return (index&1)==0;
+            case 5: return (index&1)!=0;
+            case 6: return index>0 && index<count-1;
+            default: return false;
+        }
+    }
+
+
+
     static int dropIndex(int from, int gap, int count) {
         if (from < 0 || from >= count || gap < 0 || gap > count) return -1;
         return gap > from ? gap - 1 : gap;
@@ -29975,83 +31229,259 @@ final class DocumentScanner {
         return locateDocument(pixels, aw, ah);
     }
 
-    static double[] locateDocument(int[] pixels, int w, int h) {
-        if (pixels == null || w < 24 || h < 24) return null;
-        // Fast Otsu threshold on luma to separate bright paper from darker desk/background
-        int[] hist = new int[256];
-        int total = w * h;
-        byte[] luma = new byte[total];
-        for (int i = 0; i < total; i++) {
-            int c = pixels[i];
-            int y = (77 * ((c >>> 16) & 255) + 150 * ((c >>> 8) & 255) + 29 * (c & 255)) >>> 8;
-            luma[i] = (byte) y;
-            hist[y]++;
+    // Document pages do not have the aspect ratio, markings or orientation cues of
+    // an ID card. A missing edge is a reason to keep the photograph uncropped.
+    static double[] locateDocument(int[] pixels,int w,int h) {
+        if (pixels==null || w<32 || h<32 || pixels.length<(long)w*h) return null;
+        int size=w*h;
+        int[] lum=new int[size], hist=new int[256];
+        long sum=0;
+        for (int i=0;i<size;i++) {
+            int v=luma(pixels[i]);
+            lum[i]=v; hist[v]++; sum+=v;
         }
-        long sum = 0;
-        for (int i = 0; i < 256; i++) sum += (long) i * hist[i];
-        long sumB = 0;
-        int wB = 0, bestT = 128;
-        double maxVar = -1;
-        for (int t = 0; t < 256; t++) {
-            wB += hist[t];
-            if (wB == 0) continue;
-            int wF = total - wB;
-            if (wF == 0) break;
-            sumB += (long) t * hist[t];
-            double mB = (double) sumB / wB;
-            double mF = (double) (sum - sumB) / wF;
-            double diff = mB - mF;
-            double var = (double) wB * wF * diff * diff;
-            if (var > maxVar) {
-                maxVar = var;
-                bestT = t;
+        int count=0;
+        long lowSum=0;
+        double best=0, dark=0, light=0;
+        for (int t=0;t<255;t++) {
+            count+=hist[t]; lowSum+=(long)t*hist[t];
+            if (count==0 || count==size) continue;
+            double a=(double)lowSum/count, b=(double)(sum-lowSum)/(size-count);
+            double score=(double)count*(size-count)*(b-a)*(b-a);
+            if (score>best) { best=score; dark=a; light=b; }
+        }
+        // A lower second threshold can recover shaded paper. Reject incompatible
+        // results instead of guessing which of two different edges is the page.
+        double[] result=null;
+        int[] work=new int[size], queue=new int[size];
+        for (int pass=0;pass<3;pass++) {
+            if(pass==2){
+                int separation=paperContrast(pixels,w,h,lum);
+                if(separation==0) break;
+                dark=128;light=128+separation;
+            } else if(light-dark<22 || light<90) continue;
+            int threshold=(int)(dark+(light-dark)*(pass==1 ? .31 : .53));
+            for (int i=0;i<size;i++) work[i]=0;
+            for (int y=1;y<h-1;y++) for (int x=1;x<w-1;x++) {
+                int i=y*w+x;
+                if (lum[i]<threshold) continue;
+                int n=(lum[i-1]>=threshold?1:0)+(lum[i+1]>=threshold?1:0)
+                     +(lum[i-w]>=threshold?1:0)+(lum[i+w]>=threshold?1:0);
+                if (n>=2) work[i]=1;
+            }
+            int largest=0, runnerUp=0;
+            double[] q=null;
+            // Only one dominant connected sheet may supply the four corners.
+            for (int i=w+1;i<size-w-1;i++) {
+                if (work[i]==0) continue;
+                int head=0,tail=1;
+                queue[0]=i; work[i]=0;
+                int least=w+h,most=-1,left=w+h,right=-w-h,tl=0,tr=0,br=0,bl=0;
+                while (head<tail) {
+                    int p=queue[head++], x=p%w, y=p/w;
+                    if (x+y<least) {least=x+y; tl=p;}
+                    if (x+y>most) {most=x+y; br=p;}
+                    if (x-y<left) {left=x-y; bl=p;}
+                    if (x-y>right) {right=x-y; tr=p;}
+                    for (int d=0;d<4;d++) {
+                        int next=p+(d==0?-1:d==1?1:d==2?-w:w);
+                        if (work[next]!=0) {work[next]=0;queue[tail++]=next;}
+                    }
+                }
+                if (tail>largest) {
+                    runnerUp=largest;largest=tail;
+                    q=new double[]{tl%w,tl/w,tr%w,tr/w,br%w,br/w,bl%w,bl/w};
+                } else runnerUp=Math.max(runnerUp,tail);
+            }
+            if (q==null || largest<size*.16 || largest>size*.94 || runnerUp>size*.075) continue;
+            if (!pageGeometry(q,w,h)) continue;
+            double[] fitted=fitPaperEdges(lum,w,h,q,light-dark);
+            if (fitted==null || !pageGeometry(fitted,w,h)) continue;
+            if (result!=null) {
+                for(int j=0;j<8;j++) if(Math.abs(result[j]-fitted[j])>Math.max(3,Math.min(w,h)*.022)) return null;
+            } else result=fitted;
+        }
+        if (result==null) return null;
+        for(int i=0;i<size;i++)lum[i]=luma(pixels[i]);
+        if(contentBeyond(lum,w,h,result))return null;
+        for (int i=0;i<8;i++) result[i]/=(i%2==0?w-1:h-1);
+        return CardEdges.convex(result)?result:null;
+    }
+
+    private static int percentile(int[] histogram,int count) {
+        for(int i=0;i<256;i++)if((count-=histogram[i])<=0)return i;
+        return 255;
+    }
+
+    // Project RGB onto the difference between the typical centre and border.
+    // Works for darker paper on light surfaces and equal-luminance colours.
+    // A noisy rim or mixed centre must not be enough to propose a cut.
+    private static int paperContrast(int[] pixels,int w,int h,int[] signal) {
+        int rim=Math.max(2,Math.min(w,h)/35);
+        int[] delta=new int[3], borderColor=new int[3];
+        int a=0,b=0,norm=0;
+        for(int c=0;c<3;c++){
+            int[] outer=new int[256], core=new int[256];
+            a=b=0;
+            for(int y=0;y<h;y+=2)for(int x=0;x<w;x+=2){
+                int v=(pixels[y*w+x]>>(c*8))&255;
+                if(x<rim || y<rim || x>=w-rim || y>=h-rim){ outer[v]++; a++; }
+                else if(x>w/3 && x<2*w/3 && y>h/3 && y<2*h/3){ core[v]++; b++; }
+            }
+            borderColor[c]=percentile(outer,(a+1)/2);
+            int center=percentile(core,(b+1)/2);
+            if(center<92 || percentile(core,b/4)<center-32) return 0;
+            delta[c]=center-borderColor[c];
+            norm+=delta[c]*delta[c];
+        }
+        int scale=(int)Math.sqrt(norm);
+        if(scale<32)return 0;
+        int noise=0,agree=0;
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            int i=y*w+x,p=pixels[i];
+            int d=(((p&255)-borderColor[0])*delta[0]+(((p>>8)&255)-borderColor[1])*delta[1]
+                  +(((p>>16)&255)-borderColor[2])*delta[2])/scale;
+            signal[i]=Math.max(0,128+d);
+            if(((x|y)&1)!=0)continue;
+            if(x<rim || y<rim || x>=w-rim || y>=h-rim){
+                if(Math.abs(d)*3>scale)noise++;
+            }else if(x>w/3 && x<2*w/3 && y>h/3 && y<2*h/3){
+                if(Math.abs(d-scale)*3<scale)agree++;
             }
         }
-        if (maxVar < 400.0) {
-            return CardEdges.locate(pixels, w, h);
+        return noise*7<=a && agree*3>=b*2 ? scale : 0;
+    }
+
+    private static boolean pageGeometry(double[] q,int w,int h) {
+        double[] dx=new double[4],dy=new double[4],length=new double[4];
+        double twiceArea=0;
+        for (int i=0;i<4;i++) {
+            int a=2*i,b=(a+2)%8;
+            double x=q[a], y=q[a+1];
+            if (x<2 || y<2 || x>w-3 || y>h-3) return false;
+            dx[i]=q[b]-x;dy[i]=q[b+1]-y;
+            length[i]=Math.sqrt(dx[i]*dx[i]+dy[i]*dy[i]);
+            if (length[i]<Math.min(w,h)*.24) return false;
+            twiceArea+=x*q[b+1]-y*q[b];
+            if (dx[i]*(h*.5-y)-dy[i]*(w*.5-x)<=0) return false;
+            dx[i]/=length[i];dy[i]/=length[i];
         }
-        // Find extreme corners (TL, TR, BR, BL) of bright foreground pixels (ignoring 2px outer noise)
-        int brightCount = 0;
-        int minSum = Integer.MAX_VALUE, maxSum = Integer.MIN_VALUE;
-        int minDiff = Integer.MAX_VALUE, maxDiff = Integer.MIN_VALUE;
-        int tlX = 0, tlY = 0, brX = w - 1, brY = h - 1, trX = w - 1, trY = 0, blX = 0, blY = h - 1;
-        int thresh = Math.max(90, bestT + 1);
-        for (int y = 2; y < h - 2; y++) {
-            int row = y * w;
-            for (int x = 2; x < w - 2; x++) {
-                if ((luma[row + x] & 255) >= thresh) {
-                    // 3x3 neighbor check to reject isolated specular pixels
-                    int n = ((luma[row + x - 1] & 255) >= thresh ? 1 : 0)
-                            + ((luma[row + x + 1] & 255) >= thresh ? 1 : 0)
-                            + ((luma[row - w + x] & 255) >= thresh ? 1 : 0)
-                            + ((luma[row + w + x] & 255) >= thresh ? 1 : 0);
-                    if (n < 3) continue;
-                    brightCount++;
-                    int s = x + y;
-                    int d = x - y;
-                    if (s < minSum) { minSum = s; tlX = x; tlY = y; }
-                    if (s > maxSum) { maxSum = s; brX = x; brY = y; }
-                    if (d > maxDiff) { maxDiff = d; trX = x; trY = y; }
-                    if (d < minDiff) { minDiff = d; blX = x; blY = y; }
+        if (twiceArea<.42*w*h || twiceArea>1.91*w*h) return false;
+        for (int i=0;i<4;i++) {
+            int next=(i+1)%4,opp=(i+2)%4;
+            if (dx[i]*dy[next]-dy[i]*dx[next]<.92) return false;
+            if (dx[i]*dx[opp]+dy[i]*dy[opp]>-.967 || length[i]<.74*length[opp]) return false;
+        }
+        return true;
+    }
+
+    private static int paperSample(int[] lum,int w,int h,double x,double y) {
+        int ix=(int)Math.floor(x+.5), iy=(int)Math.floor(y+.5);
+        return ix>=0 && iy>=0 && ix<w && iy<h ? lum[iy*w+ix] : -1;
+    }
+
+    // Sample normal to the proposed sides. Require a sustained transition on
+    // every quarter of every side. Fit lines from inliers, then intersect them.
+    private static double[] fitPaperEdges(int[] lum,int w,int h,double[] q,double contrast) {
+        double[] nx=new double[4],ny=new double[4],line=new double[4];
+        double need=Math.max(12,Math.min(34,contrast*.28));
+        for (int side=0; side<4; side++) {
+            int a=2*side,b=(a+2)%8;
+            double x=q[a],y=q[a+1],vx=q[b]-x,vy=q[b+1]-y;
+            double length=Math.sqrt(vx*vx+vy*vy);
+            double u=-vy/length,v=vx/length;
+            double st=0,sd=0,stt=0,std=0;
+            int hits=0;
+            for(int section=0;section<4;section++){
+                int local=0;
+                for(int j=0;j<10;j++){
+                    double t=.045+.91*(section*10+j+.5)/40;
+                    double px=x+t*vx,py=y+t*vy;
+                    int peak=0,offset=0;
+                    for(int delta=-3;delta<=3;delta++){
+                        int outside=paperSample(lum,w,h,px+u*(delta-1),py+v*(delta-1));
+                        int inside=paperSample(lum,w,h,px+u*(delta+1),py+v*(delta+1));
+                        int gradient=inside-outside;
+                        if(outside>=0 && (gradient>peak || (gradient==peak && Math.abs(delta)<Math.abs(offset)))){
+                            peak=gradient;offset=delta;
+                        }
+                    }
+                    if(peak<need) continue;
+                    int outer=paperSample(lum,w,h,px+u*(offset-3),py+v*(offset-3));
+                    int inner=paperSample(lum,w,h,px+u*(offset+3),py+v*(offset+3));
+                    if(outer<0 || inner-outer<need || inner<76)continue;
+                    local++;hits++;st+=t;sd+=offset;stt+=t*t;std+=t*offset;
+                }
+                if(local<5)return null;
+            }
+            if(hits<29)return null;
+            double slope=(hits*std-st*sd)/(hits*stt-st*st);
+            double offset0=(sd-slope*st)/hits;
+            if(Math.abs(offset0)>3.5 || Math.abs(offset0+slope)>3.5)return null;
+            nx[side]=u-vx*slope/(length*length);
+            ny[side]=v-vy*slope/(length*length);
+            line[side]=nx[side]*x+ny[side]*y+offset0-.65;
+        }
+        double[] result=new double[8];
+        for(int i=0;i<4;i++){
+            int prev=(i+3)%4;
+            double det=nx[prev]*ny[i]-ny[prev]*nx[i];
+            if(Math.abs(det)<.7)return null;
+            result[2*i]=(line[prev]*ny[i]-line[i]*ny[prev])/det;
+            result[2*i+1]=(nx[prev]*line[i]-nx[i]*line[prev])/det;
+        }
+        return result;
+    }
+
+    // A straight shadow across the entire page can look rectangular. If the
+    // adjacent sides continue beyond a corner, or repeated dark strokes lie
+    // immediately outside the crop, the rectangle may cut through the page.
+    private static boolean contentBeyond(int[] lum,int w,int h,double[] q) {
+        int extensions=0;
+        for(int side=0;side<4;side++){
+            int a=side*2,b=(a+2)%8;
+            double x=q[a],y=q[a+1],dx=q[b]-x,dy=q[b+1]-y;
+            double length=Math.sqrt(dx*dx+dy*dy);
+            dx/=length;dy/=length;
+            for(int end=0;end<2;end++){
+                int up=0,down=0,n=0;
+                for(int j=0;j<16;j++){
+                    double t=5+j*Math.max(1,length/80);
+                    t=end==0 ? -t : length+t;
+                    double u=x+dx*t,v=y+dy*t;
+                    int l=paperSample(lum,w,h,u-3*dy,v+3*dx);
+                    int r=paperSample(lum,w,h,u+3*dy,v-3*dx);
+                    // An actual edge persists on both sides. Narrow stripes or
+                    // wood grain often reverse contrast farther from the seam.
+                    int inner=paperSample(lum,w,h,u-10*dy,v+10*dx);
+                    int outer=paperSample(lum,w,h,u+10*dy,v-10*dx);
+                    if(l<0 || r<0 || inner<0 || outer<0)break;
+                    if(l-r>=5 && inner-outer>=5) up++;
+                    if(r-l>=5 && outer-inner>=5) down++;
+                    n++;
+                }
+                if(n>=9 && Math.max(up,down)*5>=n*4) extensions++;
+            }
+            int lines=0;
+            for(int j=0;j<24;j++){
+                double t=length*(j+.5)/24;
+                double u=x+t*dx,v=y+t*dy;
+                int strokes=0,last=-3;
+                for(int d=6;d<=Math.min(65,length*.26);d++){
+                    double px=u+dy*d,py=v-dx*d;
+                    int mid=paperSample(lum,w,h,px,py);
+                    int lo=paperSample(lum,w,h,px-3*dy,py+3*dx);
+                    int hi=paperSample(lum,w,h,px+3*dy,py-3*dx);
+                    if(hi<0 || mid<0 || lo<0)break;
+                    if(d-last>=4 && Math.min(lo,hi)-mid>Math.max(14,mid*3/5)){
+                        last=d;
+                        if(++strokes>=2){lines++;break;}
+                    }
                 }
             }
+            if(lines>=5)return true;
         }
-        double coverage = brightCount / (double) total;
-        if (coverage < 0.14 || coverage > 0.94) {
-            return CardEdges.locate(pixels, w, h);
-        }
-        double[] q = {
-                tlX / (double) (w - 1), tlY / (double) (h - 1),
-                trX / (double) (w - 1), trY / (double) (h - 1),
-                brX / (double) (w - 1), brY / (double) (h - 1),
-                blX / (double) (w - 1), blY / (double) (h - 1)
-        };
-        if (!CardEdges.convex(q)) return CardEdges.locate(pixels, w, h);
-        double area = 0.5 * Math.abs(
-                q[0] * q[3] - q[2] * q[1] + q[2] * q[5] - q[4] * q[3]
-                + q[4] * q[7] - q[6] * q[5] + q[6] * q[1] - q[0] * q[7]);
-        if (area < 0.14 || area > 0.96) return CardEdges.locate(pixels, w, h);
-        return q;
+        return extensions>=2;
     }
 
     static int[] targetSize(int rw, int rh, double[] q) {
@@ -30136,6 +31566,48 @@ final class DocumentScanner {
         return (77*((c>>16)&255)+150*((c>>8)&255)+29*(c&255))>>8;
     }
 
+    // Estimate the colour of the paper, not the average colour of ink + paper.
+    // Sample the upper luminance band and reject saturated or single-channel ink.
+    // Packed grid samples store local brightness and signed R-Y / B-Y offsets.
+    private static int paperTone(int[] pixels,int w,int x0,int y0,int x1,int y1,int high) {
+        if (high<36) return 0;
+        int n=0,sy=0,sr=0,sb=0;
+        for(int y=y0;y<y1;y+=2) for(int x=x0;x<x1;x+=2) {
+            int c=pixels[y*w+x],v=luma(c);
+            if(v<high-Math.max(4,high/16) || v>high+8)continue;
+            int r=(c>>16)&255,g=(c>>8)&255,b=c&255;
+            int range=Math.max(r,Math.max(g,b))-Math.min(r,Math.min(g,b));
+            if(range>Math.min(Math.min(52,6+v*35/100),22+(255-v)/2) || Math.abs(r-g)>Math.min(30,4+v/5)
+                    || Math.abs(r+b-2*g)>Math.max(12,v/7)) continue;
+            n++;sy+=v;sr+=r-v;sb+=b-v;
+        }
+        if(n<4)return 0;
+        return (((sy+n/2)/n)<<16)|((128+sr/n)<<8)|(128+sb/n);
+    }
+
+    // A tint must be supported by neighbouring patches of similar brightness.
+    // Estimate illumination independently of paper brightness so a neutral grey
+    // page and coloured illustrations do not acquire an opposite colour cast.
+    private static int[] paperField(int[] samples,int w,int h) {
+        int[] field=new int[w*h];
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++) {
+            int k=y*w+x, center=samples[k]>>16;
+            if(center==0)continue;
+            int n=0,red=0,blue=0,level=0;
+            for(int j=Math.max(0,y-2);j<=Math.min(h-1,y+2);j++)
+                for(int i=Math.max(0,x-2);i<=Math.min(w-1,x+2);i++) {
+                    int s=samples[j*w+i],v=s>>16;
+                    if(v==0 || Math.abs(v-center)>Math.max(12,center/6))continue;
+                    n++;red+=((s>>8)&255)-128;blue+=(s&255)-128;level+=v;
+                }
+            if(n<5)continue;
+            int dr=red/n, db=blue/n;
+            if(Math.abs(dr)+Math.abs(db)<3)continue;
+            field[k]=(((level+n/2)/n)<<16)|((128+dr)<<8)|(128+db);
+        }
+        return field;
+    }
+
     // Only remove a thin, continuous band connected to the outside. Isolated
     // marks, colourful ink and rules separated from the edge remain intact.
     private static void cleanEdge(int[] px, int length, int origin, int along, int step, int shortSide) {
@@ -30195,6 +31667,7 @@ final class DocumentScanner {
         }
         int sw=(w+7)>>3, sh=(h+7)>>3;
         int[] fine=new int[sw*sh], tmp=new int[sw*sh], bg=new int[sw*sh];
+        int[] tone=filterMode==FILTER_ENHANCE ? new int[sw*sh] : null;
         for (int sy=0; sy<sh; sy++) {
             int y0=sy*8, y1=Math.min(h,y0+8);
             for (int sx=0; sx<sw; sx++) {
@@ -30208,8 +31681,10 @@ final class DocumentScanner {
                     }
                 }
                 fine[sy*sw+sx]=Math.max(64,count>=8 ? second : hi);
+                if(tone!=null)tone[sy*sw+sx]=paperTone(pixels,w,x0,y0,x1,y1,count>=8?second:hi);
             }
         }
+        if(tone!=null)tone=paperField(tone,sw,sh);
         int rad=Math.max(2,Math.min(12,shortSide/105));
         boxBlurH(fine,tmp,sw,sh,rad);
         boxBlurV(tmp,bg,sw,sh,rad);
@@ -30264,6 +31739,26 @@ final class DocumentScanner {
                             y>=3?Math.abs(history[(up&3)*w+x]-value):255);
                     if (dx<14 && dy<14) paper=Math.min(paper,outer?value+3:Math.max(value+3,tmp[k]));
                 }
+                if (tone!=null && tone[k]!=0) {
+                    int tint=tone[k], level=tint>>16;
+                    int dr=((tint>>8)&255)-128, db=(tint&255)-128;
+                    int dg=-(77*dr+29*db)/150;
+                    int strength=Math.min(256,(value*256)/level);
+                    // Only neutralise the colour shared with neighbouring paper.
+                    // A large residual indicates ink, a highlight or an illustration.
+                    int rr=r-value-(dr*strength)/256, bb=blue-value-(db*strength)/256;
+                    int error=Math.max(Math.abs(rr),Math.abs(bb));
+                    int limit=Math.max(6,level/16);
+                    if(error<2*limit) {
+                        int amount=error<=limit ? strength : strength*(2*limit-error)/limit;
+                        r=Math.max(0,Math.min(255,r-dr*amount/256));
+                        g=Math.max(0,Math.min(255,g-dg*amount/256));
+                        blue=Math.max(0,Math.min(255,blue-db*amount/256));
+                        if (error<=limit && Math.abs(dr-db)>=5 && level<108 && value>=level*7/10) {
+                            paper=Math.min(paper,Math.max(43,level+1));
+                        }
+                    }
+                }
                 int gain=(255<<8)/paper;
                 if (filterMode==FILTER_ENHANCE) {
                     int nr=ENHANCE_LUT[Math.min(255,(r*gain+128)>>8)];
@@ -30317,6 +31812,104 @@ import static org.junit.Assert.*;
 import org.junit.Test;
 
 public class DocumentScannerTest {
+    @Test public void watermarkRangesFollowPositionsAndCurrentLength() {
+        String[][] expected={
+            {"1","1","0","1","1","0","0"},
+            {"11","10","01","01","10","01","00"},
+            {"11111","10000","01111","00001","10101","01010","01110"}
+        };
+        for(String[] masks:expected){
+            int n=masks[0].length();
+            assertEquals(masks.length,DocumentScanner.SCOPE_NAMES.length);
+            for(int scope=0;scope<masks.length;scope++){
+                assertFalse(DocumentScanner.includesPage(scope,-1,n));
+                assertFalse(DocumentScanner.includesPage(scope,n,n));
+                for(int i=0;i<n;i++)assertEquals(masks[scope].charAt(i)=='1',DocumentScanner.includesPage(scope,i,n));
+            }
+        }
+    }
+
+    @Test public void tiltedShadowsAndCompetingSheetsDoNotCutOffContent() {
+        int w=320,h=440;
+        int[] px=new int[w*h];
+        for(int scene=0;scene<3;scene++){
+            for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+                boolean bright=scene==0 ? 2*y+x<836 : scene==1 ? 2*x+y<750
+                        : y>25 && y<415 && (x>10 && x<148 || x>162 && x<310);
+                int v=bright?220:60;
+                if(y%27==9 && x>43 && x<270)v/=2;
+                px[y*w+x]=0xff000000|v*0x010101;
+            }
+            assertNull(DocumentScanner.locateDocument(px,w,h));
+        }
+    }
+
+    @Test public void perspectiveSheetWithDustKeepsItsRealCorners() {
+        int w=320,h=440;
+        int[] px=new int[w*h];
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            boolean paper=x>=42-y*.045 && x<=286-y*.026 && y>=27+x*.05 && y<=397+x*.044;
+            px[y*w+x]=paper?0xffeeeeee:0xff383838;
+        }
+        px[w*6+7]=0xffffffff;
+        double[] q=DocumentScanner.locateDocument(px,w,h);
+        assertNotNull(q);
+        assertArrayEquals(new double[]{.127,.066,.893,.094,.864,.932,.074,.907},q,.012);
+    }
+
+    @Test public void localPaperTintDoesNotNeutraliseInkAndHighlighter() {
+        int w=320,h=440;
+        int[] px=new int[w*h];
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            int c=x<160?0xffeaeaea:0xff463e34;
+            if(y==80)c=0xffc92c33;
+            if(y==185)c=0xff275bc5;
+            if(y>=250 && y<272 && x<154)c=0xfffaf0d3;
+            if(y==323)c=0xff121212;
+            px[y*w+x]=c;
+        }
+        DocumentScanner.applyFilterPixels(px,w,h,DocumentScanner.FILTER_ENHANCE);
+        int paper=px[100*w+265],red=px[80*w+91],blue=px[185*w+111],gold=px[260*w+91];
+        assertTrue((paper&255)>238 && Math.abs(((paper>>16)&255)-(paper&255))<7);
+        assertTrue(((red>>16)&255)-(red&255)>85);
+        assertTrue((blue&255)-((blue>>16)&255)>85);
+        assertTrue(((gold>>16)&255)-(gold&255)>12);
+        assertTrue((px[323*w+221]&255)<90);
+    }
+    @Test public void sheetCanBeDarkerOrDifferMostlyInColour() {
+        int w=320,h=440;
+        for(int desk:new int[]{0xfffafafa,0xffbdddf6}){
+            int[] px=new int[w*h];
+            for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+                boolean paper=x>=31 && x<288 && y>=48 && y<390;
+                int c=paper?0xffe2dfd1:desk;
+                if(paper && x>59 && x<246 && y%18<2)c=0xff252126;
+                px[y*w+x]=c;
+            }
+            double[] q=DocumentScanner.locateDocument(px,w,h);
+            assertNotNull(q);
+            assertArrayEquals(new double[]{.097,.109,.90,.109,.90,.886,.097,.886},q,.012);
+        }
+    }
+
+    @Test public void straightShadowAcrossWholeSheetDoesNotLoseBottomLines() {
+        int w=280,h=384;
+        for(int shadow:new int[]{35,60,65,80,108,125,144,160,194}){
+            int[] px=new int[w*h];
+            for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+                int v=65;
+                if(x>32 && x<251 && y>19 && y<357){
+                    v=y>=260?shadow:225;
+                    if(y%13<2 && x>66 && x<215 && x%11>1)v/=3;
+                }
+                px[y*w+x]=0xff000000|0x010101*v;
+            }
+            double[] q=DocumentScanner.locateDocument(px,w,h);
+            if(q!=null)assertTrue(q[5]>.92 && q[7]>.92);
+        }
+    }
+
+
     @Test public void dropUsesDisplayedGapEvenWhenScrollingAcrossManyRows() {
         for (int n=2;n<=80;n++) for (int from=0;from<n;from++) for (int gap=0;gap<=n;gap++) {
             int at=DocumentScanner.dropIndex(from,gap,n);
