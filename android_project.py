@@ -6240,8 +6240,6 @@ public class MainActivity extends Activity {
             case GIF: return 3;
             case WEBP: return 7;
             case PDF: return 11;
-            case TIFF: return 29;
-            case TGA: return 30;
             default: return -1;
         }
     }
@@ -7726,7 +7724,7 @@ public class MainActivity extends Activity {
                     if(pendingReapplyTier&&byteLimit>0&&planTier>=0&&planTier<4&&resultModel!=null){
                         pendingReapplyTier=false;
                         long nextLimit=resultModel.suggested(planTier);
-                        if(nextLimit>0){byteLimit=nextLimit;activePlan=resultModel.plan(format,nextLimit,planTier);}
+                        if(nextLimit>0){byteLimit=nextLimit;activePlan=resultModel.plan(format==ORIGINAL?resultModel.format:format,nextLimit,planTier);}
                     }
                     planControls(format);
                     if(resolution==0&&limit==0&&qualityLocked&&!qualityTouched&&(format==0||format==7))qualitySeek.setProgress(calculatedQuality);
