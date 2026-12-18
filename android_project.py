@@ -6665,13 +6665,8 @@ public class MainActivity extends Activity {
     private TextView codecSupportText;
     private static final int MAIN_LIST_COLLAPSED_LIMIT = 8;
     private boolean fileListExpanded;
-    private boolean batchSelectMode;
     private final Set<SelectedItem> batchSelectedItems = new HashSet<>();
-    private TextView batchDeleteToggle;
-    private LinearLayout batchActionBar;
-    private TextView batchCountText;
-    private TextView batchSelectAllBtn;
-    private TextView batchDeleteConfirmBtn;
+    private TextView selectAllToggle;
     private LinearLayout expandListBtn;
     private TextView expandListText;
     private ChevronIconView expandListIcon;
@@ -6889,70 +6884,34 @@ public class MainActivity extends Activity {
         addButton.setOnClickListener(v -> openFilePicker());
         clearButton.setOnClickListener(v -> confirmClearSelection());
 
-        LinearLayout summaryRow = horizontalRow();
-        summaryRow.setGravity(Gravity.CENTER_VERTICAL);
+        FlowSummaryRow summaryRow = new FlowSummaryRow();
         summaryRow.setPadding(0, dp(9), 0, dp(7));
         selectionSummary = text("尚未选择文件", 14, SECONDARY_TEXT, false);
-        summaryRow.addView(selectionSummary, new LinearLayout.LayoutParams(0, -2, 1f));
-        batchDeleteToggle = text("批量删除", 12, 0xFF5757D9, true);
-        batchDeleteToggle.setPadding(dp(10), dp(4), dp(10), dp(4));
-        batchDeleteToggle.setBackground(ripple(roundRect(0xFFECEEF8, 10), 0x225757D9, 10));
-        batchDeleteToggle.setVisibility(View.GONE);
-        batchDeleteToggle.setOnClickListener(v -> {
+        selectionSummary.setSingleLine(false);
+        summaryRow.addView(selectionSummary);
+        selectAllToggle = text("全选", 12, 0xFF5757D9, true);
+        selectAllToggle.setPadding(dp(11), dp(4), dp(11), dp(4));
+        selectAllToggle.setBackground(ripple(roundRect(0xFFECEEF8, 10), 0x225757D9, 10));
+        selectAllToggle.setVisibility(View.GONE);
+        selectAllToggle.setOnClickListener(v -> {
             if (busy || selectedItems.size() < 2) return;
-            batchSelectMode = !batchSelectMode;
-            batchSelectedItems.clear();
-            updateBatchBar();
+            if (batchSelectedItems.size() >= selectedItems.size()) {
+                batchSelectedItems.clear();
+            } else {
+                batchSelectedItems.addAll(selectedItems);
+            }
+            updateSelectAllUi();
             selectedAdapter.notifyDataSetChanged();
         });
-        summaryRow.addView(batchDeleteToggle, new LinearLayout.LayoutParams(-2, -2));
+        summaryRow.addView(selectAllToggle);
         panel.addView(summaryRow, matchWrap());
 
-        batchActionBar = horizontalRow();
-        batchActionBar.setGravity(Gravity.CENTER_VERTICAL);
-        batchActionBar.setPadding(dp(10), dp(7), dp(10), dp(7));
-        batchActionBar.setBackground(roundRect(0xFFF3F4FA, 11));
-        LinearLayout.LayoutParams babLp = matchWrap();
-        babLp.bottomMargin = dp(8);
-        batchCountText = text("已选 0 项", 13, PRIMARY_TEXT, true);
-        batchActionBar.addView(batchCountText, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        batchSelectAllBtn = text("全选", 12, 0xFF5757D9, true);
-        batchSelectAllBtn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        batchSelectAllBtn.setBackground(ripple(roundRect(0xFFFFFFFF, 9), 0x225757D9, 9));
-        batchSelectAllBtn.setOnClickListener(v -> {
-            if (busy) return;
-            if (batchSelectedItems.size() >= selectedItems.size()) batchSelectedItems.clear();
-            else batchSelectedItems.addAll(selectedItems);
-            updateBatchBar();
-            selectedAdapter.notifyDataSetChanged();
-        });
-        LinearLayout.LayoutParams bsaLp = new LinearLayout.LayoutParams(-2, -2);
-        bsaLp.setMarginEnd(dp(6));
-        batchActionBar.addView(batchSelectAllBtn, bsaLp);
-
-        batchDeleteConfirmBtn = text("删除", 12, Color.WHITE, true);
-        batchDeleteConfirmBtn.setPadding(dp(11), dp(5), dp(11), dp(5));
-        batchDeleteConfirmBtn.setBackground(roundRect(0xFFE05252, 9));
-        batchDeleteConfirmBtn.setOnClickListener(v -> deleteBatchSelectedItems());
-        LinearLayout.LayoutParams bdcLp = new LinearLayout.LayoutParams(-2, -2);
-        bdcLp.setMarginEnd(dp(6));
-        batchActionBar.addView(batchDeleteConfirmBtn, bdcLp);
-
-        TextView batchDoneBtn = text("取消", 12, SECONDARY_TEXT, true);
-        batchDoneBtn.setPadding(dp(9), dp(5), dp(9), dp(5));
-        batchDoneBtn.setBackground(ripple(roundRect(0xFFFFFFFF, 9), 0x22000000, 9));
-        batchDoneBtn.setOnClickListener(v -> {
-            batchSelectMode = false;
-            batchSelectedItems.clear();
-            updateBatchBar();
-            selectedAdapter.notifyDataSetChanged();
-        });
-        batchActionBar.addView(batchDoneBtn, new LinearLayout.LayoutParams(-2, -2));
-        batchActionBar.setVisibility(View.GONE);
-        panel.addView(batchActionBar, babLp);
-
-        selectedRecycler = new RecyclerView(this);
+        selectedRecycler = new RecyclerView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec, View.MeasureSpec.makeMeasureSpec(
+                        Integer.MAX_VALUE >> 2, View.MeasureSpec.AT_MOST));
+            }
+        };
         selectedRecycler.setLayoutManager(new LinearLayoutManager(this));
         selectedRecycler.setNestedScrollingEnabled(false);
         selectedRecycler.setItemAnimator(null);
@@ -6963,8 +6922,8 @@ public class MainActivity extends Activity {
 
         expandListBtn = horizontalRow();
         expandListBtn.setGravity(Gravity.CENTER);
-        expandListBtn.setMinimumHeight(dp(38));
-        expandListBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        expandListBtn.setMinimumHeight(dp(34));
+        expandListBtn.setPadding(dp(14), dp(6), dp(14), dp(6));
         GradientDrawable expBg = roundRect(0xFFF3F4FA, 12);
         expBg.setStroke(dp(1), 0xFFDCE0F0);
         expandListBtn.setBackground(ripple(expBg, 0x225757D9, 12));
@@ -6977,12 +6936,15 @@ public class MainActivity extends Activity {
         expandListBtn.setOnClickListener(v -> {
             fileListExpanded = !fileListExpanded;
             selectedAdapter.notifyDataSetChanged();
+            selectedRecycler.requestLayout();
             updateExpandButtonUi();
             if (interactiveScrollBar != null) interactiveScrollBar.post(interactiveScrollBar::sync);
         });
         LinearLayout.LayoutParams expLp = matchWrap();
         expLp.topMargin = dp(8);
         expLp.bottomMargin = dp(4);
+        expLp.setMarginStart(dp(18));
+        expLp.setMarginEnd(dp(18));
         expandListBtn.setVisibility(View.GONE);
         panel.addView(expandListBtn, expLp);
 
@@ -6992,7 +6954,7 @@ public class MainActivity extends Activity {
                     RecyclerView recyclerView,
                     RecyclerView.ViewHolder source,
                     RecyclerView.ViewHolder target) {
-                if (busy || batchSelectMode) return false;
+                if (busy) return false;
                 int from = source.getBindingAdapterPosition();
                 int to = target.getBindingAdapterPosition();
                 if (from == RecyclerView.NO_POSITION || to == RecyclerView.NO_POSITION
@@ -7999,7 +7961,9 @@ public class MainActivity extends Activity {
     private void appendSelected(SelectedItem item) {
         if(!hasEditableSource()){backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;musicStartSeconds=0;musicLoop=true;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;}
         selectedItems.add(item);
-        selectedAdapter.notifyItemInserted(selectedItems.size() - 1);
+        if (fileListExpanded || selectedItems.size() <= MAIN_LIST_COLLAPSED_LIMIT) {
+            selectedAdapter.notifyItemInserted(selectedItems.size() - 1);
+        }
     }
 
     private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022;
@@ -15163,15 +15127,15 @@ public class MainActivity extends Activity {
             selectedRecycler.setVisibility(View.VISIBLE);
         }
         batchSelectedItems.retainAll(selectedItems);
-        if (selectedItems.size() < 2 || busy) {
-            batchSelectMode = false;
+        if (selectedItems.isEmpty() || busy) {
             batchSelectedItems.clear();
         }
         if (selectedItems.size() <= MAIN_LIST_COLLAPSED_LIMIT) {
             fileListExpanded = false;
         }
-        updateBatchBar();
+        updateSelectAllUi();
         updateExpandButtonUi();
+        selectedRecycler.requestLayout();
         if (interactiveScrollBar != null) interactiveScrollBar.post(interactiveScrollBar::sync);
         clearButton.setEnabled(!busy && !selectedItems.isEmpty());
         applyButtonStyle(clearButton, clearButton.isEnabled(), false);
@@ -15180,18 +15144,13 @@ public class MainActivity extends Activity {
         updateControlStates();
     }
 
-    private void updateBatchBar() {
-        if (batchDeleteToggle == null || batchActionBar == null) return;
-        boolean canBatch = !busy && selectedItems.size() >= 2;
-        batchDeleteToggle.setVisibility(canBatch && !batchSelectMode ? View.VISIBLE : View.GONE);
-        batchActionBar.setVisibility(canBatch && batchSelectMode ? View.VISIBLE : View.GONE);
-        if (canBatch && batchSelectMode) {
-            int sel = batchSelectedItems.size();
-            batchCountText.setText("已选 " + sel + " / " + selectedItems.size() + " 项");
-            batchSelectAllBtn.setText(sel >= selectedItems.size() ? "取消全选" : "全选");
-            batchDeleteConfirmBtn.setEnabled(sel > 0);
-            batchDeleteConfirmBtn.setAlpha(sel > 0 ? 1f : 0.45f);
-            batchDeleteConfirmBtn.setText(sel > 0 ? "删除（" + sel + "）" : "删除");
+    private void updateSelectAllUi() {
+        if (selectAllToggle == null) return;
+        boolean canSelectAll = !busy && selectedItems.size() >= 2;
+        selectAllToggle.setVisibility(canSelectAll ? View.VISIBLE : View.GONE);
+        if (canSelectAll) {
+            boolean allSelected = batchSelectedItems.size() >= selectedItems.size();
+            selectAllToggle.setText(allSelected ? "取消全选" : "全选");
         }
     }
 
@@ -15224,7 +15183,6 @@ public class MainActivity extends Activity {
             }
         }
         batchSelectedItems.clear();
-        batchSelectMode = false;
         if (!hasEditableSource()) {
             backgroundMusic = null;
             musicClips = java.util.Collections.emptyList();
@@ -16463,6 +16421,14 @@ public class MainActivity extends Activity {
             crossPaint.setStrokeCap(Paint.Cap.ROUND);
         }
 
+        void setHighlightDelete(boolean highlight) {
+            int color = highlight ? 0xDCE05252 : 0xB47C808E;
+            if (bgPaint.getColor() != color) {
+                bgPaint.setColor(color);
+                invalidate();
+            }
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             float cx = getWidth() * 0.5f;
             float cy = getHeight() * 0.5f;
@@ -16500,8 +16466,10 @@ public class MainActivity extends Activity {
         @Override protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float density = getResources().getDisplayMetrics().density;
-            float inset = density * 1.5f;
-            boxRect.set(inset, inset, w - inset, h - inset);
+            float size = Math.min(Math.min(w, h) - density * 3f, dp(20));
+            float left = (w - size) * 0.5f;
+            float top = (h - size) * 0.5f;
+            boxRect.set(left, top, left + size, top + size);
             float r = dp(4);
             boxPaint.setStyle(Paint.Style.FILL);
             boxPaint.setColor(checked ? 0xFFECFDF5 : Color.WHITE);
@@ -16511,12 +16479,91 @@ public class MainActivity extends Activity {
             boxPaint.setColor(checked ? 0xFF16A34A : 0xFFB0B5C4);
             canvas.drawRoundRect(boxRect, r, r, boxPaint);
             if (checked) {
-                tickPaint.setStrokeWidth(density * 2.3f);
+                tickPaint.setStrokeWidth(density * 2.2f);
                 tickPath.reset();
-                tickPath.moveTo(w * 0.24f, h * 0.52f);
-                tickPath.lineTo(w * 0.43f, h * 0.71f);
-                tickPath.lineTo(w * 0.77f, h * 0.30f);
+                tickPath.moveTo(left + size * 0.24f, top + size * 0.52f);
+                tickPath.lineTo(left + size * 0.43f, top + size * 0.71f);
+                tickPath.lineTo(left + size * 0.77f, top + size * 0.30f);
                 canvas.drawPath(tickPath, tickPaint);
+            }
+        }
+    }
+
+    private final class FlowSummaryRow extends ViewGroup {
+        private final int hGap = dp(8);
+        private final int vGap = dp(6);
+        private boolean wrapped;
+
+        FlowSummaryRow() {
+            super(MainActivity.this);
+        }
+
+        @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int availW = Math.max(0, MeasureSpec.getSize(widthMeasureSpec) - getPaddingLeft() - getPaddingRight());
+            View summary = getChildCount() > 0 ? getChildAt(0) : null;
+            View action = getChildCount() > 1 ? getChildAt(1) : null;
+            wrapped = false;
+            if (summary == null) {
+                setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), getPaddingTop() + getPaddingBottom());
+                return;
+            }
+            int actionW = 0, actionH = 0;
+            boolean hasAction = action != null && action.getVisibility() != View.GONE;
+            if (hasAction) {
+                action.measure(MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                actionW = action.getMeasuredWidth();
+                actionH = action.getMeasuredHeight();
+            }
+            summary.measure(MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+            int sumW = summary.getMeasuredWidth();
+            int sumH = summary.getMeasuredHeight();
+            int lines = (summary instanceof TextView && ((TextView) summary).getLayout() != null)
+                    ? ((TextView) summary).getLayout().getLineCount() : 1;
+            int totalH;
+            if (hasAction) {
+                if (lines <= 1 && sumW + hGap + actionW <= availW) {
+                    wrapped = false;
+                    totalH = Math.max(sumH, actionH);
+                } else {
+                    wrapped = true;
+                    summary.measure(MeasureSpec.makeMeasureSpec(availW, MeasureSpec.EXACTLY),
+                            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
+                    sumH = summary.getMeasuredHeight();
+                    totalH = sumH + vGap + actionH;
+                }
+            } else {
+                totalH = sumH;
+            }
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), totalH + getPaddingTop() + getPaddingBottom());
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int padL = getPaddingLeft(), padT = getPaddingTop(), padR = getPaddingRight();
+            int contentW = Math.max(0, (r - l) - padL - padR);
+            View summary = getChildCount() > 0 ? getChildAt(0) : null;
+            View action = getChildCount() > 1 ? getChildAt(1) : null;
+            if (summary == null) return;
+            boolean hasAction = action != null && action.getVisibility() != View.GONE;
+            int sumW = summary.getMeasuredWidth();
+            int sumH = summary.getMeasuredHeight();
+            if (!hasAction) {
+                summary.layout(padL, padT, padL + sumW, padT + sumH);
+                return;
+            }
+            int actionW = action.getMeasuredWidth();
+            int actionH = action.getMeasuredHeight();
+            if (!wrapped) {
+                int rowH = Math.max(sumH, actionH);
+                int sumTop = padT + (rowH - sumH) / 2;
+                int actTop = padT + (rowH - actionH) / 2;
+                summary.layout(padL, sumTop, padL + sumW, sumTop + sumH);
+                action.layout(padL + contentW - actionW, actTop, padL + contentW, actTop + actionH);
+            } else {
+                summary.layout(padL, padT, padL + sumW, padT + sumH);
+                int actTop = padT + sumH + vGap;
+                action.layout(padL + contentW - actionW, actTop, padL + contentW, actTop + actionH);
             }
         }
     }
@@ -16661,18 +16708,18 @@ public class MainActivity extends Activity {
             LinearLayout row = new LinearLayout(MainActivity.this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(dp(8), dp(8), dp(8), dp(8));
+            row.setPadding(dp(4), dp(8), dp(8), dp(8));
             card.addView(row, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
             MainCheckBox checkBox = new MainCheckBox();
-            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(dp(22), dp(22));
-            checkLp.setMarginEnd(dp(8));
-            checkBox.setVisibility(View.GONE);
+            checkBox.setContentDescription("勾选或取消勾选文件");
+            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(dp(30), dp(56));
+            checkLp.setMarginEnd(dp(4));
             row.addView(checkBox, checkLp);
 
             FrameLayout thumbnailFrame = new FrameLayout(MainActivity.this);
-            row.addView(thumbnailFrame, new LinearLayout.LayoutParams(dp(72), dp(72)));
+            row.addView(thumbnailFrame, new LinearLayout.LayoutParams(dp(64), dp(64)));
 
             ImageView thumbnail = new ImageView(MainActivity.this);
             thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -16693,8 +16740,8 @@ public class MainActivity extends Activity {
             info.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            infoParams.setMarginStart(dp(10));
-            infoParams.setMarginEnd(dp(30));
+            infoParams.setMarginStart(dp(8));
+            infoParams.setMarginEnd(dp(28));
             row.addView(info, infoParams);
 
             FrameLayout nameFrame = new FrameLayout(MainActivity.this);
@@ -16754,16 +16801,18 @@ public class MainActivity extends Activity {
                     + (item.copied ? " · 副本" : "")+(item.parts==null?"":" · "+item.parts.size()+" 段")
                     + (item.window==null?"":" · "+formatTimelineTime(item.durationUs()/1e6)+(item.speed==1?"":" · "+formatSpeedMultiplier(item.speed)))
                     + (item.reversed ? " · 倒放" : ""));
-            boolean isChecked = batchSelectMode && batchSelectedItems.contains(item);
-            holder.checkBox.setVisibility(batchSelectMode ? View.VISIBLE : View.GONE);
+            boolean isChecked = batchSelectedItems.contains(item);
+            holder.checkBox.setVisibility(View.VISIBLE);
             holder.checkBox.setChecked(isChecked);
-            holder.remove.setVisibility(batchSelectMode ? View.GONE : View.VISIBLE);
+            holder.remove.setVisibility(View.VISIBLE);
+            if (holder.remove instanceof CircleCloseView) {
+                ((CircleCloseView) holder.remove).setHighlightDelete(isChecked);
+            }
             GradientDrawable cardBg = roundRect(isChecked ? 0xFFEAF7EE : 0xFFF0F1F5, 13);
             if (isChecked) cardBg.setStroke(dp(1), 0xFF22C55E);
             holder.itemView.setBackground(cardBg);
             holder.remove.setAlpha(locked ? 0.4f : 1f);
-            holder.itemView.setContentDescription(batchSelectMode ? "点按勾选或取消勾选"
-                    : item.isVideo() ? "长按拖动排序；点按打开视频操作" : "长按拖动排序");
+            holder.itemView.setContentDescription(item.isVideo() ? "长按拖动排序；点按打开视频操作" : "长按拖动排序");
             View.OnClickListener toggleBatch = v -> {
                 if (locked) return;
                 int p = holder.getBindingAdapterPosition();
@@ -16771,17 +16820,16 @@ public class MainActivity extends Activity {
                 SelectedItem cur = selectedItems.get(p);
                 if (batchSelectedItems.contains(cur)) batchSelectedItems.remove(cur);
                 else batchSelectedItems.add(cur);
-                updateBatchBar();
+                updateSelectAllUi();
                 notifyItemChanged(p);
             };
             holder.checkBox.setOnClickListener(toggleBatch);
             holder.name.setOnClickListener(v -> {
                 if (locked) return;
-                if (batchSelectMode) { toggleBatch.onClick(v); return; }
                 beginInlineRename(holder);
             });
             holder.name.setOnLongClickListener(v -> {
-                if (locked || batchSelectMode) return false;
+                if (locked) return false;
                 if (holder.renaming) commitInlineRename(holder);
                 itemTouchHelper.startDrag(holder);
                 return true;
@@ -16790,7 +16838,13 @@ public class MainActivity extends Activity {
                 if (locked) return;
                 int p = holder.getBindingAdapterPosition();
                 if (p == RecyclerView.NO_POSITION || p >= selectedItems.size()) return;
+                SelectedItem target = selectedItems.get(p);
+                if (batchSelectedItems.contains(target)) {
+                    deleteBatchSelectedItems();
+                    return;
+                }
                 SelectedItem removed = selectedItems.remove(p);
+                batchSelectedItems.remove(removed);
                 if(!hasEditableSource()){backgroundMusic=null;musicClips=java.util.Collections.emptyList();musicDurationUs=0;musicStartSeconds=0;musicLoop=true;originalVolume=1;musicVolume=.5f;audioFadeInSeconds=audioFadeOutSeconds=0;animationEdits=AnimationEdits.NONE;projectCover=null;projectInset=null;projectTitles=CaptionTrack.EMPTY;}
                 thumbnailCache.remove(removed.uri.toString());
                 sourceParameterCache.remove(sourceParameterKey(removed));
@@ -16799,7 +16853,6 @@ public class MainActivity extends Activity {
             });
             holder.itemView.setOnClickListener(v -> {
                 if (locked) return;
-                if (batchSelectMode) { toggleBatch.onClick(v); return; }
                 if (holder.renaming) {
                     commitInlineRename(holder);
                     return;
@@ -16813,7 +16866,7 @@ public class MainActivity extends Activity {
                 }
             });
             holder.itemView.setOnLongClickListener(v -> {
-                if (locked || batchSelectMode) return false;
+                if (locked) return false;
                 if (holder.renaming) commitInlineRename(holder);
                 itemTouchHelper.startDrag(holder);
                 return true;
@@ -16953,9 +17006,7 @@ public class MainActivity extends Activity {
                 copy.transition=item.transition;copy.transitionSeconds=item.transitionSeconds;copy.visual=item.visual;item.transition=0;
                 int insertAt = Math.min(selectedItems.size(), position + 1);
                 selectedItems.add(insertAt, copy);
-                selectedAdapter.notifyItemInserted(insertAt);
-                selectedAdapter.notifyItemRangeChanged(insertAt,
-                        selectedItems.size() - insertAt);
+                selectedAdapter.notifyDataSetChanged();
                 updateSelectionUi();
                 toast("已复制视频片段，可继续拖动调整顺序");
                 return true;
