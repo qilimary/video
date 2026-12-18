@@ -92,7 +92,7 @@ public class ResolutionPolicyTest {
  }
  @Test public void batchesAndPortrait(){
    List<int[]> s=Arrays.asList(new int[]{720,1280},new int[]{1920,1080});
-   assertEquals("保持原始（各文件最大）",ResolutionPolicy.maximumLabel(s));
+   assertEquals("保持原始",ResolutionPolicy.maximumLabel(s));
    assertTrue(ResolutionPolicy.anyExceeded(s,1280,720));
    assertEquals(Arrays.asList(0,2,3,1,7),ResolutionPolicy.menu(s,8));
  }
@@ -103,7 +103,7 @@ public class ResolutionPolicyTest {
    assertEquals("288×640",ResolutionPolicy.presetLabel(2,s));
    assertEquals("864×1920",ResolutionPolicy.presetLabel(4,s));
    assertEquals("1280×576",ResolutionPolicy.presetLabel(3,Collections.singletonList(new int[]{2800,1260})));
-   assertEquals("1280×720 以内（随素材方向）",ResolutionPolicy.presetLabel(3,Arrays.asList(new int[]{1260,2800},new int[]{2800,1260})));
+   assertEquals("1280×720 以内",ResolutionPolicy.presetLabel(3,Arrays.asList(new int[]{1260,2800},new int[]{2800,1260})));
    assertEquals("576×1280",ResolutionPolicy.presetLabel(3,Arrays.asList(new int[]{1260,2800},new int[]{2520,5600})));
    assertArrayEquals(new int[]{1080,1920},ResolutionPolicy.presetBounds(4,1260,2800));
    assertEquals(Arrays.asList(0,1,7),ResolutionPolicy.menu(Collections.singletonList(new int[]{320,480}),8));
@@ -174,7 +174,7 @@ final class ResolutionPolicy {
         boolean portrait=false,landscape=false;
         for(int[] s:sizes){if(s[1]>s[0])portrait=true;else landscape=true;}
         int[] p=presetBounds(position,1,portrait&&!landscape?2:1);
-        return p[0]+"×"+p[1]+" 以内"+(portrait&&landscape?"（随素材方向）":"");
+        return p[0]+"×"+p[1]+" 以内";
     }
     static boolean exceeded(int sw,int sh,int w,int h){return sw>0&&sh>0&&(w>sw||h>sh);}
     static boolean anyExceeded(List<int[]> sizes,int w,int h){for(int[] s:sizes)if(exceeded(s[0],s[1],w,h))return true;return false;}
@@ -205,7 +205,7 @@ final class ResolutionPolicy {
         return ids;
     }
     static String maximumLabel(List<int[]> sizes){
-        int[] a=sizes.get(0);for(int[] s:sizes)if(s[0]!=a[0]||s[1]!=a[1])return "保持原始（各文件最大）";
+        int[] a=sizes.get(0);for(int[] s:sizes)if(s[0]!=a[0]||s[1]!=a[1])return "保持原始";
         return a[0]+"×"+a[1]+"（最大）";
     }
 }
@@ -16421,21 +16421,13 @@ public class MainActivity extends Activity {
             crossPaint.setStrokeCap(Paint.Cap.ROUND);
         }
 
-        void setHighlightDelete(boolean highlight) {
-            int color = highlight ? 0xDCE05252 : 0xB47C808E;
-            if (bgPaint.getColor() != color) {
-                bgPaint.setColor(color);
-                invalidate();
-            }
-        }
-
         @Override protected void onDraw(Canvas canvas) {
             float cx = getWidth() * 0.5f;
             float cy = getHeight() * 0.5f;
             float r = Math.min(cx, cy);
             canvas.drawCircle(cx, cy, r, bgPaint);
             float half = r * 0.36f;
-            crossPaint.setStrokeWidth(Math.max(1.5f, getResources().getDisplayMetrics().density * 1.75f));
+            crossPaint.setStrokeWidth(Math.max(1.3f, getResources().getDisplayMetrics().density * 1.45f));
             canvas.drawLine(cx - half, cy - half, cx + half, cy + half, crossPaint);
             canvas.drawLine(cx + half, cy - half, cx - half, cy + half, crossPaint);
         }
@@ -16466,20 +16458,20 @@ public class MainActivity extends Activity {
         @Override protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float density = getResources().getDisplayMetrics().density;
-            float size = Math.min(Math.min(w, h) - density * 3f, dp(20));
+            float size = Math.min(Math.min(w, h) - density * 2.5f, dp(16));
             float left = (w - size) * 0.5f;
             float top = (h - size) * 0.5f;
             boxRect.set(left, top, left + size, top + size);
-            float r = dp(4);
+            float r = dp(3);
             boxPaint.setStyle(Paint.Style.FILL);
             boxPaint.setColor(checked ? 0xFFECFDF5 : Color.WHITE);
             canvas.drawRoundRect(boxRect, r, r, boxPaint);
             boxPaint.setStyle(Paint.Style.STROKE);
-            boxPaint.setStrokeWidth(density * 1.8f);
+            boxPaint.setStrokeWidth(density * 1.6f);
             boxPaint.setColor(checked ? 0xFF16A34A : 0xFFB0B5C4);
             canvas.drawRoundRect(boxRect, r, r, boxPaint);
             if (checked) {
-                tickPaint.setStrokeWidth(density * 2.2f);
+                tickPaint.setStrokeWidth(density * 1.9f);
                 tickPath.reset();
                 tickPath.moveTo(left + size * 0.24f, top + size * 0.52f);
                 tickPath.lineTo(left + size * 0.43f, top + size * 0.71f);
@@ -16714,12 +16706,12 @@ public class MainActivity extends Activity {
 
             MainCheckBox checkBox = new MainCheckBox();
             checkBox.setContentDescription("勾选或取消勾选文件");
-            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(dp(30), dp(56));
-            checkLp.setMarginEnd(dp(4));
+            LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(dp(22), dp(56));
+            checkLp.setMarginEnd(dp(3));
             row.addView(checkBox, checkLp);
 
             FrameLayout thumbnailFrame = new FrameLayout(MainActivity.this);
-            row.addView(thumbnailFrame, new LinearLayout.LayoutParams(dp(64), dp(64)));
+            row.addView(thumbnailFrame, new LinearLayout.LayoutParams(dp(68), dp(68)));
 
             ImageView thumbnail = new ImageView(MainActivity.this);
             thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -16729,7 +16721,7 @@ public class MainActivity extends Activity {
 
             CircleCloseView remove = new CircleCloseView();
             remove.setContentDescription("移除这个文件");
-            int closeSize = Math.round(dp(28) * 0.9f);
+            int closeSize = Math.round(dp(28) * 0.9f * 0.8f);
             FrameLayout.LayoutParams removeParams = new FrameLayout.LayoutParams(closeSize, closeSize);
             removeParams.gravity = Gravity.TOP | Gravity.END;
             removeParams.setMargins(0, dp(6), dp(6), 0);
@@ -16740,8 +16732,8 @@ public class MainActivity extends Activity {
             info.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            infoParams.setMarginStart(dp(8));
-            infoParams.setMarginEnd(dp(28));
+            infoParams.setMarginStart(dp(9));
+            infoParams.setMarginEnd(dp(24));
             row.addView(info, infoParams);
 
             FrameLayout nameFrame = new FrameLayout(MainActivity.this);
@@ -16805,9 +16797,6 @@ public class MainActivity extends Activity {
             holder.checkBox.setVisibility(View.VISIBLE);
             holder.checkBox.setChecked(isChecked);
             holder.remove.setVisibility(View.VISIBLE);
-            if (holder.remove instanceof CircleCloseView) {
-                ((CircleCloseView) holder.remove).setHighlightDelete(isChecked);
-            }
             GradientDrawable cardBg = roundRect(isChecked ? 0xFFEAF7EE : 0xFFF0F1F5, 13);
             if (isChecked) cardBg.setStroke(dp(1), 0xFF22C55E);
             holder.itemView.setBackground(cardBg);
