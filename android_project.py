@@ -1879,16 +1879,15 @@ if (!existingJniAbis) {
     existingJniAbis = ['arm64-v8a', 'armeabi-v7a']
 }
 
-def compileGifJni = tasks.register('compileGifJni', CompileGifJniTask) {
-    sourceFile.set(layout.projectDirectory.file('src/main/jni/gif_jni.c'))
-    abis.set(existingJniAbis)
-    outputDir.set(layout.buildDirectory.dir('generated/gifJniLibs'))
-}
-
 androidComponents {
     onVariants(selector().all()) { variant ->
+        def capName = variant.name.substring(0, 1).toUpperCase(Locale.ROOT) + variant.name.substring(1)
+        def gifTask = tasks.register("compileGifJni${capName}", CompileGifJniTask) {
+            sourceFile.set(layout.projectDirectory.file('src/main/jni/gif_jni.c'))
+            abis.set(existingJniAbis)
+        }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
-            compileGifJni,
+            gifTask,
             { CompileGifJniTask task -> task.outputDir }
         )
     }
@@ -17386,7 +17385,7 @@ public class MainActivity extends Activity {
             selectAllBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
             selectAllBtn.setBackground(roundRect(0xFFECEEF8, 12));
             topRow.addView(summaryText, new LinearLayout.LayoutParams(0, -2, 1));
-            topRow.addView(selectAllBtn, wrapWrap());
+            topRow.addView(selectAllBtn, new LinearLayout.LayoutParams(-2, -2));
             container.addView(topRow, matchWrap());
 
             ScrollView scroll = new ScrollView(MainActivity.this);
