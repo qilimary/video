@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v9.0 — readable, self-contained Android project generator.
+"""Format Converter v9.0.1 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -1379,12 +1379,16 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v9.0
+    'README.md': r'''# 格式转换器 Android v9.0.1
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v9.0.1 构建 86
+- 修复 MP3、M4A 导出时提示“未知格式”的问题。输出格式列表与保存信息共用配置。
+- M4A 优先复制兼容的 AAC 音轨，封装不兼容时改用 AAC 编码。修正音频体积估算。
 
 ## v9.0 构建 85
 - GIF 256 色中位切分量化与 LZW 压缩迁移至原生 C（自动检测 NDK 编译并支持 16 KB 对齐，无 NDK 时回退纯 Java）并启用多线程流水线。
@@ -1728,8 +1732,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 85
-        versionName '9.0'
+        versionCode 86
+        versionName '9.0.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -2548,7 +2552,7 @@ import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 
-/** Streaming video-audio extraction with platform decode and pure-Java MP3 encode. */
+/** Streaming video-audio extraction with platform decode and LAME MP3 encoding. */
 final class AudioConverter {
     private static final long CODEC_STALL_TIMEOUT_NS = 15_000_000_000L;
 
@@ -2562,36 +2566,34 @@ final class AudioConverter {
 
     private AudioConverter() { }
 
-    static long estimateOutputBytes(Context context, Uri uri, boolean mp3) {
-        try (AssetFileDescriptor afd = context.getContentResolver()
-                .openAssetFileDescriptor(uri, "r")) {
-            if (afd == null) return 16L * 1024 * 1024;
-            MediaExtractor extractor = new MediaExtractor();
-            try {
-                setDataSource(extractor, afd);
-                int track = findAudioTrack(extractor);
-                if (track < 0) return 16L * 1024 * 1024;
-                MediaFormat format = extractor.getTrackFormat(track);
-                long durationUs = Math.max(0L,
-                        getLong(format, MediaFormat.KEY_DURATION, 0L));
-                int channels = Math.max(1,
-                        getInt(format, MediaFormat.KEY_CHANNEL_COUNT, 2));
-                long bitrate = mp3
-                        ? (channels == 1 ? 128_000L : 192_000L)
-                        : Math.max(8_000L, Math.min(2_000_000L,
-                                getInt(format, MediaFormat.KEY_BIT_RATE, 256_000)));
-                long payload = durationUs <= 0
-                        ? 8L * 1024 * 1024
-                        : (long) Math.ceil(durationUs / 1_000_000.0 * bitrate / 8.0);
-                return Math.max(8L * 1024 * 1024,
-                        Math.min(Long.MAX_VALUE - 2L * 1024 * 1024,
-                                payload) + 2L * 1024 * 1024);
-            } finally {
-                extractor.release();
-            }
-        } catch (Exception ignored) {
-            return 16L * 1024 * 1024;
+    static long estimateOutputBytes(Context context, Uri uri, int output) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        try {
+            extractor.setDataSource(context, uri, null);
+            int track = findAudioTrack(extractor);
+            if (track < 0) return -1;
+            MediaFormat f = extractor.getTrackFormat(track);
+            return estimateBytes(output, getLong(f, MediaFormat.KEY_DURATION, 0),
+                    getInt(f, MediaFormat.KEY_CHANNEL_COUNT, 2),
+                    canCopyAac(f) ? getInt(f, MediaFormat.KEY_BIT_RATE, 0) : 0);
+        } finally {
+            extractor.release();
         }
+    }
+
+    static long estimateBytes(int output, long durationUs, int channels, int aacBitrate) {
+        if (durationUs <= 0) return -1;
+        double seconds = durationUs / 1_000_000.0;
+        if (output == OutputSpec.WAV) return 44 + Math.round(seconds * AudioPipeline.RATE) * AudioPipeline.FRAME_BYTES;
+        int bitrate = output == OutputSpec.MP3 ? (channels == 1 ? 128000 : 192000)
+                : aacBitrate > 0 ? aacBitrate : 192000;
+        return Math.round(seconds * bitrate / 8);
+    }
+
+    private static boolean canCopyAac(MediaFormat format) {
+        return MediaFormat.MIMETYPE_AUDIO_AAC.equals(format.getString(MediaFormat.KEY_MIME))
+                && getInt(format, MediaFormat.KEY_IS_ADTS, 0) == 0
+                && format.containsKey("csd-0");
     }
 
     static void videoToMp3(
@@ -2601,18 +2603,18 @@ final class AudioConverter {
                      .openAssetFileDescriptor(uri, "r");
              OutputStream stream = new BufferedOutputStream(
                      new FileOutputStream(output), 256 * 1024)) {
-            if (afd == null) throw new IOException("无法打开视频文件");
+            if (afd == null) throw new IOException("无法打开音视频文件");
             MediaExtractor extractor = new MediaExtractor();
             MediaCodec decoder = null;
             PureJavaMp3Encoder mp3 = null;
             try {
                 setDataSource(extractor, afd);
                 int track = findAudioTrack(extractor);
-                if (track < 0) throw new IOException("视频中没有音轨");
+                if (track < 0) throw new IOException("文件没有可用音轨");
                 extractor.selectTrack(track);
                 MediaFormat inputFormat = extractor.getTrackFormat(track);
                 String mime = inputFormat.getString(MediaFormat.KEY_MIME);
-                if (mime == null) throw new IOException("无法识别视频音频编码");
+                if (mime == null) throw new IOException("无法识别音频编码");
                 long durationUs = getLong(inputFormat, MediaFormat.KEY_DURATION, 0L);
 
                 decoder = MediaCodec.createDecoderByType(mime);
@@ -2629,22 +2631,15 @@ final class AudioConverter {
                         int inputIndex = decoder.dequeueInputBuffer(8_000);
                         if (inputIndex >= 0) {
                             ByteBuffer input = decoder.getInputBuffer(inputIndex);
-                            if (input == null) {
-                                decoder.queueInputBuffer(inputIndex, 0, 0, 0,
-                                        MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            if (input == null) throw new IOException("音频解码器没有可用的输入缓冲区");
+                            input.clear();
+                            int size = extractor.readSampleData(input, 0);
+                            if (size < 0) {
+                                decoder.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                                 inputEos = true;
                             } else {
-                                input.clear();
-                                int size = extractor.readSampleData(input, 0);
-                                if (size < 0) {
-                                    decoder.queueInputBuffer(inputIndex, 0, 0, 0,
-                                            MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                                    inputEos = true;
-                                } else {
-                                    long ptsUs = Math.max(0L, extractor.getSampleTime());
-                                    decoder.queueInputBuffer(inputIndex, 0, size, ptsUs, 0);
-                                    extractor.advance();
-                                }
+                                decoder.queueInputBuffer(inputIndex, 0, size, Math.max(0L, extractor.getSampleTime()), 0);
+                                extractor.advance();
                             }
                             lastProgressNs = System.nanoTime();
                         }
@@ -2665,7 +2660,7 @@ final class AudioConverter {
                     lastProgressNs = System.nanoTime();
 
                     try {
-                        if (info.size > 0) {
+                        if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                             MediaFormat outputFormat = decoder.getOutputFormat(outputIndex);
                             if (mp3 == null) {
                                 int sampleRate = getInt(
@@ -2684,12 +2679,11 @@ final class AudioConverter {
                                         channelMask);
                             }
                             ByteBuffer decoded = decoder.getOutputBuffer(outputIndex);
-                            if (decoded != null) {
-                                ByteBuffer slice = decoded.duplicate();
-                                slice.position(info.offset);
-                                slice.limit(info.offset + info.size);
-                                mp3.writePcm(slice.slice());
-                            }
+                            if (decoded == null) throw new IOException("音频解码器未返回采样数据");
+                            ByteBuffer slice = decoded.duplicate();
+                            slice.position(info.offset);
+                            slice.limit(info.offset + info.size);
+                            mp3.writePcm(slice.slice());
                             int value = durationUs > 0
                                     ? (int) Math.min(990L,
                                             info.presentationTimeUs * 990L / durationUs)
@@ -2720,24 +2714,22 @@ final class AudioConverter {
         }
     }
 
-    static void videoToM4a(
+    // 裸 AAC（ADTS）、缺少解码配置或设备无法封装时，回到标准的 AAC 转码流程。
+    static boolean tryCopyAac(
             Context context, Uri uri, File output,
             CancelCheck cancelCheck, ProgressCallback progress) throws Exception {
         try (AssetFileDescriptor afd = context.getContentResolver()
                 .openAssetFileDescriptor(uri, "r")) {
-            if (afd == null) throw new IOException("无法打开视频文件");
+            if (afd == null) throw new IOException("无法打开音视频文件");
             MediaExtractor extractor = new MediaExtractor();
             MediaMuxer muxer = null;
             boolean muxerStarted = false;
             try {
                 setDataSource(extractor, afd);
                 int sourceTrack = findAudioTrack(extractor);
-                if (sourceTrack < 0) throw new IOException("视频中没有音轨");
+                if (sourceTrack < 0) throw new IOException("文件没有可用音轨");
                 MediaFormat format = extractor.getTrackFormat(sourceTrack);
-                String mime = format.getString(MediaFormat.KEY_MIME);
-                if (!"audio/mp4a-latm".equals(mime) && !"audio/aac".equals(mime)) {
-                    throw new IOException("原音轨不是 AAC，请改用 MP3 输出");
-                }
+                if (!canCopyAac(format)) return false;
                 long durationUs = getLong(format, MediaFormat.KEY_DURATION, 0L);
                 extractor.selectTrack(sourceTrack);
                 muxer = new MediaMuxer(
@@ -2758,6 +2750,10 @@ final class AudioConverter {
                     buffer.clear();
                     int size = extractor.readSampleData(buffer, 0);
                     if (size < 0) break;
+                    if (size == 0) {
+                        extractor.advance();
+                        continue;
+                    }
                     long ptsUs = Math.max(0L, extractor.getSampleTime());
                     if (firstPtsUs < 0) firstPtsUs = ptsUs;
                     info.set(0, size, Math.max(0L, ptsUs - firstPtsUs),
@@ -2777,7 +2773,14 @@ final class AudioConverter {
                 }
                 if (sampleCount == 0) throw new IOException("AAC 音轨为空");
                 checkCancelled(cancelCheck);
+                muxerStarted = false;
+                muxer.stop();
+                if (output.length() == 0) return false;
                 if (progress != null) progress.onProgress(1000, "M4A 提取完成");
+                return true;
+            } catch (IllegalArgumentException | IllegalStateException incompatible) {
+                checkCancelled(cancelCheck);
+                return false;
             } finally {
                 if (muxer != null) {
                     if (muxerStarted) {
@@ -6215,7 +6218,7 @@ public class MainActivity extends Activity {
     private static final int REQUEST_MUSIC = 1004;
     private static final int REQUEST_SAVE = 1002;
     private static final int REQUEST_SAVE_FOLDER = 1003;
-    private static final int ORIGINAL=37;
+    private static final int ORIGINAL = OutputSpec.ORIGINAL;
     private CheckBox archiveBox,batchBox;
     private Button planButton;
     private TextView sizeEstimate;
@@ -6551,46 +6554,7 @@ public class MainActivity extends Activity {
         return Math.round(px*(.042+.44*Math.pow(quality*.01,4))*(format==7?.75:1)+pages*1024);
     }
 
-    private static final String[] OUTPUT_FORMATS = {
-            "JPEG",
-            "PNG",
-            "BMP",
-            "GIF",
-            "MP4（H.264/AVC，兼容优先）",
-            "MP4（H.265/HEVC，省空间）",
-            "MP4（AV1）",
-            "WebP（有损）",
-            "WebP（无损）",
-            "MP3（音频提取）",
-            "M4A（AAC）",
-            "PDF",
-            "ICO（多尺寸图标）",
-            "TXT 纯文本（含 PDF / DOCX / EPUB / ODT）",
-            "HTML 网页（Markdown/CSV/TSV/JSON）",
-            "CSV 表格（JSON/MD/TSV/YAML）",
-            "JSON（CSV/MD/TSV/YAML/XML/字幕）",
-            "YAML（JSON/CSV/TSV/MD 表格）",
-            "XML（JSON/YAML/CSV/TSV/MD 表格）",
-            "Markdown（表格 / 文档正文）",
-            "TSV（CSV/MD/JSON/YAML 表格）",
-            "VTT 字幕（SRT 转 WebVTT）",
-            "SRT 字幕（VTT 转 SubRip）",
-            "PDF 文档（可选中文字 / A4 排版）",
-            "DOCX 文档（正文转换）",
-            "EPUB 电子书（正文转换）",
-            "ODT 文档（正文转换）",
-            "WAV 音频（48 kHz / 16 bit / 双声道）",
-            "RTF 文档（富文本兼容导出）",
-            "TIFF（无损 RGBA / 未压缩）",
-            "TGA（32 bit / 保留透明）",
-            "PPM（RGB 无损 / 无透明）",
-            "PGM（8 bit 灰度）",
-            "PBM（黑白二值）",
-            "PAM（RGBA 无损 / 保留透明）",
-            "JSONL / NDJSON（每行一条 JSON）",
-            "FB2 电子书（正文转换）",
-            "原格式（逐个导出）"
-    };
+    private static final String[] OUTPUT_FORMATS = OutputSpec.labels();
     private static final String[] RESOLUTION_OPTIONS = {
             "智能推荐（按原素材自动优化）",
             "保持原始",
@@ -7296,7 +7260,7 @@ public class MainActivity extends Activity {
             return true;
         }
         if (textCount > 0) return false;
-        if (format == 9 || format == 10 || format == 27) {
+        if (OutputSpec.isAudio(format)) {
             return videoCount+audioCount==selectedItems.size();
         }
         if (audioCount > 0) return false;
@@ -7359,13 +7323,13 @@ public class MainActivity extends Activity {
         boolean video = format >= 4 && format <= 6;
         boolean lossyWebp = format == 7;
         boolean losslessWebp = format == 8;
-        boolean mp3 = format == 9;
-        boolean m4a = format == 10;
+        boolean mp3 = format == OutputSpec.MP3;
+        boolean m4a = format == OutputSpec.M4A;
         boolean pdfOut = format == 11;
         boolean icoOut = format == 12;
         boolean textOut = isTextOutputFormat(format);
         boolean textPdfOut = format == 23;
-        boolean audio = mp3 || m4a || format == 27;
+        boolean audio = OutputSpec.isAudio(format);
         boolean animated = gif || video;
         boolean gifEditMode = gif && allTimed(selectedItems);
         boolean originalMedia = format == ORIGINAL && hasOriginalPlanItems();
@@ -7447,8 +7411,8 @@ public class MainActivity extends Activity {
         else if (format == 5) qualityText.setText("H.265：更省空间，画质由分辨率和码率决定");
         else if (format == 6) qualityText.setText("AV1：压缩率更高，但编码可能更慢");
         else if (losslessWebp) qualityText.setText("WebP 无损模式，质量滑块不生效");
-        else if (mp3) qualityText.setText("MP3：192 kbps 高质量立体声，自动下混多声道");
-        else if (m4a) qualityText.setText("M4A：AAC 原音轨直接提取，不降低音质");
+        else if (mp3) qualityText.setText("MP3：单声道 128 kbps，立体声 192 kbps");
+        else if (m4a) qualityText.setText("M4A：优先直接提取 AAC 音轨");
         else if (icoOut) qualityText.setText("ICO 内嵌无损 PNG 帧，质量滑块不生效");
         else if (textPdfOut) {
             qualityText.setText("文本 PDF：矢量文字，可选择与复制，无损清晰");
@@ -7486,7 +7450,7 @@ public class MainActivity extends Activity {
         final boolean adaptiveRes=resolutionSpinner.getSelectedItemPosition()==ADAPT_RES,
             adaptiveFps=fpsSpinner.getSelectedItemPosition()==ADAPT_FPS,
             adaptiveRate=bitrateSpinner.getSelectedItemPosition()==ADAPT_RATE;
-        final boolean split=items.size()>1&&(separate()||isStaticOutputFormat(format)||isTextOutputFormat(format)||format==9||format==10||format==27||format==12);
+        final boolean split=items.size()>1&&(separate()||isStaticOutputFormat(format)||isTextOutputFormat(format)||OutputSpec.isAudio(format)||format==12);
         if(format==ORIGINAL&&!hasOriginalPlanItems()){recommendationText.setText("");showSourceEstimates(items);return;}
         final int resolution=actualResolution(resolutionSpinner.getSelectedItemPosition());
 
@@ -7499,13 +7463,13 @@ public class MainActivity extends Activity {
         if(isTextOutputFormat(format)){
             showSourceEstimates(items);recommendationText.setText(format==23?"PDF：A4 595×842 pt · 字号 11 pt · 行距 1.42 · 可选择文字":"文档输出：UTF-8；DOCX / EPUB / ODT 提取正文，复杂版式不保留");return;
         }
-        if(format==9||format==10||format==27){
-            recommendationText.setText(format==27?"48 kHz · 16 bit · 双声道":format==9?"MP3 · 128 / 192 kbps":"AAC 音轨");
+        if(OutputSpec.isAudio(format)){
+            recommendationText.setText(format==OutputSpec.WAV?"48 kHz · 16 bit · 双声道":format==OutputSpec.MP3?"MP3 · 128 / 192 kbps":"AAC 音轨");
             recommendationHandler.postDelayed(()->recommendationTask=recommendationExecutor.submit(()->{
                 List<Long> sizes=new ArrayList<>();
                 for(int index=0;index<Math.min(3,items.size());index++){
                     if(Thread.currentThread().isInterrupted())return;
-                    try{sizes.add(Math.round(AudioPipeline.duration(this,items.get(index).uri)/1e6*(format==27?192000:24000)));}
+                    try{sizes.add(AudioConverter.estimateOutputBytes(this,items.get(index).uri,format));}
                     catch(Exception e){sizes.add(-1L);}
                 }
                 runOnUiThread(()->{if(!busy&&!isDestroyed()&&generation==recommendationGeneration){
@@ -12387,7 +12351,7 @@ public class MainActivity extends Activity {
         final List<SelectedItem> items = new ArrayList<>(inputs);
         pendingHabit=habitKey(items);pendingFormat=selectedFormat;
         final boolean split=items.size()>1&&(separate()||isStaticOutputFormat(selectedFormat)||isTextOutputFormat(selectedFormat)
-                ||selectedFormat==9||selectedFormat==10||selectedFormat==27||selectedFormat==12||selectedFormat==ORIGINAL);
+                ||OutputSpec.isAudio(selectedFormat)||selectedFormat==12||selectedFormat==ORIGINAL);
         keepOriginalTier=!manualPlanOverride&&planTier==3&&selectedFormat==planFormat&&activePlan!=null&&resolutionPosition==7&&
             customWidth==activePlan.w&&customHeight==activePlan.h&&
             (!activePlan.video||activePlan.fps==fps&&Math.abs(activePlan.rate-bitrate)<=60);
@@ -12505,7 +12469,7 @@ public class MainActivity extends Activity {
             try(OutputStream stream=new BufferedOutputStream(new FileOutputStream(copy))){copyUriToStream(first.uri,stream);}
             return new ConversionResult(copy,first.mime==null?"application/octet-stream":first.mime,safeBaseName(first.name)+ext);
         }
-        if(f==9||f==10||f==27)return videoToAudio(first,f);
+        if(OutputSpec.isAudio(f))return videoToAudio(first,f);
         if(f==12)return imageToIco(first);
         if(isTextOutputFormat(f))return convertTextDocument(first,f,quality,touched);
         if(f==11){
@@ -12966,15 +12930,19 @@ public class MainActivity extends Activity {
 
     private ConversionResult videoToAudio(SelectedItem item, int format) throws Exception {
         if (item == null || (!item.isVideo() && item.sourceFormat != SourceFormat.AUDIO)) throw new IOException("请选择音频或视频文件");
-        OutputSpec spec = outputSpec(format);
+        OutputSpec spec = OutputSpec.of(format);
         File output = cacheFile(spec.extension);
         updateProgress(0, "正在准备音频……");
-        if (format == 9) {
+        if (format == OutputSpec.MP3) {
             AudioConverter.videoToMp3(this,item.uri,output,this::isCancellationRequested,this::updateProgress);
-        } else if (format == 10 && AudioPipeline.isAac(this,item.uri)) {
-            AudioConverter.videoToM4a(this,item.uri,output,this::isCancellationRequested,this::updateProgress);
         } else {
-            AudioPipeline.convert(this,item.uri,output,format == 27,this::checkCancelled,this::updateProgress);
+            boolean copied = format == OutputSpec.M4A && AudioConverter.tryCopyAac(
+                    this, item.uri, output, this::isCancellationRequested, this::updateProgress);
+            if (!copied) {
+                checkCancelled();
+                AudioPipeline.convert(this, item.uri, output, format == OutputSpec.WAV,
+                        this::checkCancelled, this::updateProgress);
+            }
         }
         checkCancelled();
         if (output.length() <= 0) throw new IOException("音频输出为空");
@@ -13005,7 +12973,8 @@ public class MainActivity extends Activity {
         int[] size=fitSize(edited[0],edited[1],bounds[0],bounds[1],true);
         VideoCodecSpec codec=videoCodecSpec(format);
         segments=PacketExport.join(segments);
-        File video=cacheFile(".mp4");
+        OutputSpec spec = OutputSpec.of(format);
+        File video=cacheFile(spec.extension);
         long videoUs=0;for(AudioPipeline.Segment segment:segments)videoUs+=Math.round((segment.endUs-segment.startUs)/segment.speed);
         long endUs=AudioPipeline.outputLength(videoUs*loops,exportAudioSettings.musicClips);
         boolean keep=endUs<=videoUs*loops&&segments.size()==1&&exportTitles.empty()&&exportInset==null&&runningSettings!=null&&runningSettings.automaticTiming
@@ -13013,7 +12982,7 @@ public class MainActivity extends Activity {
                 &&PacketExport.video(this,segments.get(0),video,this::checkCancelled,this::updateProgress);
         if(!keep)VideoExporter.export(this,segments,edits,video,size[0],size[1],fps,loops,bitrate,
                 codec.mime,codec.label,this::checkCancelled,(v,m)->updateProgress(v*7/10,m),exportTitles,exportInset,endUs);
-        return attachVideoAudio(new ConversionResult(video,"video/mp4",safeBaseName(items.get(0).name)+"_edited.mp4"),segments,loops);
+        return attachVideoAudio(new ConversionResult(video,spec.mime,safeBaseName(items.get(0).name)+"_edited"+spec.extension),segments,loops);
     }
 
     private ConversionResult attachVideoAudio(ConversionResult video,List<AudioPipeline.Segment> segments,int loops) throws Exception {
@@ -13155,7 +13124,7 @@ public class MainActivity extends Activity {
         ensureCacheCapacity(estimatedStaticOutputBytes(
                 format, bitmap.getWidth(), bitmap.getHeight()));
 
-        OutputSpec spec = outputSpec(format);
+        OutputSpec spec = OutputSpec.of(format);
         File output = cacheFile(spec.extension);
         try (OutputStream out = new BufferedOutputStream(
                 new FileOutputStream(output), 256 * 1024)) {
@@ -13213,7 +13182,7 @@ public class MainActivity extends Activity {
         int canvasWidth = Math.max(1, canvasSize[0]);
         int canvasHeight = Math.max(1, canvasSize[1]);
 
-        File output = cacheFile(".gif");
+        File output = cacheFile(OutputSpec.of(3).extension);
         double playbackFps = Math.min(100.0, requestedFps * edits.speed);
         double delayMs = Math.max(10,1000.0/playbackFps);
         ensureCacheCapacity(estimatedGifOutputBytes(canvasWidth, canvasHeight, count));
@@ -13270,7 +13239,7 @@ public class MainActivity extends Activity {
         String name = items.size() == 1
                 ? safeBaseName(items.get(0).name) + ".gif"
                 : "images_to_gif.gif";
-        return new ConversionResult(output, "image/gif", name);
+        return new ConversionResult(output, OutputSpec.of(3).mime, name);
     }
 
     private static boolean originalGif(SelectedItem item,AnimationEdits edits,int resolution,
@@ -13298,14 +13267,14 @@ public class MainActivity extends Activity {
             for(SelectedItem item:items)if(item.transition!=0||!item.uri.equals(first.uri) ||
                     !originalGif(item,item.visualOr(currentAnimationEdits()),options.resolutionPosition,reverseMode,true)){same=false;break;}
             if(same&&TimedMedia.probe(this,first.uri,true,false).frameRate==requestedFps){
-                File output=cacheFile(".gif");
+                File output=cacheFile(OutputSpec.of(3).extension);
                 updateProgress(30,"正在保留 GIF 原帧");
                 try(InputStream input=getContentResolver().openInputStream(first.uri)){
                     GifLoopEditor.write(input,output,repeats*items.size(),currentGifLoopCount()==0,this::checkCancelled);
                 }
                 checkCancelled();
                 updateProgress(990,"已保留原始色表和帧时长");
-                return new ConversionResult(output,"image/gif",safeBaseName(first.name)+"_loop.gif");
+                return new ConversionResult(output,OutputSpec.of(3).mime,safeBaseName(first.name)+"_loop.gif");
             }
         }
         VideoTimeline timeline=buildVideoTimeline(items);
@@ -13333,7 +13302,7 @@ public class MainActivity extends Activity {
         int[] size=fitSize(edited[0],edited[1],bounds[0],bounds[1],true);
         int w=size[0],h=size[1],bytes=w*h+GifPalette.EXTRA;
         ensureCacheCapacity(saturatingAdd(estimatedGifOutputBytes(w,h,total),cache?(long)bytes*offsets[count]:0));
-        File output=cacheFile(".gif");
+        File output=cacheFile(OutputSpec.of(3).extension);
         Bitmap frame=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
         Canvas canvas=new Canvas(frame);
         byte[] indexed=new byte[bytes];
@@ -13443,7 +13412,7 @@ public class MainActivity extends Activity {
             writer.finishFrames(currentGifLoopCount()==0);
             encoder.finish();
         }finally{frame.recycle();}
-        return new ConversionResult(output,"image/gif",safeBaseName(first.name)+(count>1?"_merged.gif":"_edited.gif"));
+        return new ConversionResult(output,OutputSpec.of(3).mime,safeBaseName(first.name)+(count>1?"_merged.gif":"_edited.gif"));
     }
 
     private VideoTimeline buildVideoTimeline(List<SelectedItem> items)throws IOException{
@@ -13585,7 +13554,7 @@ public class MainActivity extends Activity {
     /** Converts one text document according to the selected output format. */
     private ConversionResult convertTextDocument(SelectedItem item, int format, int quality,
                                                  boolean qualityTouched) throws Exception {
-        OutputSpec spec = outputSpec(format);
+        OutputSpec spec = OutputSpec.of(format);
         updateProgress(4, "正在读取 " + item.name + "……");
         String source;
         if (item.sourceFormat == SourceFormat.PDF || item.sourceFormat == SourceFormat.DOCX
@@ -13609,10 +13578,10 @@ public class MainActivity extends Activity {
         checkCancelled();
         if (format == 24 || format == 25 || format == 26 || format == 28) {
             String plain = plainTextProjection(item, source);
-            File output = cacheFile(outputSpec(format).extension);
+            File output = cacheFile(spec.extension);
             DocumentKit.write(output, format, plain, safeBaseName(item.name), this::checkCancelled);
-            return new ConversionResult(output, outputSpec(format).mime,
-                    safeBaseName(item.name) + outputSpec(format).extension);
+            return new ConversionResult(output, spec.mime,
+                    safeBaseName(item.name) + spec.extension);
         }
         if (format == 23) {
             return textToPdfDocument(item, source, quality, qualityTouched);
@@ -13968,7 +13937,7 @@ public class MainActivity extends Activity {
     private List<PendingBatchFile> renderPdfPages(
             SelectedItem item, int format, int quality, boolean qualityWasTouched,
             int resolutionPosition, int customWidth, int customHeight) throws Exception {
-        OutputSpec spec = outputSpec(format);
+        OutputSpec spec = OutputSpec.of(format);
         List<PendingBatchFile> outputs = new ArrayList<>();
         updateProgress(2, "正在打开 PDF……");
         checkCancelled();
@@ -15334,7 +15303,7 @@ public class MainActivity extends Activity {
         }
         if(format==ORIGINAL)return ActionState.enabled(selectedItems.size()>1?"批量导出原格式":"导出原格式","按源文件保存");
         if(selectedItems.size()>1&&isOutputFormatCompatible(format)&&
-                (separate()||format==9||format==10||format==27||isStaticOutputFormat(format)))
+                (separate()||OutputSpec.isAudio(format)||isStaticOutputFormat(format)))
             return ActionState.enabled((allSameFormatCategory(format)?"批量导出":"批量转换")+"（"+selectedItems.size()+" 个）","");
         int videoCount = 0;
         int pdfCount = 0;
@@ -15374,17 +15343,17 @@ public class MainActivity extends Activity {
                     "列表里包含文本或正文文档；请在输出格式里选择文本类转换，或移除这些文件。");
         }
 
-        if (format == 9 || format == 10 || format == 27) {
+        if (OutputSpec.isAudio(format)) {
             if (selectedItems.size() != 1 || (!selectedItems.get(0).isVideo() && selectedItems.get(0).sourceFormat != SourceFormat.AUDIO)) {
                 return ActionState.disabled("音频转换需要且只需要一个音频或视频文件。");
             }
-            if (format == 27) return ActionState.enabled("转换为 WAV", "48 kHz / 16 bit / 双声道 PCM；文件较大，不能恢复有损来源的细节。");
-            if (format == 9) {
+            if (format == OutputSpec.WAV) return ActionState.enabled("转换为 WAV", "48 kHz / 16 bit / 双声道 PCM；文件较大，不能恢复有损来源的细节。");
+            if (format == OutputSpec.MP3) {
                 return ActionState.enabled("转换为 MP3",
-                        "将视频音轨转换为兼容性好的 192 kbps MP3。");
+                        "单声道 128 kbps，立体声 192 kbps。");
             }
             return ActionState.enabled("提取 M4A",
-                    "AAC 音轨直接复制；其他支持的音轨自动转成 AAC-LC 48 kHz / 192 kbps。");
+                    "优先复制 AAC 音轨，其他可解码音轨转成 AAC-LC。");
         }
 
         for (SelectedItem item : selectedItems) if (item.sourceFormat == SourceFormat.AUDIO)
@@ -15984,43 +15953,6 @@ public class MainActivity extends Activity {
                         Mp4Encoder.MIME_AV1, "AV1", "AV1", "av1");
             default:
                 throw new IllegalArgumentException("未知视频编码格式");
-        }
-    }
-
-    private OutputSpec outputSpec(int format) {
-        switch (format) {
-            case 0: return new OutputSpec(".jpg", "image/jpeg", "JPEG");
-            case 1: return new OutputSpec(".png", "image/png", "PNG");
-            case 2: return new OutputSpec(".bmp", "image/bmp", "BMP");
-            case 7:
-            case 8: return new OutputSpec(".webp", "image/webp", format == 7 ? "WEBP_LOSSY" : "WEBP_LOSSLESS");
-            case 11: return new OutputSpec(".pdf", "application/pdf", "PDF");
-            case 12: return new OutputSpec(".ico", "image/x-icon", "ICO");
-            case 13: return new OutputSpec(".txt", "text/plain", "TXT");
-            case 14: return new OutputSpec(".html", "text/html", "HTML");
-            case 15: return new OutputSpec(".csv", "text/csv", "CSV");
-            case 16: return new OutputSpec(".json", "application/json", "JSON");
-            case 17: return new OutputSpec(".yaml", "application/yaml", "YAML");
-            case 18: return new OutputSpec(".xml", "application/xml", "XML");
-            case 19: return new OutputSpec(".md", "text/markdown", "MD");
-            case 20: return new OutputSpec(".tsv", "text/tab-separated-values", "TSV");
-            case 21: return new OutputSpec(".vtt", "text/vtt", "VTT");
-            case 22: return new OutputSpec(".srt", "application/x-subrip", "SRT");
-            case 23: return new OutputSpec(".pdf", "application/pdf", "PDF");
-            case 24: return new OutputSpec(".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "DOCX");
-            case 25: return new OutputSpec(".epub", "application/epub+zip", "EPUB");
-            case 26: return new OutputSpec(".odt", "application/vnd.oasis.opendocument.text", "ODT");
-            case 27: return new OutputSpec(".wav", "audio/wav", "WAV");
-            case 28: return new OutputSpec(".rtf", "application/rtf", "RTF");
-            case 29: return new OutputSpec(".tiff", "image/tiff", "TIFF");
-            case 30: return new OutputSpec(".tga", "image/x-tga", "TGA");
-            case 31: return new OutputSpec(".ppm", "image/x-portable-pixmap", "PPM");
-            case 32: return new OutputSpec(".pgm", "image/x-portable-graymap", "PGM");
-            case 33: return new OutputSpec(".pbm", "image/x-portable-bitmap", "PBM");
-            case 34: return new OutputSpec(".pam", "image/x-portable-arbitrarymap", "PAM");
-            case 35: return new OutputSpec(".jsonl", "application/x-ndjson", "JSONL");
-            case 36: return new OutputSpec(".fb2", "application/x-fictionbook+xml", "FB2");
-            default: throw new IllegalArgumentException("未知格式");
         }
     }
 
@@ -17185,17 +17117,6 @@ public class MainActivity extends Activity {
         }
         static ActionState disabled(String reason) {
             return new ActionState(false, "当前无需转换", reason);
-        }
-    }
-
-    private static final class OutputSpec {
-        final String extension;
-        final String mime;
-        final String shortName;
-        OutputSpec(String extension, String mime, String shortName) {
-            this.extension = extension;
-            this.mime = mime;
-            this.shortName = shortName;
         }
     }
 
@@ -19675,7 +19596,7 @@ public class MainActivity extends Activity {
                 File incomplete=null;
                 try {
                     fullPage = IdCardProcessor.composePage(topSnap,botSnap,paper,false,mark);
-                    OutputSpec spec = outputSpec(fmt);
+                    OutputSpec spec = OutputSpec.of(fmt);
                     File out = toHome ? File.createTempFile("document_card_",".png",getCacheDir()) : cacheFile(spec.extension);
                     incomplete=out;
                     if (fmt == 11) {
@@ -33849,6 +33770,126 @@ public class IdCardProcessorTest {
         assertEquals(2480, IdCardProcessor.PaperSize.A4.pxW);
         assertEquals(3508, IdCardProcessor.PaperSize.A4.pxH);
     }
+}
+''',
+    'app/src/main/java/com/qi/formatconverter/OutputSpec.java': r'''package com.qi.formatconverter;
+
+/** 顺序对应已保存的格式编号。新增选项须同时提供菜单名、扩展名和 MIME。 */
+final class OutputSpec {
+    static final int MP3 = 9, M4A = 10, WAV = 27, ORIGINAL = 37;
+
+    final String label;
+    final String extension;
+    final String mime;
+
+    private OutputSpec(String label, String extension, String mime) {
+        this.label = label;
+        this.extension = extension;
+        this.mime = mime;
+    }
+
+    private static final OutputSpec[] FORMATS = {
+        new OutputSpec("JPEG", ".jpg", "image/jpeg"),
+        new OutputSpec("PNG", ".png", "image/png"),
+        new OutputSpec("BMP", ".bmp", "image/bmp"),
+        new OutputSpec("GIF", ".gif", "image/gif"),
+        new OutputSpec("MP4（H.264/AVC，兼容优先）", ".mp4", "video/mp4"),
+        new OutputSpec("MP4（H.265/HEVC，省空间）", ".mp4", "video/mp4"),
+        new OutputSpec("MP4（AV1）", ".mp4", "video/mp4"),
+        new OutputSpec("WebP（有损）", ".webp", "image/webp"),
+        new OutputSpec("WebP（无损）", ".webp", "image/webp"),
+        new OutputSpec("MP3（音频提取）", ".mp3", "audio/mpeg"),
+        new OutputSpec("M4A（AAC）", ".m4a", "audio/mp4"),
+        new OutputSpec("PDF", ".pdf", "application/pdf"),
+        new OutputSpec("ICO（多尺寸图标）", ".ico", "image/x-icon"),
+        new OutputSpec("TXT 纯文本（含 PDF / DOCX / EPUB / ODT）", ".txt", "text/plain"),
+        new OutputSpec("HTML 网页（Markdown/CSV/TSV/JSON）", ".html", "text/html"),
+        new OutputSpec("CSV 表格（JSON/MD/TSV/YAML）", ".csv", "text/csv"),
+        new OutputSpec("JSON（CSV/MD/TSV/YAML/XML/字幕）", ".json", "application/json"),
+        new OutputSpec("YAML（JSON/CSV/TSV/MD 表格）", ".yaml", "application/yaml"),
+        new OutputSpec("XML（JSON/YAML/CSV/TSV/MD 表格）", ".xml", "application/xml"),
+        new OutputSpec("Markdown（表格 / 文档正文）", ".md", "text/markdown"),
+        new OutputSpec("TSV（CSV/MD/JSON/YAML 表格）", ".tsv", "text/tab-separated-values"),
+        new OutputSpec("VTT 字幕（SRT 转 WebVTT）", ".vtt", "text/vtt"),
+        new OutputSpec("SRT 字幕（VTT 转 SubRip）", ".srt", "application/x-subrip"),
+        new OutputSpec("PDF 文档（可选中文字 / A4 排版）", ".pdf", "application/pdf"),
+        new OutputSpec("DOCX 文档（正文转换）", ".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        new OutputSpec("EPUB 电子书（正文转换）", ".epub", "application/epub+zip"),
+        new OutputSpec("ODT 文档（正文转换）", ".odt", "application/vnd.oasis.opendocument.text"),
+        new OutputSpec("WAV 音频（48 kHz / 16 bit / 双声道）", ".wav", "audio/wav"),
+        new OutputSpec("RTF 文档（富文本兼容导出）", ".rtf", "application/rtf"),
+        new OutputSpec("TIFF（无损 RGBA / 未压缩）", ".tiff", "image/tiff"),
+        new OutputSpec("TGA（32 bit / 保留透明）", ".tga", "image/x-tga"),
+        new OutputSpec("PPM（RGB 无损 / 无透明）", ".ppm", "image/x-portable-pixmap"),
+        new OutputSpec("PGM（8 bit 灰度）", ".pgm", "image/x-portable-graymap"),
+        new OutputSpec("PBM（黑白二值）", ".pbm", "image/x-portable-bitmap"),
+        new OutputSpec("PAM（RGBA 无损 / 保留透明）", ".pam", "image/x-portable-arbitrarymap"),
+        new OutputSpec("JSONL / NDJSON（每行一条 JSON）", ".jsonl", "application/x-ndjson"),
+        new OutputSpec("FB2 电子书（正文转换）", ".fb2", "application/x-fictionbook+xml"),
+    };
+
+    static OutputSpec of(int id) {
+        if (id < 0 || id >= FORMATS.length)
+            throw new IllegalArgumentException("无效的输出格式编号 " + id);
+        return FORMATS[id];
+    }
+
+    static boolean isAudio(int id) {
+        return id >= 0 && id < FORMATS.length && FORMATS[id].mime.startsWith("audio/");
+    }
+
+    static String[] labels() {
+        String[] result = new String[FORMATS.length + 1];
+        for (int i = 0; i < FORMATS.length; i++) result[i] = FORMATS[i].label;
+        result[ORIGINAL] = "原格式（逐个导出）";
+        return result;
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/OutputSpecTest.java': r'''package com.qi.formatconverter;
+
+import static org.junit.Assert.*;
+import org.junit.Test;
+
+public class OutputSpecTest {
+    @Test public void menuAndMetadataUseTheSameStableIds() {
+        String[] extensions = ("jpg png bmp gif mp4 mp4 mp4 webp webp mp3 m4a pdf ico txt html csv json yaml xml md "
+                + "tsv vtt srt pdf docx epub odt wav rtf tiff tga ppm pgm pbm pam jsonl fb2").split(" ");
+        String[] labels = OutputSpec.labels();
+        assertEquals(extensions.length, OutputSpec.ORIGINAL);
+        assertEquals(extensions.length + 1, labels.length);
+        assertTrue(labels[OutputSpec.ORIGINAL].startsWith("原格式"));
+        for (int i = 0; i < extensions.length; i++) {
+            OutputSpec spec = OutputSpec.of(i);
+            assertEquals(labels[i], spec.label);
+            assertEquals("format " + i, "." + extensions[i], spec.extension);
+            assertTrue(spec.mime.contains("/"));
+            assertEquals(i == 9 || i == 10 || i == 27, OutputSpec.isAudio(i));
+        }
+        assertFalse(OutputSpec.isAudio(-1));
+        assertFalse(OutputSpec.isAudio(OutputSpec.ORIGINAL));
+    }
+
+    @Test public void audioSaveTypes() {
+        assertEquals("audio/mpeg", OutputSpec.of(9).mime);
+        assertEquals("audio/mp4", OutputSpec.of(10).mime);
+        assertEquals("audio/wav", OutputSpec.of(27).mime);
+        assertTrue(OutputSpec.of(9).label.startsWith("MP3"));
+        assertTrue(OutputSpec.of(10).label.startsWith("M4A"));
+    }
+
+    @Test public void estimatesDistinguishChannelsAndAacCopy() {
+        assertEquals(16000, AudioConverter.estimateBytes(OutputSpec.MP3, 1000000, 1, 0));
+        assertEquals(24000, AudioConverter.estimateBytes(OutputSpec.MP3, 1000000, 2, 128000));
+        assertEquals(24000, AudioConverter.estimateBytes(OutputSpec.MP3, 1000000, 6, 0));
+        assertEquals(16000, AudioConverter.estimateBytes(OutputSpec.M4A, 1000000, 2, 128000));
+        assertEquals(24000, AudioConverter.estimateBytes(OutputSpec.M4A, 1000000, 2, 0));
+        assertEquals(192044, AudioConverter.estimateBytes(OutputSpec.WAV, 1000000, 2, 128000));
+        assertEquals(-1, AudioConverter.estimateBytes(OutputSpec.MP3, 0, 1, 0));
+    }
+
+    @Test(expected=IllegalArgumentException.class)
+    public void originalFilesKeepTheirOwnMetadata() { OutputSpec.of(OutputSpec.ORIGINAL); }
 }
 ''',
 }
