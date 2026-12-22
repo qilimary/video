@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format Converter v9.0.1 — readable, self-contained Android project generator.
+"""Format Converter v9.0.2 — readable, self-contained Android project generator.
 
 Usage: python android_project.py --output .
 Edit the source strings below; generated Gradle/app directories are build outputs.
@@ -25,6 +25,73 @@ final class ExposureRecord {
         if(tag!=TAG||in.readInt()!=count)throw new IOException("曝光记录无效");
         for(int i=0;i<count;i++)values[i]=Math.max(-50,Math.min(50,in.readByte()));
         return values;
+    }
+}
+''',
+    'app/src/test/java/com/qi/formatconverter/AudioAndRasterTest.java': r'''package com.qi.formatconverter;
+
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+public class AudioAndRasterTest {
+    @Test public void wavSizesUseActualByteCount() throws Exception {
+        for (long size : new long[]{0, 4, 4274824, 1L << 31, 0xffffffffL - 36}) {
+            ByteBuffer h = ByteBuffer.wrap(AudioPipeline.wavHeader(size)).order(ByteOrder.LITTLE_ENDIAN);
+            assertEquals(44, h.remaining());
+            assertEquals("RIFF", new String(h.array(), 0, 4, StandardCharsets.US_ASCII));
+            assertEquals(size + 36, h.getInt(4) & 0xffffffffL);
+            assertEquals(48000, h.getInt(24));
+            assertEquals(192000, h.getInt(28));
+            assertEquals(size, h.getInt(40) & 0xffffffffL);
+        }
+        assertThrows(IOException.class, () -> AudioPipeline.wavHeader(0xffffffffL - 35));
+    }
+
+    @Test public void shorterPcmBlockHasNoStaleSamples() throws Exception {
+        float[][] weights = PureJavaMp3Encoder.createDownmixWeights(1,0);
+        ByteBuffer first = PcmMath.stereo(ByteBuffer.wrap(new byte[256]), 2, 1, weights);
+        first.position(110);
+        ByteBuffer next = PcmMath.stereo(ByteBuffer.wrap(new byte[]{0,1,0,2}), 2, 1, weights, first);
+        assertSame(first, next);
+        assertEquals(8, next.remaining());
+        for (int value : new int[]{256,256,512,512}) assertEquals(value, next.getShort());
+        assertFalse(next.hasRemaining());
+    }
+
+    private static ExtraImageFormats.Raster pnm(String head, byte... data) throws Exception {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        b.write(head.getBytes(StandardCharsets.US_ASCII));
+        b.write(data);
+        InputStream in = new ByteArrayInputStream(b.toByteArray()) {
+            public int read(byte[] block, int start, int n) {
+                return super.read(block,start,Math.min(1,n));
+            }
+        };
+        return ExtraImageFormats.pnm(new PushbackInputStream(in,2), 100,100,10000);
+    }
+
+    @Test public void binaryGrayAlphaAndShortReads() throws Exception {
+        assertArrayEquals(new int[]{0x010a0a0a,0xff232323},
+            pnm("P7\nWIDTH 2\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nENDHDR\n",
+                (byte)10, (byte)1, (byte)35, (byte)255).pixels);
+        assertArrayEquals(new int[]{0xff000000,0xff808080,0xffffffff},
+            pnm("P5\n3 1\n255\n",(byte)0,(byte)128,(byte)255).pixels);
+        assertThrows(EOFException.class, () -> pnm("P6\n2 1\n255\n",new byte[5]));
+        assertThrows(IOException.class, () -> pnm("P5\n1 1\n17\n",(byte)18));
+    }
+
+    @Test public void tgaPacketsCanCrossRows() throws Exception {
+        byte[] bytes = new byte[18 + 5];
+        bytes[2]=11; bytes[12]=2; bytes[14]=2; bytes[16]=8; bytes[17]=32;
+        bytes[18]=(byte)0x82; bytes[19]=72; bytes[20]=0; bytes[21]=(byte)233;
+        assertArrayEquals(new int[]{0xff484848,0xff484848,0xff484848,0xffe9e9e9},
+            ExtraImageFormats.tga(new ByteArrayInputStream(bytes),10,10,100).pixels);
+        bytes[18]=(byte)0x84;
+        assertThrows(IOException.class, () -> ExtraImageFormats.tga(new ByteArrayInputStream(bytes),10,10,100));
     }
 }
 ''',
@@ -1379,12 +1446,17 @@ public class ManualParameterPolicyTest {
     }
 }
 ''',
-    'README.md': r'''# 格式转换器 Android v9.0.1
+    'README.md': r'''# 格式转换器 Android v9.0.2
 
 全部转换在本机完成。最低 Android 9（API 28），目标 Android 16（API 36）。
 
 在仓库根目录运行 `python android_project.py --output android`，使用仓库图标 `转换.png`。
 进入生成目录，用 JDK 17、Android SDK 36 和 Gradle 9.5.1 运行 `gradle :app:testDebugUnitTest :app:assembleRelease`。
+
+## v9.0.2 构建 87
+- 音频编解码优先处理可用缓冲区。MP3 分块编码，保留原来的码率、质量等级和声道混合规则。
+- WAV 直接写入成品，按实际长度回填文件头。音频解码复用混音缓冲区。
+- TGA 与常用二进制 PNM、PAM 按块读取，原尺寸图片省略逐像素缩放计算。
 
 ## v9.0.1 构建 86
 - 修复 MP3、M4A 导出时提示“未知格式”的问题。输出格式列表与保存信息共用配置。
@@ -1732,8 +1804,8 @@ android {
         applicationId 'com.qi.formatconverter'
         minSdk 28
         targetSdk 36
-        versionCode 86
-        versionName '9.0.1'
+        versionCode 87
+        versionName '9.0.2'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
@@ -1951,6 +2023,23 @@ public class DeviceIntegrationTest {
             for(int i=0;i<96000;i++){short v=(short)(Math.sin(i*2*Math.PI*440/48000)*9000);b.putShort(v).putShort(v);}out.write(b.array());
         }
         try{AudioPipeline.writeWav(pcm,wav,()->{});return wav;}finally{pcm.delete();}
+    }
+    @Test public void mp3HandlesFragmentedPcmAndFinalShortBlock() throws Exception {
+        byte[] pcm = new byte[5 * 16384 + 824];
+        new Random(21).nextBytes(pcm);
+        byte[] expected = null;
+        for (int step : new int[]{pcm.length, 4096, 383}) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (PureJavaMp3Encoder enc = new PureJavaMp3Encoder(out, 48000, 2, 2, 12)) {
+                for (int i = 0; i < pcm.length; i += step)
+                    enc.writePcm(ByteBuffer.wrap(pcm, i, Math.min(step, pcm.length - i)));
+                enc.finish();
+                assertTrue(enc.writtenBytes() > 0);
+                assertEquals(out.size(), enc.writtenBytes());
+            }
+            if (expected == null) expected = out.toByteArray();
+            else assertArrayEquals(expected, out.toByteArray());
+        }
     }
     @Test public void wavAacWavRoundTrip()throws Exception {
         File source=wav(),aac=temp(".m4a"),decoded=temp(".wav");
@@ -2625,10 +2714,13 @@ final class AudioConverter {
                 boolean outputEos = false;
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 long lastProgressNs = System.nanoTime();
+                long nextUpdate = lastProgressNs;
                 while (!outputEos) {
                     checkCancelled(cancelCheck);
+                    // 有输入可送就继续填，只有两端都没进展时才短暂等待。
+                    boolean fed = false;
                     if (!inputEos) {
-                        int inputIndex = decoder.dequeueInputBuffer(8_000);
+                        int inputIndex = decoder.dequeueInputBuffer(0);
                         if (inputIndex >= 0) {
                             ByteBuffer input = decoder.getInputBuffer(inputIndex);
                             if (input == null) throw new IOException("音频解码器没有可用的输入缓冲区");
@@ -2641,11 +2733,12 @@ final class AudioConverter {
                                 decoder.queueInputBuffer(inputIndex, 0, size, Math.max(0L, extractor.getSampleTime()), 0);
                                 extractor.advance();
                             }
+                            fed = true;
                             lastProgressNs = System.nanoTime();
                         }
                     }
 
-                    int outputIndex = decoder.dequeueOutputBuffer(info, 8_000);
+                    int outputIndex = decoder.dequeueOutputBuffer(info, fed ? 0 : 2_000);
                     if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (System.nanoTime() - lastProgressNs > CODEC_STALL_TIMEOUT_NS) {
                             throw new IOException("系统音频解码器超过 15 秒没有进展");
@@ -2661,8 +2754,8 @@ final class AudioConverter {
 
                     try {
                         if (info.size > 0 && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                            MediaFormat outputFormat = decoder.getOutputFormat(outputIndex);
                             if (mp3 == null) {
+                                MediaFormat outputFormat = decoder.getOutputFormat(outputIndex);
                                 int sampleRate = getInt(
                                         outputFormat, MediaFormat.KEY_SAMPLE_RATE,
                                         getInt(inputFormat, MediaFormat.KEY_SAMPLE_RATE, 44_100));
@@ -2680,15 +2773,13 @@ final class AudioConverter {
                             }
                             ByteBuffer decoded = decoder.getOutputBuffer(outputIndex);
                             if (decoded == null) throw new IOException("音频解码器未返回采样数据");
-                            ByteBuffer slice = decoded.duplicate();
-                            slice.position(info.offset);
-                            slice.limit(info.offset + info.size);
-                            mp3.writePcm(slice.slice());
-                            int value = durationUs > 0
-                                    ? (int) Math.min(990L,
-                                            info.presentationTimeUs * 990L / durationUs)
-                                    : 0;
-                            if (progress != null) {
+                            decoded.limit(info.offset + info.size);
+                            decoded.position(info.offset);
+                            mp3.writePcm(decoded);
+                            if (progress != null && lastProgressNs >= nextUpdate) {
+                                nextUpdate = lastProgressNs + 50_000_000L;
+                                int value = durationUs > 0 ? (int) Math.min(990L,
+                                        info.presentationTimeUs * 990L / durationUs) : 0;
                                 progress.onProgress(value,
                                         "正在提取并编码 MP3：" + (value / 10) + "%");
                             }
@@ -2704,12 +2795,12 @@ final class AudioConverter {
                 if (mp3.writtenBytes() <= 0) throw new IOException("MP3 输出为空");
                 if (progress != null) progress.onProgress(1000, "MP3 转换完成");
             } finally {
-                if (mp3 != null) mp3.close();
                 if (decoder != null) {
                     try { decoder.stop(); } catch (Exception ignored) { }
                     try { decoder.release(); } catch (Exception ignored) { }
                 }
-                extractor.release();
+                try { extractor.release(); }
+                finally { if (mp3 != null) mp3.close(); }
             }
         }
     }
@@ -2745,6 +2836,7 @@ final class AudioConverter {
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                 long firstPtsUs = -1L;
                 int sampleCount = 0;
+                long nextUpdate = System.nanoTime();
                 while (true) {
                     checkCancelled(cancelCheck);
                     buffer.clear();
@@ -2762,10 +2854,11 @@ final class AudioConverter {
                     buffer.limit(size);
                     muxer.writeSampleData(destinationTrack, buffer, info);
                     sampleCount++;
-                    int value = durationUs > 0
-                            ? (int) Math.min(999L, ptsUs * 1000L / durationUs)
-                            : 0;
-                    if (progress != null) {
+                    long now = System.nanoTime();
+                    if (progress != null && now >= nextUpdate) {
+                        nextUpdate = now + 50_000_000L;
+                        int value = durationUs > 0
+                                ? (int) Math.min(999L, ptsUs * 1000L / durationUs) : 0;
                         progress.onProgress(value,
                                 "正在无损提取 M4A：" + (value / 10) + "%");
                     }
@@ -2893,12 +2986,13 @@ final class AudioWaveform {
             while(!outputEnd){
                 if(Thread.currentThread().isInterrupted())throw new InterruptedException();
                 if(System.nanoTime()-last>15_000_000_000L)throw new IOException("音频波形读取超时");
-                if(!inputEnd){int n=codec.dequeueInputBuffer(2000);if(n>=0){
+                boolean fed=false;
+                if(!inputEnd){int n=codec.dequeueInputBuffer(0);if(n>=0){
                     ByteBuffer b=codec.getInputBuffer(n);b.clear();long pts=ex.getSampleTime();int len=pts<0?-1:ex.readSampleData(b,0);
                     if(len<0){codec.queueInputBuffer(n,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);inputEnd=true;}
-                    else{codec.queueInputBuffer(n,0,len,pts,0);ex.advance();}last=System.nanoTime();
+                    else{codec.queueInputBuffer(n,0,len,pts,0);ex.advance();}fed=true;last=System.nanoTime();
                 }}
-                int n=codec.dequeueOutputBuffer(info,2000);
+                int n=codec.dequeueOutputBuffer(info,fed?0:2000);
                 if(n==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED||n>=0&&rate==0){
                     MediaFormat f=codec.getOutputFormat();rate=f.getInteger(MediaFormat.KEY_SAMPLE_RATE);channels=f.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                     encoding=f.containsKey(MediaFormat.KEY_PCM_ENCODING)?f.getInteger(MediaFormat.KEY_PCM_ENCODING):2;
@@ -2932,6 +3026,7 @@ final class AudioWaveform {
 import android.content.Context;
 import android.net.Uri;
 import android.media.*;
+import androidx.media3.common.C;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.audio.SonicAudioProcessor;
 import java.io.*;
@@ -3111,14 +3206,29 @@ final class AudioPipeline {
         finally{raw.delete();reversed.delete();}
     }
     static void convert(Context c,Uri uri,File output,boolean wav,Check check,Progress progress) throws Exception {
-        File pcm=temp(c,".pcm");
+        check.check();
+        if (wav) {
+            // 占位后直接写采样，按最终字节数回填文件头。保留原有裁剪、补静音与重采样。
+            try {
+                decode(c, uri, 0, Long.MAX_VALUE, output, false, check, DecodeTarget.WAV);
+                check.check();
+                try (RandomAccessFile file = new RandomAccessFile(output, "rw")) {
+                    long size = file.length() - WAV_HEADER_BYTES;
+                    if (size <= 0) throw new IOException("没有解码到音频");
+                    file.write(wavHeader(size));
+                }
+            } catch (Exception error) {
+                output.delete();
+                throw error;
+            }
+            return;
+        }
+        File pcm = temp(c, ".pcm");
         try {
-            long duration=duration(c,uri);
-            ensureSpace(c,duration>0?Math.min(MAX_PCM_BYTES,Math.round(duration/1e6*RATE)*8):64L*1024*1024);
-            decode(c,uri,0,duration>0?duration:Long.MAX_VALUE,pcm,false,check);
-            if(pcm.length()==0)throw new IOException("没有解码到音频");
-            if(wav)writeWav(pcm,output,check);else encodeAac(pcm,output,check,progress);
-        } finally {pcm.delete();}
+            decode(c, uri, 0, Long.MAX_VALUE, pcm, false, check, DecodeTarget.AAC);
+            if (pcm.length() == 0) throw new IOException("没有解码到音频");
+            encodeAac(pcm, output, check, progress);
+        } finally { pcm.delete(); }
     }
     static File attach(Context c,File video,List<Segment> segments,int loops,Settings settings,Check check,Progress progress) throws Exception {
         long durationUs=videoDuration(video);
@@ -3262,55 +3372,105 @@ final class AudioPipeline {
             check.check();throw new IOException("音轨处理失败："+error.getMessage()+"。可换 MP3/WAV/AAC，或将原声音量设为 0 后重试。",error);
         } finally {for(File f:temporary)f.delete();if(!success)result.delete();}
     }
+    private enum DecodeTarget { CLIP, WAV, AAC }
     static void decode(Context c,Uri uri,long startUs,long endUs,File output,boolean allowSilent,Check check) throws Exception {
+        decode(c,uri,startUs,endUs,output,allowSilent,check,DecodeTarget.CLIP);
+    }
+    private static void decode(Context c,Uri uri,long startUs,long endUs,File output,boolean allowSilent,Check check,DecodeTarget target) throws Exception {
         MediaExtractor extractor=new MediaExtractor();MediaCodec decoder=null;
         try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)) {
             extractor.setDataSource(c,uri,null);int track=audioTrack(extractor);
             if(track<0){if(allowSilent)return;throw new IOException("文件没有可用音轨");}
             extractor.selectTrack(track);MediaFormat format=extractor.getTrackFormat(track);
+            if (target != DecodeTarget.CLIP) {
+                long us = format.containsKey(MediaFormat.KEY_DURATION) ? format.getLong(MediaFormat.KEY_DURATION) : 0;
+                if (us > 0) endUs = us;
+                long bytes = us > 0 ? Math.min(MAX_PCM_BYTES, Math.round(us * (RATE * FRAME_BYTES / 1e6))) : 64L << 20;
+                if (target == DecodeTarget.AAC && us > 0) bytes = Math.min(MAX_PCM_BYTES, bytes * 2);
+                ensureSpace(c, bytes);
+                if (target == DecodeTarget.WAV) out.write(new byte[WAV_HEADER_BYTES]);
+            }
             extractor.seekTo(Math.max(0,startUs),MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
             decoder=MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
             format.setInteger(MediaFormat.KEY_PCM_ENCODING,2);
             decoder.configure(format,null,null,0);decoder.start();
-            SonicAudioProcessor sonic=null;int previousRate=0,previousChannels=0,previousEncoding=0;
+            SonicAudioProcessor sonic=null;
+            int rate=0, channels=0, encoding=0, frameBytes=0;
+            boolean formatChanged=true, passthrough=false;
+            ByteBuffer stereoBuffer=null;
             float[][] weights=null;boolean inputEos=false,outputEos=false;long last=System.nanoTime(),written=0;
             MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
             byte[] bytes=new byte[65536];
+            long nextSpaceCheck=0;
             while(!outputEos) {
                 check.check();
                 if(System.nanoTime()-last>15_000_000_000L)throw new IOException("音频解码器无响应");
+                boolean fed=false;
                 if(!inputEos) {
-                    int index=decoder.dequeueInputBuffer(1000);
+                    int index=decoder.dequeueInputBuffer(0);
                     if(index>=0){ByteBuffer buffer=decoder.getInputBuffer(index);buffer.clear();long pts=extractor.getSampleTime();int size=pts>=endUs?-1:extractor.readSampleData(buffer,0);
                         if(size<0){decoder.queueInputBuffer(index,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);inputEos=true;}
-                        else{decoder.queueInputBuffer(index,0,size,pts,0);extractor.advance();}last=System.nanoTime();}
+                        else{decoder.queueInputBuffer(index,0,size,pts,0);extractor.advance();}fed=true;last=System.nanoTime();}
                 }
-                int index=decoder.dequeueOutputBuffer(info,1000);
+                int index=decoder.dequeueOutputBuffer(info,fed?0:2000);
+                if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){formatChanged=true;last=System.nanoTime();continue;}
                 if(index<0)continue;last=System.nanoTime();
                 try {
-                    if(info.size>0) {
-                        MediaFormat actual=decoder.getOutputFormat(index);
-                        int rate=actual.getInteger(MediaFormat.KEY_SAMPLE_RATE),channels=actual.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-                        int encoding=actual.containsKey(MediaFormat.KEY_PCM_ENCODING)?actual.getInteger(MediaFormat.KEY_PCM_ENCODING):2;
-                        if(rate<8000||rate>192000||channels<1||channels>32)throw new IOException("不支持的采样率或声道数");
-                        if(sonic==null){sonic=new SonicAudioProcessor();sonic.setOutputSampleRateHz(RATE);sonic.configure(new AudioProcessor.AudioFormat(rate,2,androidx.media3.common.C.ENCODING_PCM_16BIT));sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);previousRate=rate;previousChannels=channels;previousEncoding=encoding;weights=PureJavaMp3Encoder.createDownmixWeights(channels,actual.containsKey(MediaFormat.KEY_CHANNEL_MASK)?actual.getInteger(MediaFormat.KEY_CHANNEL_MASK):0);}
-                        if(rate!=previousRate||channels!=previousChannels||encoding!=previousEncoding)throw new IOException("音轨中途改变了采样格式，请先单独转换为 WAV");
-                        int frameBytes=PcmMath.sampleBytes(encoding)*channels;
+                    if(info.size>0 && (info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0) {
+                        if (formatChanged) {
+                            MediaFormat actual = decoder.getOutputFormat(index);
+                            int hz = actual.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                            int count = actual.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                            int pcm = actual.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                                    ? actual.getInteger(MediaFormat.KEY_PCM_ENCODING) : 2;
+                            if (hz < 8000 || hz > 192000 || count < 1 || count > 32)
+                                throw new IOException("不支持的采样率或声道数");
+                            if (sonic == null) {
+                                rate = hz;
+                                channels = count;
+                                encoding = pcm;
+                                frameBytes = PcmMath.sampleBytes(encoding) * channels;
+                                sonic = new SonicAudioProcessor();
+                                sonic.setOutputSampleRateHz(RATE);
+                                sonic.configure(new AudioProcessor.AudioFormat(rate, 2, C.ENCODING_PCM_16BIT));
+                                sonic.flush(AudioProcessor.StreamMetadata.DEFAULT);
+                            } else if (rate != hz || channels != count || encoding != pcm) {
+                                throw new IOException("音轨中途改变了采样格式，请先单独转换为 WAV");
+                            }
+                            int mask = actual.containsKey(MediaFormat.KEY_CHANNEL_MASK)
+                                    ? actual.getInteger(MediaFormat.KEY_CHANNEL_MASK) : 0;
+                            weights = PureJavaMp3Encoder.createDownmixWeights(channels, mask);
+                            passthrough = encoding == 2 && channels == 2 && weights[0][0] == 1
+                                    && weights[1][1] == 1 && weights[0][1] == 0 && weights[1][0] == 0;
+                            formatChanged = false;
+                        }
                         int frames=info.size/frameBytes;
                         long skip=Math.max(0,(long)Math.ceil((startUs-info.presentationTimeUs)*rate/1e6));
                         long available=endUs==Long.MAX_VALUE?frames:(long)Math.ceil((endUs-info.presentationTimeUs)*rate/1e6);
                         int first=(int)Math.min(frames,skip),limit=(int)Math.min(frames,Math.max(0,available));
                         if(limit>first) {
-                            ByteBuffer buffer=decoder.getOutputBuffer(index).duplicate();buffer.position(info.offset+first*frameBytes);buffer.limit(info.offset+limit*frameBytes);
+                            ByteBuffer buffer=decoder.getOutputBuffer(index);
+                            if(buffer==null)throw new IOException("音频解码器未返回采样数据");
+                            buffer.limit(info.offset+limit*frameBytes);
+                            buffer.position(info.offset+first*frameBytes);
                             // Preserve an initial audio/video offset as silence.
                             if(written==0){long gap=Math.max(0,Math.round((info.presentationTimeUs+first*1e6/rate-startUs)/1e6*RATE));if(gap*4>MAX_PCM_BYTES)throw new IOException("音轨时间戳异常");writeSilence(out,gap*4,check);written+=gap*4;}
-                            boolean passthrough=encoding==2&&channels==2&&weights[0][0]==1&&weights[1][1]==1
-                                    &&weights[0][1]==0&&weights[1][0]==0;
-                            ByteBuffer pcm=passthrough?buffer.slice().order(ByteOrder.nativeOrder()):
-                                    PcmMath.stereo(buffer.slice(),encoding,channels,weights);
-                            if(sonic.isActive()){sonic.queueInput(pcm);written+=drainSonic(sonic,out,bytes,check);}else{written+=writeBuffer(pcm,out,bytes,check);}
+                            ByteBuffer pcm = buffer.order(ByteOrder.nativeOrder());
+                            if (!passthrough) {
+                                stereoBuffer = PcmMath.stereo(pcm, encoding, channels, weights, stereoBuffer);
+                                pcm = stereoBuffer;
+                            }
+                            if (sonic.isActive()) {
+                                sonic.queueInput(pcm);
+                                written += drainSonic(sonic, out, bytes, check);
+                            } else {
+                                written += writeBuffer(pcm, out, bytes, check);
+                            }
                             if(written>MAX_PCM_BYTES)throw new IOException("音频过长，请分段转换");
-                            if((written&1048575)<65536)ensureSpace(c,2*1024*1024);
+                            if(written>=nextSpaceCheck){
+                                ensureSpace(c,2*1024*1024);
+                                nextSpaceCheck=written+1024*1024;
+                            }
                         }
                     }
                     outputEos=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;
@@ -3352,12 +3512,14 @@ final class AudioPipeline {
             f.setInteger(MediaFormat.KEY_AAC_PROFILE,MediaCodecInfo.CodecProfileLevel.AACObjectLC);f.setInteger(MediaFormat.KEY_BIT_RATE,rate);f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,32768);
             codec.configure(f,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);codec.start();muxer=new MediaMuxer(output.toString(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             int track=-1;boolean inputEnd=false,outputEnd=false;long total=in.length()/4*4,sent=0,last=System.nanoTime();byte[] bytes=new byte[32768];MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+            String message="正在编码 AAC · 48 kHz · "+(rate/1000)+" kbps";
             while(!outputEnd){check.check();if(System.nanoTime()-last>15_000_000_000L)throw new IOException("AAC 编码器无响应");
-                if(!inputEnd){int index=codec.dequeueInputBuffer(1000);if(index>=0){ByteBuffer b=codec.getInputBuffer(index);b.clear();int n=(int)Math.min(Math.min(bytes.length,b.remaining()/4*4),total-sent);if(n>0){in.readFully(bytes,0,n);b.put(bytes,0,n);}codec.queueInputBuffer(index,0,n,(sent/4)*1000000/RATE,n==0?MediaCodec.BUFFER_FLAG_END_OF_STREAM:0);sent+=n;inputEnd=n==0;last=System.nanoTime();}}
-                int index=codec.dequeueOutputBuffer(info,1000);
+                boolean fed=false;
+                if(!inputEnd){int index=codec.dequeueInputBuffer(0);if(index>=0){ByteBuffer b=codec.getInputBuffer(index);b.clear();int n=(int)Math.min(Math.min(bytes.length,b.remaining()/4*4),total-sent);if(n>0){in.readFully(bytes,0,n);b.put(bytes,0,n);}codec.queueInputBuffer(index,0,n,(sent/4)*1000000/RATE,n==0?MediaCodec.BUFFER_FLAG_END_OF_STREAM:0);sent+=n;inputEnd=n==0;fed=true;last=System.nanoTime();}}
+                int index=codec.dequeueOutputBuffer(info,fed?0:2000);
                 if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){if(started)throw new IOException("AAC 格式重复改变");track=muxer.addTrack(codec.getOutputFormat());muxer.start();started=true;last=System.nanoTime();}
                 else if(index>=0){last=System.nanoTime();try{if(info.size>0&&(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0){if(!started)throw new IOException("AAC 封装器尚未就绪");ByteBuffer b=codec.getOutputBuffer(index);b.position(info.offset);b.limit(info.offset+info.size);muxer.writeSampleData(track,b,info);}outputEnd=(info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;}finally{codec.releaseOutputBuffer(index,false);}}
-                progress.update((int)(990*sent/Math.max(1,total)),"正在编码 AAC · 48 kHz · "+(rate/1000)+" kbps");
+                if(fed || outputEnd)progress.update((int)(990*sent/Math.max(1,total)),message);
             }
             if(!started)throw new IOException("AAC 编码器未输出数据");muxer.stop();started=false;
         }finally{if(codec!=null){try{codec.stop();}catch(Exception ignored){}codec.release();}if(muxer!=null){if(started)try{muxer.stop();}catch(Exception ignored){}muxer.release();}}
@@ -3375,10 +3537,22 @@ final class AudioPipeline {
             muxer.stop();started=false;
         }finally{v.release();a.release();if(muxer!=null){if(started)try{muxer.stop();}catch(Exception ignored){}muxer.release();}}
     }
+    static final int WAV_HEADER_BYTES = 44;
+    static byte[] wavHeader(long size) throws IOException {
+        if (size < 0 || size > 0xffffffffL - 36) throw new IOException("WAV 超过 4 GB 上限");
+        ByteBuffer b = ByteBuffer.allocate(WAV_HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes("US-ASCII")).putInt((int)(size + 36));
+        b.put("WAVEfmt ".getBytes("US-ASCII")).putInt(16).putShort((short)1).putShort((short)2);
+        b.putInt(RATE).putInt(RATE * FRAME_BYTES).putShort((short)FRAME_BYTES).putShort((short)16);
+        b.put("data".getBytes("US-ASCII")).putInt((int)size);
+        return b.array();
+    }
     static void writeWav(File pcm,File output,Check check)throws Exception {
-        long size=pcm.length();if(size>0xffffffffL-36)throw new IOException("WAV 超过 4 GB 上限");
-        try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)) {
-            ByteBuffer b=ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);b.put("RIFF".getBytes("US-ASCII")).putInt((int)(size+36)).put("WAVEfmt ".getBytes("US-ASCII")).putInt(16).putShort((short)1).putShort((short)2).putInt(RATE).putInt(RATE*4).putShort((short)4).putShort((short)16).put("data".getBytes("US-ASCII")).putInt((int)size);out.write(b.array());copyExact(pcm,out,size,check);
+        long size = pcm.length();
+        byte[] header = wavHeader(size);
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(output),65536)) {
+            out.write(header);
+            copyExact(pcm,out,size,check);
         }
     }
     private static long videoDuration(File video)throws IOException {MediaExtractor e=new MediaExtractor();try{e.setDataSource(video.toString());int t=find(e,"video/");if(t<0)throw new IOException("没有视频画面");return e.getTrackFormat(t).getLong(MediaFormat.KEY_DURATION);}finally{e.release();}}
@@ -5046,6 +5220,7 @@ final class ExtraImageFormats {
         }
         // Select one exact source pixel for each output cell. Never allocate a full-size source image.
         void put(int x,int y,int argb) {
+            if(width==sourceWidth && height==sourceHeight){pixels[y*width+x]=argb;return;}
             int ox=(int)((long)x*width/sourceWidth),oy=(int)((long)y*height/sourceHeight);
             if(x==(int)(((long)ox*sourceWidth+width-1)/width)&&y==(int)(((long)oy*sourceHeight+height-1)/height))pixels[oy*width+ox]=argb;
         }
@@ -5058,14 +5233,39 @@ final class ExtraImageFormats {
         if(type==7){Map<String,String> fields=new HashMap<>();String key;while(!(key=token(in)).equals("ENDHDR")){if(fields.size()>20)throw new IOException("PAM 头部无效");fields.put(key,token(in));}w=number(fields.get("WIDTH"));h=number(fields.get("HEIGHT"));max=number(fields.get("MAXVAL"));depth=number(fields.get("DEPTH"));String tuple=fields.get("TUPLTYPE");if(depth<1||depth>4||(tuple!=null&&!Arrays.asList("RGB","RGB_ALPHA","GRAYSCALE","GRAYSCALE_ALPHA","BLACKANDWHITE","BLACKANDWHITE_ALPHA").contains(tuple)))throw new IOException("不支持此 PAM 通道类型");}
         else{w=number(token(in));h=number(token(in));if(type!=1&&type!=4)max=number(token(in));depth=(type==3||type==6)?3:1;}
         if(max<1||max>65535)throw new IOException("PNM 位深无效");
-        Raster raster=new Raster(w,h,maxW,maxH,cap);boolean ascii=type<=3;int packed=0;
+        Raster raster=new Raster(w,h,maxW,maxH,cap);
+        if(type==4 || (type>=5 && max==255)){
+            readBinaryRows(in,raster,type==4?0:depth);
+            return raster;
+        }
+        boolean ascii=type<=3;
         for(int y=0;y<h;y++){check();for(int x=0;x<w;x++){
             int r,g,b,a=255;
-            if(type==4){if(x%8==0)packed=read(in);r=g=b=((packed>>(7-x%8))&1)==1?0:255;}
-            else if(type==1){int bit=number(token(in));if(bit>1)throw new IOException("PBM 像素无效");r=g=b=bit==1?0:255;}
+            if(type==1){int bit=number(token(in));if(bit>1)throw new IOException("PBM 像素无效");r=g=b=bit==1?0:255;}
             else{r=value(in,ascii,max);if(depth>=3){g=value(in,ascii,max);b=value(in,ascii,max);}else g=b=r;if(depth==2||depth==4)a=value(in,ascii,max);}
             raster.put(x,y,(a<<24)|(r<<16)|(g<<8)|b);
         }}return raster;
+    }
+    // depth=0 表示每行独立补齐的 PBM 位图。其他位深仍走带范围检查的通用解析。
+    private static void readBinaryRows(InputStream in, Raster raster, int depth) throws IOException {
+        int width = raster.sourceWidth;
+        byte[] row = new byte[depth == 0 ? (width + 7) / 8 : width * depth];
+        for (int y = 0; y < raster.sourceHeight; y++) {
+            fully(in, row);
+            for (int x = 0, p = 0; x < width; x++, p += depth) {
+                int color;
+                if (depth == 0) {
+                    color = (row[x >> 3] & (128 >> (x & 7))) == 0 ? 0xffffffff : 0xff000000;
+                } else if (depth <= 2) {
+                    int alpha = depth == 2 ? row[p + 1] << 24 : 0xff000000;
+                    color = alpha | (row[p] & 255) * 0x010101;
+                } else {
+                    int alpha = depth == 4 ? row[p + 3] << 24 : 0xff000000;
+                    color = alpha | ((row[p] & 255) << 16) | ((row[p + 1] & 255) << 8) | (row[p + 2] & 255);
+                }
+                raster.put(x, y, color);
+            }
+        }
     }
     private static int value(InputStream in,boolean ascii,int max)throws IOException{int value=ascii?number(token((PushbackInputStream)in)):max>255?(read(in)<<8)|read(in):read(in);if(value<0||value>max)throw new IOException("PNM 像素超出范围");return (int)((value*255L+max/2)/max);}
     private static int number(String s)throws IOException{try{int n=Integer.parseInt(s);if(n<0)throw new NumberFormatException();return n;}catch(Exception e){throw new IOException("图片头部数值无效");}}
@@ -5083,11 +5283,44 @@ final class ExtraImageFormats {
         boolean gray=type==3||type==11,rle=type>=10;
         if(gray?bits!=8&&bits!=16:bits!=16&&bits!=24&&bits!=32)throw new IOException("TGA 位深不支持");
         for(int i=0;i<id;i++)read(in);Raster raster=new Raster(w,h,maxW,maxH,cap);int count=w*h,done=0;
-        while(done<count){check();int packet=rle?read(in):0,run=rle?(packet&127)+1:1;if(run>count-done)throw new IOException("TGA RLE 长度越界");boolean repeated=rle&&(packet&128)!=0;int color=0;
-            for(int n=0;n<run;n++){if(n==0||!repeated){int b=read(in),g,r,a=255;if(gray){g=r=b;if(bits==16)a=read(in);}else if(bits==16){int v=b|(read(in)<<8);b=(v&31)*255/31;g=((v>>5)&31)*255/31;r=((v>>10)&31)*255/31;if((descriptor&15)>0)a=(v&0x8000)==0?0:255;}else{g=read(in);r=read(in);if(bits==32){int alpha=read(in);if((descriptor&15)>0)a=alpha;}}color=(a<<24)|(r<<16)|(g<<8)|b;}
-                int x=done%w,y=done/w;if((descriptor&16)!=0)x=w-1-x;if((descriptor&32)==0)y=h-1-y;raster.put(x,y,color);done++;
+        int stride = bits / 8;
+        int batch = rle ? 128 : Math.min(count, 4096);
+        byte[] data = new byte[batch * stride];
+        boolean hasAlpha = (descriptor & 15) != 0;
+        boolean fromRight = (descriptor & 16) != 0, fromBottom = (descriptor & 32) == 0;
+        int x = 0, y = 0;
+        while (done < count) {
+            int packet = rle ? read(in) : 0;
+            int run = rle ? (packet & 127) + 1 : Math.min(batch, count - done);
+            if (run > count - done) throw new IOException("TGA RLE 长度越界");
+            boolean repeated = (packet & 128) != 0;
+            fully(in, data, repeated ? stride : run * stride);
+            int color = 0;
+            for (int n = 0; n < run; n++) {
+                if (n == 0 || !repeated) {
+                    int p = n * stride, blue = data[p] & 255, green, red, alpha = 255;
+                    if (gray) {
+                        red = green = blue;
+                        if (bits == 16) alpha = data[p + 1] & 255;
+                    } else if (bits == 16) {
+                        int v = u16(data, p);
+                        blue = (v & 31) * 255 / 31;
+                        green = ((v >> 5) & 31) * 255 / 31;
+                        red = ((v >> 10) & 31) * 255 / 31;
+                        if (hasAlpha && (v & 0x8000) == 0) alpha = 0;
+                    } else {
+                        green = data[p + 1] & 255;
+                        red = data[p + 2] & 255;
+                        if (bits == 32 && hasAlpha) alpha = data[p + 3] & 255;
+                    }
+                    color = (alpha << 24) | (red << 16) | (green << 8) | blue;
+                }
+                raster.put(fromRight ? w - 1 - x : x, fromBottom ? h - 1 - y : y, color);
+                if (++x == w) { x = 0; y++; }
             }
-        }return raster;
+            done += run;
+        }
+        return raster;
     }
     static Raster tiff(RandomAccessFile in,int maxW,int maxH,long cap)throws IOException {
         int a=in.readUnsignedByte(),b=in.readUnsignedByte();boolean le=a=='I'&&b=='I';if(!le&&!(a=='M'&&b=='M'))throw new IOException("TIFF 字节序无效");
@@ -5166,7 +5399,18 @@ final class ExtraImageFormats {
     private static int shortAt(RandomAccessFile i,boolean le)throws IOException{int a=i.readUnsignedByte(),b=i.readUnsignedByte();return le?a|(b<<8):(a<<8)|b;}
     private static long intAt(RandomAccessFile i,boolean le)throws IOException{long a=shortAt(i,le),b=shortAt(i,le);return le?a|(b<<16):(a<<16)|b;}
     private static int read(InputStream in)throws IOException{int b=in.read();if(b<0)throw new EOFException("图片数据不完整");return b;}
-    private static void fully(InputStream in,byte[] bytes)throws IOException{int p=0;while(p<bytes.length){check();int n=in.read(bytes,p,bytes.length-p);if(n<0)throw new EOFException("图片数据不完整");p+=n;}}
+    private static void fully(InputStream in, byte[] bytes) throws IOException {
+        fully(in, bytes, bytes.length);
+    }
+    private static void fully(InputStream in, byte[] bytes, int length) throws IOException {
+        for (int p = 0; p < length; ) {
+            check();
+            int n = in.read(bytes, p, length - p);
+            if (n < 0) throw new EOFException("图片数据不完整");
+            if (n == 0) bytes[p++] = (byte)read(in);
+            else p += n;
+        }
+    }
     private static void check()throws InterruptedIOException{if(Thread.currentThread().isInterrupted())throw new InterruptedIOException("已取消图片转换");}
 }
 ''',
@@ -20017,10 +20261,16 @@ final class PcmMath {
     }
     static short clip(double v) { return (short)Math.max(-32768,Math.min(32767,Math.round(v))); }
     static ByteBuffer stereo(ByteBuffer input,int encoding,int channels,float[][] weights) throws IOException {
+        return stereo(input,encoding,channels,weights,null);
+    }
+    static ByteBuffer stereo(ByteBuffer input,int encoding,int channels,float[][] weights,ByteBuffer out) throws IOException {
         input.order(ByteOrder.LITTLE_ENDIAN);
         int frameBytes=sampleBytes(encoding)*channels;
         if (channels<1||channels>32||input.remaining()%frameBytes!=0) throw new IOException("音频 PCM 帧不完整或声道数无效");
-        ByteBuffer out=ByteBuffer.allocateDirect(input.remaining()/frameBytes*4).order(ByteOrder.nativeOrder());
+        int size = input.remaining() / frameBytes * 4;
+        if (out == null || out.capacity() < size) out = ByteBuffer.allocateDirect(size);
+        out.clear();
+        out.order(ByteOrder.nativeOrder());
         while(input.hasRemaining()) {
             double l=0,r=0;
             for(int ch=0;ch<channels;ch++){float v=sample(input,encoding);l+=v*weights[0][ch];r+=v*weights[1][ch];}
@@ -20917,10 +21167,14 @@ public class GifPipelineTest {
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** Streaming PCM-to-MP3 adapter backed by standalone native libmp3lame.so. */
 final class PureJavaMp3Encoder implements AutoCloseable {
-    private static final int MAX_FRAMES_PER_ENCODE = 8_192;
+    private static final int MAX_FRAMES_PER_ENCODE = 4096;
     private static final int QUALITY_HIGH = 2;
     static final int PCM_16_BIT = 2;
     static final int PCM_8_BIT = 3;
@@ -20937,9 +21191,12 @@ final class PureJavaMp3Encoder implements AutoCloseable {
     private final float[] leftWeights;
     private final float[] rightWeights;
     private final byte[] mp3Buffer = new byte[LameNative.MAX_MP3_BUFFER];
-    private byte[] pcmBuffer = new byte[64 * 1024];
-    private float[] left = new float[0];
-    private float[] right = new float[0];
+    // 双缓冲只允许一块在编码，下一块填满后等待，长音频也不会积压。
+    private final ExecutorService worker;
+    private CompletableFuture<Void> encoding;
+    private byte[] pcmBuffer, spare;
+    private final float[] left, right;
+    private final boolean stereo16;
     private int pendingBytes;
     private boolean finished;
     private boolean closed;
@@ -20970,6 +21227,16 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         this.leftWeights = downmix[0];
         this.rightWeights = downmix[1];
 
+        stereo16 = pcmEncoding == PCM_16_BIT && inputChannels == 2
+                && leftWeights[0] == 1 && leftWeights[1] == 0
+                && rightWeights[0] == 0 && rightWeights[1] == 1;
+        int frames = Math.min(MAX_FRAMES_PER_ENCODE, 32768 / frameBytes);
+        pcmBuffer = new byte[frames * frameBytes];
+        left = new float[frames];
+        right = new float[frames];
+        worker = Runtime.getRuntime().availableProcessors() > 1
+                ? Executors.newSingleThreadExecutor(r -> new Thread(r, "MP3-encode")) : null;
+        spare = worker == null ? null : new byte[pcmBuffer.length];
         LameNative.ensureLoaded();
         int outputChannels = this.inputChannels == 1 ? 1 : 2;
         int bitrateKbps = outputChannels == 1 ? 128 : 192;
@@ -20986,29 +21253,50 @@ final class PureJavaMp3Encoder implements AutoCloseable {
     void writePcm(ByteBuffer source) throws IOException {
         ensureOpen();
         if (source == null || !source.hasRemaining()) return;
-        int incoming = source.remaining();
-        ensurePcmCapacity(pendingBytes + incoming);
-        source.get(pcmBuffer, pendingBytes, incoming);
-        int available = pendingBytes + incoming;
-        int usable = available - available % frameBytes;
-        int encodedBytes = 0;
-        while (encodedBytes < usable) {
-            int chunkBytes = Math.min(
-                    usable - encodedBytes,
-                    MAX_FRAMES_PER_ENCODE * frameBytes);
-            encodePcmBytes(encodedBytes, chunkBytes);
-            encodedBytes += chunkBytes;
+        while (source.hasRemaining()) {
+            int count = Math.min(source.remaining(), pcmBuffer.length - pendingBytes);
+            source.get(pcmBuffer, pendingBytes, count);
+            pendingBytes += count;
+            if (pendingBytes != pcmBuffer.length) continue;
+            if (worker == null) {
+                encodePcmBytes(pcmBuffer, pendingBytes);
+            } else {
+                awaitEncoding();
+                byte[] block = pcmBuffer;
+                pcmBuffer = spare;
+                spare = block;
+                encoding = CompletableFuture.runAsync(() -> {
+                    try {
+                        encodePcmBytes(block, block.length);
+                    } catch (IOException e) {
+                        throw new CompletionException(e);
+                    }
+                }, worker);
+            }
+            pendingBytes = 0;
         }
-        pendingBytes = available - usable;
-        if (pendingBytes > 0) {
-            System.arraycopy(pcmBuffer, usable, pcmBuffer, 0, pendingBytes);
+    }
+
+    private void awaitEncoding() throws IOException {
+        if (encoding == null) return;
+        try {
+            encoding.join();
+        } catch (CompletionException error) {
+            Throwable cause = error.getCause();
+            if (cause instanceof IOException) throw (IOException) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw new IOException("MP3 编码失败", cause);
+        } finally {
+            encoding = null;
         }
     }
 
     void finish() throws IOException {
         if (finished) return;
         ensureOpen();
-        // A partial interleaved frame cannot represent every channel and is intentionally ignored.
+        awaitEncoding();
+        int complete = pendingBytes - pendingBytes % frameBytes;
+        if (complete > 0) encodePcmBytes(pcmBuffer, complete);
         pendingBytes = 0;
         int encoded = LameNative.flush(lameHandle, mp3Buffer, mp3Buffer.length);
         if (encoded < 0) throw new IOException("MP3 编码收尾失败：" + encoded);
@@ -21020,28 +21308,30 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         finished = true;
     }
 
-    private void encodePcmBytes(int inputOffset, int byteCount) throws IOException {
+    private void encodePcmBytes(byte[] pcm, int byteCount) throws IOException {
         int frames = byteCount / frameBytes;
-        ensureSampleCapacity(frames);
-        int offset = inputOffset;
-        for (int frame = 0; frame < frames; frame++) {
-            if (inputChannels == 1) {
-                float value = readSample(offset);
-                left[frame] = value;
-                right[frame] = value;
-                offset += bytesPerSample;
-                continue;
+        int offset = 0;
+        if (stereo16) {
+            for (int frame = 0; frame < frames; frame++, offset += 4) {
+                left[frame] = sample16(pcm, offset);
+                right[frame] = sample16(pcm, offset + 2);
             }
-            double leftSum = 0.0;
-            double rightSum = 0.0;
-            for (int channel = 0; channel < inputChannels; channel++) {
-                float value = readSample(offset);
-                offset += bytesPerSample;
-                leftSum += value * leftWeights[channel];
-                rightSum += value * rightWeights[channel];
+        } else if (inputChannels == 1) {
+            for (int frame = 0; frame < frames; frame++, offset += bytesPerSample) {
+                left[frame] = right[frame] = readSample(pcm, offset);
             }
-            left[frame] = (float) leftSum;
-            right[frame] = (float) rightSum;
+        } else {
+            for (int frame = 0; frame < frames; frame++) {
+                double leftSum = 0, rightSum = 0;
+                for (int channel = 0; channel < inputChannels; channel++) {
+                    float value = readSample(pcm, offset);
+                    offset += bytesPerSample;
+                    leftSum += value * leftWeights[channel];
+                    rightSum += value * rightWeights[channel];
+                }
+                left[frame] = (float) leftSum;
+                right[frame] = (float) rightSum;
+            }
         }
 
         int encoded = LameNative.encodeFloat(
@@ -21053,53 +21343,36 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         }
     }
 
-    private float readSample(int offset) {
+    private static float sample16(byte[] data, int offset) {
+        return ((data[offset] & 255) | (data[offset + 1] << 8)) * (1f / 32768f);
+    }
+
+    private float readSample(byte[] data, int offset) {
         switch (pcmEncoding) {
             case PCM_8_BIT:
-                return ((pcmBuffer[offset] & 0xFF) - 128) * (1f / 128f);
+                return ((data[offset] & 0xFF) - 128) * (1f / 128f);
             case PCM_FLOAT:
-                float sample = Float.intBitsToFloat(readLittleEndianInt(offset));
+                float sample = Float.intBitsToFloat(readLittleEndianInt(data, offset));
                 if (!Float.isFinite(sample)) return 0f;
                 return Math.max(-1f, Math.min(1f, sample));
             case PCM_24_BIT_PACKED: {
-                int value = (pcmBuffer[offset] & 0xFF)
-                        | ((pcmBuffer[offset + 1] & 0xFF) << 8)
-                        | ((pcmBuffer[offset + 2] & 0xFF) << 16);
+                int value = (data[offset] & 0xFF)
+                        | ((data[offset + 1] & 0xFF) << 8)
+                        | ((data[offset + 2] & 0xFF) << 16);
                 if ((value & 0x00800000) != 0) value |= 0xFF000000;
                 return value * (1f / 8_388_608f);
             }
             case PCM_32_BIT:
-                return readLittleEndianInt(offset) * (1f / 2_147_483_648f);
+                return readLittleEndianInt(data, offset) * (1f / 2_147_483_648f);
             case PCM_16_BIT:
             default:
-                int value = (pcmBuffer[offset] & 0xFF)
-                        | (pcmBuffer[offset + 1] << 8);
-                return ((short) value) * (1f / 32_768f);
+                return sample16(data, offset);
         }
     }
 
-    private int readLittleEndianInt(int offset) {
-        return (pcmBuffer[offset] & 0xFF)
-                | ((pcmBuffer[offset + 1] & 0xFF) << 8)
-                | ((pcmBuffer[offset + 2] & 0xFF) << 16)
-                | ((pcmBuffer[offset + 3] & 0xFF) << 24);
-    }
-
-    private void ensurePcmCapacity(int required) {
-        if (pcmBuffer.length >= required) return;
-        int capacity = pcmBuffer.length;
-        while (capacity < required) capacity = Math.max(capacity + 1, capacity * 2);
-        byte[] replacement = new byte[capacity];
-        if (pendingBytes > 0) {
-            System.arraycopy(pcmBuffer, 0, replacement, 0, pendingBytes);
-        }
-        pcmBuffer = replacement;
-    }
-
-    private void ensureSampleCapacity(int frames) {
-        if (left.length >= frames) return;
-        left = new float[frames];
-        right = new float[frames];
+    private static int readLittleEndianInt(byte[] data, int offset) {
+        return (data[offset] & 255) | ((data[offset + 1] & 255) << 8)
+                | ((data[offset + 2] & 255) << 16) | (data[offset + 3] << 24);
     }
 
     private static int bytesPerSample(int encoding) throws IOException {
@@ -21184,13 +21457,16 @@ final class PureJavaMp3Encoder implements AutoCloseable {
         if (finished) throw new IllegalStateException("MP3 编码已经结束");
     }
 
-    @Override public void close() {
+    @Override public void close() throws IOException {
         if (closed) return;
         closed = true;
-        if (lameHandle != 0) {
-            long h = lameHandle;
+        if (worker != null) worker.shutdown();
+        try {
+            // 取消和异常退出时，也必须等当前编码结束再释放原生句柄。
+            awaitEncoding();
+        } finally {
+            if (lameHandle != 0) LameNative.close(lameHandle);
             lameHandle = 0;
-            LameNative.close(h);
         }
     }
 }
