@@ -62,6 +62,7 @@ final class VoiceRecorder {
     private volatile long totalBytes;
     private volatile long startedAtMs;
 
+    @SuppressWarnings("MissingPermission")
     void start(Context context) throws IOException {
         File dir = new File(context.getFilesDir(), "voice_recordings");
         if (!dir.isDirectory() && !dir.mkdirs()) {
@@ -8214,8 +8215,6 @@ public class MainActivity extends Activity {
         startActivityForResult(intent, REQUEST_PICK);
     }
 
-    @Override
-    @SuppressWarnings("deprecation")
     private static final int REQ_RECORD_AUDIO = 4102;
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -8224,6 +8223,8 @@ public class MainActivity extends Activity {
             toast(granted ? "已获取麦克风权限，点击或长按“录音”即可开始" : "需要麦克风权限才能录入语音");
         }
     }
+    @Override
+    @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if(requestCode==REQUEST_ID_CARD_PICK){
@@ -11242,7 +11243,8 @@ public class MainActivity extends Activity {
                         }
                     }
                     if(musicExpanded){paint.setColor(voice?(selected||floating?0xFF2E0F16:0xFFFFECEF):(selected||floating?0xFF122C28:0xFFE1F5EF));paint.setTextSize(dp(11));
-                        c.drawText(voice?"录音 · "+clip.label:clip.label,Math.max(dp(10),left)+dp(5),bottom-dp(2),paint);}
+                        String clipText=voice?"录音 · "+(clip.label.startsWith("原声 · ")?clip.label.substring(5):clip.label):clip.label;
+                        c.drawText(clipText,Math.max(dp(10),left)+dp(5),bottom-dp(2),paint);}
                     c.restore();
                     if(selected||floating){paint.setColor(floating?0xFFFFFFFF:0xFFBAB5FF);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));
                         c.drawRoundRect(bounds,dp(4),dp(4),paint);paint.setStyle(Paint.Style.FILL);
