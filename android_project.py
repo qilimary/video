@@ -28,6 +28,167 @@ final class ExposureRecord {
     }
 }
 ''',
+    'app/src/main/java/com/qi/formatconverter/VoiceRecorder.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
+import android.os.SystemClock;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+
+/** Low-latency PCM WAV voiceover recorder for the timeline editor. */
+final class VoiceRecorder {
+    static final class Result {
+        final File file;
+        final long durationUs;
+        Result(File file, long durationUs) {
+            this.file = file;
+            this.durationUs = durationUs;
+        }
+    }
+
+    private AudioRecord record;
+    private RandomAccessFile out;
+    private Thread worker;
+    private File file;
+    private int sampleRate = 48000;
+    private volatile boolean running;
+    private volatile long totalBytes;
+    private volatile long startedAtMs;
+
+    void start(Context context) throws IOException {
+        File dir = new File(context.getFilesDir(), "voice_recordings");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            throw new IOException("无法创建录音目录");
+        }
+        int[] rates = {48000, 44100, 16000};
+        AudioRecord chosen = null;
+        int chosenBuf = 0;
+        int chosenRate = 48000;
+        for (int rate : rates) {
+            int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            if (minBuf <= 0) continue;
+            int bufSize = Math.max(minBuf * 2, rate / 5 * 2);
+            AudioRecord ar = new AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+            );
+            if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
+                chosen = ar;
+                chosenBuf = bufSize;
+                chosenRate = rate;
+                break;
+            }
+            ar.release();
+        }
+        if (chosen == null) {
+            throw new IOException("无法初始化麦克风录音");
+        }
+        file = new File(dir, "voice_" + System.currentTimeMillis() + ".wav");
+        out = new RandomAccessFile(file, "rw");
+        out.setLength(0);
+        out.write(wavHeader(0, chosenRate, 1));
+        record = chosen;
+        sampleRate = chosenRate;
+        totalBytes = 0;
+        running = true;
+        startedAtMs = SystemClock.uptimeMillis();
+        record.startRecording();
+        final int readSize = Math.min(chosenBuf, 4096);
+        worker = new Thread(() -> {
+            byte[] buf = new byte[readSize];
+            while (running) {
+                int n = record.read(buf, 0, buf.length);
+                if (n > 0) {
+                    try {
+                        out.write(buf, 0, n);
+                        totalBytes += n;
+                    } catch (IOException ignored) {
+                        running = false;
+                        break;
+                    }
+                }
+            }
+        }, "VoiceRecorder");
+        worker.start();
+    }
+
+    long elapsedMs() {
+        return running ? Math.max(0, SystemClock.uptimeMillis() - startedAtMs) : 0;
+    }
+
+    Result stop(boolean keep) {
+        running = false;
+        AudioRecord ar = record;
+        record = null;
+        if (ar != null) {
+            try { ar.stop(); } catch (RuntimeException ignored) {}
+        }
+        Thread t = worker;
+        worker = null;
+        if (t != null) {
+            try { t.join(2000); } catch (InterruptedException ignored) {}
+        }
+        if (ar != null) {
+            try { ar.release(); } catch (RuntimeException ignored) {}
+        }
+        long bytes = totalBytes;
+        long durationUs = Math.round(bytes * 1_000_000.0 / (sampleRate * 2.0));
+        boolean valid = keep && durationUs >= 150_000L && file != null;
+        RandomAccessFile raf = out;
+        out = null;
+        if (raf != null) {
+            try {
+                if (valid) {
+                    raf.seek(0);
+                    raf.write(wavHeader(bytes, sampleRate, 1));
+                    raf.getFD().sync();
+                }
+            } catch (IOException ignored) {
+                valid = false;
+            } finally {
+                try { raf.close(); } catch (IOException ignored) {}
+            }
+        }
+        File target = file;
+        file = null;
+        if (!valid) {
+            if (target != null) target.delete();
+            return null;
+        }
+        return new Result(target, durationUs);
+    }
+
+    static byte[] wavHeader(long dataSize, int sampleRate, int channels) {
+        int byteRate = sampleRate * channels * 2;
+        int blockAlign = channels * 2;
+        ByteBuffer h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
+        h.put((byte) 'R').put((byte) 'I').put((byte) 'F').put((byte) 'F');
+        h.putInt((int) Math.min(0xffffffffL, dataSize + 36));
+        h.put((byte) 'W').put((byte) 'A').put((byte) 'V').put((byte) 'E');
+        h.put((byte) 'f').put((byte) 'm').put((byte) 't').put((byte) ' ');
+        h.putInt(16);
+        h.putShort((short) 1);
+        h.putShort((short) channels);
+        h.putInt(sampleRate);
+        h.putInt(byteRate);
+        h.putShort((short) blockAlign);
+        h.putShort((short) 16);
+        h.put((byte) 'd').put((byte) 'a').put((byte) 't').put((byte) 'a');
+        h.putInt((int) Math.min(0xffffffffL, dataSize));
+        return h.array();
+    }
+}
+''',
     'app/src/test/java/com/qi/formatconverter/AudioAndRasterTest.java': r'''package com.qi.formatconverter;
 
 import java.io.*;
@@ -2153,6 +2314,7 @@ public class DeviceIntegrationTest {
 ''',
     'app/src/main/AndroidManifest.xml': r'''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <queries>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.media.action.IMAGE_CAPTURE" /></intent>
@@ -6417,7 +6579,10 @@ final class IndexedFrameStore implements AutoCloseable {
 ''',
     'app/src/main/java/com/qi/formatconverter/MainActivity.java': r'''package com.qi.formatconverter;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.pm.PackageManager;
+import android.os.SystemClock;
 import com.qi.formatconverter.EditorIcon.Kind;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -8051,6 +8216,14 @@ public class MainActivity extends Activity {
 
     @Override
     @SuppressWarnings("deprecation")
+    private static final int REQ_RECORD_AUDIO = 4102;
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_RECORD_AUDIO) {
+            boolean granted = grantResults != null && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            toast(granted ? "已获取麦克风权限，点击或长按“录音”即可开始" : "需要麦克风权限才能录入语音");
+        }
+    }
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if(requestCode==REQUEST_ID_CARD_PICK){
@@ -10325,7 +10498,7 @@ public class MainActivity extends Activity {
             Button[] ordered={option("分割",Kind.SPLIT,this::split),back,forward,remove,
                     panels[0],option("复制",Kind.COPY,this::copy),panels[1],panels[2],panels[3],maskButton,
                     option("字幕",Kind.CAPTIONS,this::captionOptions),option("重叠",Kind.OVERLAY,this::insetMenu),
-                    option("音视频分离",Kind.DETACH,this::detachAudio),option("声音",Kind.SOUND,()->{pause();showAudioSettings();}),flip,
+                    option("音视频分离",Kind.DETACH,this::detachAudio),option("声音",Kind.SOUND,()->{pause();showAudioSettings();}),voiceButton(),flip,
                     option("上一帧",Kind.PREV,()->step(-1)),option("下一帧",Kind.NEXT,()->step(1)),
                     option("重置",Kind.RESET,this::reset)};
             android.widget.HorizontalScrollView rail=editorRail(tools,ordered);
@@ -10731,6 +10904,7 @@ public class MainActivity extends Activity {
         }
         void close(){
             closed=true;
+            cancelVoiceRecording();
             if(transitionDialog!=null)transitionDialog.dismiss();
             timeline.cancelGesture();musicRail.removeCallbacks(musicRail.hold);musicRail.removeCallbacks(musicRail.pan);frames.close();insetLayer.close();
             waveGeneration++;if(waveJob!=null)waveJob.cancel(true);waveExecutor.shutdownNow();waveCache.evictAll();waveform=null;
@@ -10780,6 +10954,142 @@ public class MainActivity extends Activity {
                 if(musicSelected()){AudioPipeline.MusicClip chosen=next.get(musicSelected);long pos=editCursor();seekMusic(Math.max(chosen.at,Math.min(chosen.end()-1,pos)));}
                 else {musicTailCursor=-1;showPosition(cursor());}
             }
+        }
+        Button recordButton;
+        VoiceRecorder voiceRecorder;
+        boolean voiceTapMode;
+        boolean voiceStopOnUp;
+        long voiceDownAt;
+        long voiceStartUs;
+        final Runnable voiceHoldLock = () -> {
+            if (recordButton != null && voiceRecorder != null && !voiceTapMode) {
+                android.view.ViewParent parent = recordButton.getParent();
+                if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
+            }
+        };
+        final Runnable voiceTicker = new Runnable() {
+            @Override public void run() {
+                if (closed || voiceRecorder == null) return;
+                updateVoiceButtonUi();
+                handler.postDelayed(this, 100);
+            }
+        };
+        Button voiceButton() {
+            recordButton = option("录音", Kind.MIC, null);
+            recordButton.setOnClickListener(null);
+            recordButton.setOnTouchListener((v, ev) -> {
+                if (loading || closed) return true;
+                int action = ev.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                        return true;
+                    }
+                    if (voiceRecorder != null) {
+                        voiceStopOnUp = true;
+                        return true;
+                    }
+                    voiceStopOnUp = false;
+                    voiceTapMode = false;
+                    voiceDownAt = SystemClock.uptimeMillis();
+                    startVoiceRecording();
+                    handler.removeCallbacks(voiceHoldLock);
+                    handler.postDelayed(voiceHoldLock, 220);
+                    return true;
+                } else if (action == MotionEvent.ACTION_UP) {
+                    handler.removeCallbacks(voiceHoldLock);
+                    android.view.ViewParent parent = v.getParent();
+                    if (parent != null) parent.requestDisallowInterceptTouchEvent(false);
+                    if (voiceRecorder == null) return true;
+                    if (voiceStopOnUp) {
+                        voiceStopOnUp = false;
+                        stopVoiceRecording(true);
+                        return true;
+                    }
+                    long heldMs = SystemClock.uptimeMillis() - voiceDownAt;
+                    if (heldMs < 350) {
+                        voiceTapMode = true;
+                        updateVoiceButtonUi();
+                        historyNotice("录音中，再次点击“录音”停止");
+                    } else {
+                        stopVoiceRecording(true);
+                    }
+                    return true;
+                } else if (action == MotionEvent.ACTION_CANCEL) {
+                    handler.removeCallbacks(voiceHoldLock);
+                    if (voiceRecorder != null && !voiceTapMode && !voiceStopOnUp) {
+                        if (SystemClock.uptimeMillis() - voiceDownAt < 240) {
+                            cancelVoiceRecording();
+                        } else {
+                            stopVoiceRecording(true);
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            });
+            return recordButton;
+        }
+        void startVoiceRecording() {
+            try {
+                pause();
+                voiceStartUs = Math.max(0, editCursor());
+                VoiceRecorder rec = new VoiceRecorder();
+                rec.start(MainActivity.this);
+                voiceRecorder = rec;
+                updateVoiceButtonUi();
+                handler.removeCallbacks(voiceTicker);
+                handler.postDelayed(voiceTicker, 100);
+            } catch (Exception e) {
+                cancelVoiceRecording();
+                toast(safeMessage(e));
+            }
+        }
+        void updateVoiceButtonUi() {
+            if (recordButton == null) return;
+            if (voiceRecorder == null) {
+                recordButton.setText("录音");
+                recordButton.setBackground(touch(Color.TRANSPARENT, 12));
+                icon(recordButton, Kind.MIC, false);
+                return;
+            }
+            long sec = voiceRecorder.elapsedMs() / 1000;
+            String mmss = String.format(java.util.Locale.US, "%02d:%02d", sec / 60, sec % 60);
+            recordButton.setText(mmss);
+            recordButton.setBackground(touch(0x55FF4D63, 12));
+            recordButton.setCompoundDrawables(null, new EditorIcon(Kind.REC_STOP, 0xFFFF6B7D, dp(22)), null, null);
+            recordButton.setTextColor(0xFFFF9AA6);
+        }
+        void stopVoiceRecording(boolean commit) {
+            handler.removeCallbacks(voiceTicker);
+            handler.removeCallbacks(voiceHoldLock);
+            VoiceRecorder rec = voiceRecorder;
+            voiceRecorder = null;
+            voiceTapMode = false;
+            voiceStopOnUp = false;
+            updateVoiceButtonUi();
+            if (rec == null) return;
+            VoiceRecorder.Result res = rec.stop(commit);
+            if (!commit) return;
+            if (res == null) {
+                toast("录音时间太短，已取消");
+                return;
+            }
+            pause();
+            checkpoint("录音配音");
+            AudioPipeline.MusicClip audio = new AudioPipeline.MusicClip(
+                    voiceStartUs, 0, res.durationUs, 1.0, 1.0, 1.0f,
+                    Uri.fromFile(res.file), res.durationUs
+            );
+            ArrayList<AudioPipeline.MusicClip> next = new ArrayList<>(musicClips);
+            next.add(audio);
+            next.sort(java.util.Comparator.comparingLong(c -> c.at));
+            musicExpanded = true;
+            updateMusic(next, next.indexOf(audio));
+            historyNotice(String.format(java.util.Locale.US, "已录入语音 %.1fs", res.durationUs / 1e6));
+        }
+        void cancelVoiceRecording() {
+            if (voiceRecorder != null) stopVoiceRecording(false);
         }
         boolean detaching;
         void detachAudio(){
@@ -10903,10 +11213,16 @@ public class MainActivity extends Activity {
             @Override protected void onDetachedFromWindow(){removeCallbacks(hold);removeCallbacks(pan);super.onDetachedFromWindow();}
             final RectF bounds=new RectF();
             MusicRail(){super(MainActivity.this);setClickable(true);setContentDescription("背景音频轨道，点击展开，双指缩放，拖动片段");}
+            private boolean isVoiceClip(AudioPipeline.MusicClip clip){
+                if(clip==null||clip.source==null)return false;
+                String path=clip.source.getPath();
+                return path!=null&&path.contains("/voice_recordings/");
+            }
             private void drawMusicClip(Canvas c,AudioPipeline.MusicClip clip,float left,float right,float top,float bottom,boolean selected,boolean floating,boolean ghost){
                 if(right<=left||bottom<=top)return;
+                boolean voice=isVoiceClip(clip);
                 bounds.set(left,top,right,bottom);
-                paint.setColor(ghost?0xFF24574F:selected||floating?0xFF84DCC0:0xFF397F72);
+                paint.setColor(voice?(ghost?0xFF5E2B37:selected||floating?0xFFF29AAA:0xFF9B4659):(ghost?0xFF24574F:selected||floating?0xFF84DCC0:0xFF397F72));
                 c.drawRoundRect(bounds,dp(4),dp(4),paint);
                 if(!ghost){
                     c.save();c.clipRect(left+dp(2),top+dp(1),right-dp(2),bottom-dp(1));
@@ -10915,7 +11231,7 @@ public class MainActivity extends Activity {
                     if(waveform!=null){
                         float waveTop=top+dp(1),waveBottom=musicExpanded?bottom-dp(12):bottom-dp(1),mid=(waveTop+waveBottom)*.5f;
                         float half=Math.max(0,(waveBottom-waveTop)*.5f),step=Math.max(2,dp(2));
-                        paint.setColor(selected||floating?0xFF235F55:0xFF9EE7D2);paint.setStrokeWidth(Math.max(1,dp(1)));
+                        paint.setColor(voice?(selected||floating?0xFF6B2535:0xFFFFC2CD):(selected||floating?0xFF235F55:0xFF9EE7D2));paint.setStrokeWidth(Math.max(1,dp(1)));
                         float a=Math.max(dp(10),left+dp(3)),b=Math.min(getWidth()-dp(10),right-dp(2));
                         long length=clip.to-clip.from;double inv=1.0/(right-left);
                         for(float px=a;px<b;px+=step){
@@ -10925,8 +11241,8 @@ public class MainActivity extends Activity {
                             float height=Math.max(.5f,half*Math.min(1f,(float)Math.sqrt(peak)*1.15f));c.drawLine(px,mid-height,px,mid+height,paint);
                         }
                     }
-                    if(musicExpanded){paint.setColor(selected||floating?0xFF122C28:0xFFE1F5EF);paint.setTextSize(dp(11));
-                        c.drawText(clip.label,Math.max(dp(10),left)+dp(5),bottom-dp(2),paint);}
+                    if(musicExpanded){paint.setColor(voice?(selected||floating?0xFF2E0F16:0xFFFFECEF):(selected||floating?0xFF122C28:0xFFE1F5EF));paint.setTextSize(dp(11));
+                        c.drawText(voice?"录音 · "+clip.label:clip.label,Math.max(dp(10),left)+dp(5),bottom-dp(2),paint);}
                     c.restore();
                     if(selected||floating){paint.setColor(floating?0xFFFFFFFF:0xFFBAB5FF);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));
                         c.drawRoundRect(bounds,dp(4),dp(4),paint);paint.setStyle(Paint.Style.FILL);
@@ -28382,7 +28698,7 @@ import android.graphics.drawable.Drawable;
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
     enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, LETTER, OVERLAY,
-                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, LIQUIFY, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
+                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, LIQUIFY, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, MIC, REC_STOP, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
     private final int extent;
@@ -28498,6 +28814,13 @@ final class EditorIcon extends Drawable {
                 p.moveTo(side+dir*4,12);p.lineTo(side+dir*15,4);p.lineTo(side+dir*15,20);p.close();break;
             case DONE:
                 p.moveTo(3,12);p.lineTo(9,18);p.lineTo(21,6);break;
+            case MIC:
+                box(9,2.5f,15,13.5f,3f);
+                p.addArc(5.5f,7.5f,18.5f,17.5f,0,180);
+                line(12,17.5f,12,21.5f);line(8.5f,21.5f,15.5f,21.5f);break;
+            case REC_STOP:
+                p.addCircle(12,12,9f,Path.Direction.CW);
+                box(8.5f,8.5f,15.5f,15.5f,1.5f);break;
         }
     }
     private void line(float x1,float y1,float x2,float y2){p.moveTo(x1,y1);p.lineTo(x2,y2);}

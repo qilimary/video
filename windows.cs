@@ -3271,6 +3271,283 @@ sealed class CollagePlan {
         if(chosen==0||best>13)return 0;for(int n=min;n<=max;n++)if(Math.Abs(n-chosen)>3)second=Math.Min(second,scores[n]);return second-best>=5?chosen:0;
     }
 }
+#if !TEST
+static class DarkWindowHelper {
+    const int WM_ERASEBKGND = 0x0014;
+    const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+    const int DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19;
+    const int DWMWA_CAPTION_COLOR = 35;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("user32.dll")]
+    static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")]
+    static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+    [DllImport("gdi32.dll")]
+    static extern IntPtr CreateSolidBrush(uint crColor);
+    [DllImport("gdi32.dll")]
+    static extern bool DeleteObject(IntPtr hObject);
+
+    public static void Attach(Window w, bool darkTitleBar = true) {
+        if (w == null) return;
+        var solid = w.Background as SolidColorBrush;
+        Color bg = solid != null ? solid.Color : Color.FromRgb(37, 46, 65);
+        uint colorRef = (uint)(bg.R | (bg.G << 8) | (bg.B << 16));
+        bool isDark = (bg.R * 299 + bg.G * 587 + bg.B * 114) / 1000 < 128;
+        IntPtr brush = IntPtr.Zero;
+        w.SourceInitialized += (s, e) => {
+            try {
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
+                if (hwnd == IntPtr.Zero) return;
+                var src = System.Windows.Interop.HwndSource.FromHwnd(hwnd);
+                if (src != null) {
+                    if (src.CompositionTarget != null) src.CompositionTarget.BackgroundColor = bg;
+                    if (brush == IntPtr.Zero) brush = CreateSolidBrush(colorRef);
+                    src.AddHook((IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled) => {
+                        if (msg == WM_ERASEBKGND && wp != IntPtr.Zero && brush != IntPtr.Zero) {
+                            RECT rc;
+                            if (GetClientRect(h, out rc)) {
+                                FillRect(wp, ref rc, brush);
+                                handled = true;
+                                return new IntPtr(1);
+                            }
+                        }
+                        return IntPtr.Zero;
+                    });
+                }
+                if (darkTitleBar && isDark) {
+                    int on = 1;
+                    if (DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref on, sizeof(int)) != 0)
+                        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, ref on, sizeof(int));
+                    int cap = (int)colorRef;
+                    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ref cap, sizeof(int));
+                }
+            } catch (Exception) { }
+        };
+        w.Closed += (s, e) => {
+            if (brush != IntPtr.Zero) {
+                try { DeleteObject(brush); } catch (Exception) { }
+                brush = IntPtr.Zero;
+            }
+        };
+    }
+}
+
+sealed class WaveInRecorder : IDisposable {
+    const uint WAVE_MAPPER = 0xFFFFFFFFu;
+    const uint CALLBACK_EVENT = 0x00050000u;
+    const uint WHDR_DONE = 0x00000001u;
+    const int SampleRate = 48000;
+    const short Channels = 1;
+    const short BitsPerSample = 16;
+    const int BufferCount = 4;
+    const int BufferBytes = SampleRate * Channels * (BitsPerSample / 8) / 10; // 100ms
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WAVEFORMATEX {
+        public ushort wFormatTag;
+        public ushort nChannels;
+        public uint nSamplesPerSec;
+        public uint nAvgBytesPerSec;
+        public ushort nBlockAlign;
+        public ushort wBitsPerSample;
+        public ushort cbSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct WAVEHDR {
+        public IntPtr lpData;
+        public uint dwBufferLength;
+        public uint dwBytesRecorded;
+        public IntPtr dwUser;
+        public uint dwFlags;
+        public uint dwLoops;
+        public IntPtr lpNext;
+        public IntPtr reserved;
+    }
+
+    [DllImport("winmm.dll")] static extern uint waveInGetNumDevs();
+    [DllImport("winmm.dll")] static extern uint waveInOpen(out IntPtr phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
+    [DllImport("winmm.dll")] static extern uint waveInPrepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);
+    [DllImport("winmm.dll")] static extern uint waveInUnprepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);
+    [DllImport("winmm.dll")] static extern uint waveInAddBuffer(IntPtr hwi, IntPtr pwh, uint cbwh);
+    [DllImport("winmm.dll")] static extern uint waveInStart(IntPtr hwi);
+    [DllImport("winmm.dll")] static extern uint waveInStop(IntPtr hwi);
+    [DllImport("winmm.dll")] static extern uint waveInReset(IntPtr hwi);
+    [DllImport("winmm.dll")] static extern uint waveInClose(IntPtr hwi);
+
+    IntPtr handle = IntPtr.Zero;
+    ManualResetEvent signal;
+    FileStream file;
+    Thread worker;
+    readonly byte[][] buffers = new byte[BufferCount][];
+    readonly GCHandle[] dataPins = new GCHandle[BufferCount];
+    readonly IntPtr[] hdrPtrs = new IntPtr[BufferCount];
+    volatile bool stopping;
+    long totalBytes;
+    volatile float peak;
+    readonly Stopwatch clock = new Stopwatch();
+    public string FilePath { get; private set; }
+    public double ElapsedSeconds { get { return clock.Elapsed.TotalSeconds; } }
+    public float PeakLevel { get { return peak; } }
+
+    public void Start(string path) {
+        if (waveInGetNumDevs() == 0) throw new IOException("未检测到可用的麦克风输入设备");
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        FilePath = path;
+        file = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read);
+        WriteWavHeader(file, 0);
+        signal = new ManualResetEvent(false);
+
+        var fmt = new WAVEFORMATEX {
+            wFormatTag = 1,
+            nChannels = (ushort)Channels,
+            nSamplesPerSec = (uint)SampleRate,
+            wBitsPerSample = (ushort)BitsPerSample,
+            nBlockAlign = (ushort)(Channels * (BitsPerSample / 8)),
+            nAvgBytesPerSec = (uint)(SampleRate * Channels * (BitsPerSample / 8)),
+            cbSize = 0
+        };
+
+        uint rc = waveInOpen(out handle, WAVE_MAPPER, ref fmt, signal.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT);
+        if (rc != 0 || handle == IntPtr.Zero) {
+            Cleanup(true);
+            throw new IOException("无法打开麦克风（错误码 " + rc + "）");
+        }
+
+        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        try {
+            for (int i = 0; i < BufferCount; i++) {
+                buffers[i] = new byte[BufferBytes];
+                dataPins[i] = GCHandle.Alloc(buffers[i], GCHandleType.Pinned);
+                hdrPtrs[i] = Marshal.AllocHGlobal(hdrSize);
+                var hdr = new WAVEHDR { lpData = dataPins[i].AddrOfPinnedObject(), dwBufferLength = (uint)BufferBytes };
+                Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
+                if (waveInPrepareHeader(handle, hdrPtrs[i], (uint)hdrSize) != 0) throw new IOException("麦克风缓冲区准备失败");
+                if (waveInAddBuffer(handle, hdrPtrs[i], (uint)hdrSize) != 0) throw new IOException("麦克风缓冲区入队失败");
+            }
+            if (waveInStart(handle) != 0) throw new IOException("无法启动麦克风录音");
+        } catch {
+            Cleanup(true);
+            throw;
+        }
+
+        clock.Restart();
+        worker = new Thread(Pump) { IsBackground = true, Name = "VoiceRecorder" };
+        worker.Start();
+    }
+
+    void Pump() {
+        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        while (!stopping) {
+            signal.WaitOne(60);
+            signal.Reset();
+            FlushDoneBuffers(hdrSize, true);
+        }
+        FlushDoneBuffers(hdrSize, false);
+    }
+
+    void FlushDoneBuffers(int hdrSize, bool requeue) {
+        for (int i = 0; i < BufferCount; i++) {
+            if (hdrPtrs[i] == IntPtr.Zero) continue;
+            var hdr = (WAVEHDR)Marshal.PtrToStructure(hdrPtrs[i], typeof(WAVEHDR));
+            if ((hdr.dwFlags & WHDR_DONE) == 0) continue;
+            int n = (int)hdr.dwBytesRecorded;
+            if (n > 0 && file != null) {
+                file.Write(buffers[i], 0, n);
+                Interlocked.Add(ref totalBytes, n);
+                int maxAbs = 0;
+                for (int k = 0; k + 1 < n; k += 2) {
+                    int sample = (short)(buffers[i][k] | (buffers[i][k + 1] << 8));
+                    int abs = sample < 0 ? -sample : sample;
+                    if (abs > maxAbs) maxAbs = abs;
+                }
+                peak = Math.Min(1f, maxAbs / 32768f);
+            }
+            if (requeue && !stopping && handle != IntPtr.Zero) {
+                hdr.dwBytesRecorded = 0;
+                hdr.dwFlags &= ~WHDR_DONE;
+                Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
+                waveInAddBuffer(handle, hdrPtrs[i], (uint)hdrSize);
+            }
+        }
+    }
+
+    public double Stop(bool keepFile) {
+        stopping = true;
+        clock.Stop();
+        if (handle != IntPtr.Zero) {
+            try { waveInStop(handle); } catch (Exception) { }
+            try { waveInReset(handle); } catch (Exception) { }
+        }
+        if (signal != null) { try { signal.Set(); } catch (Exception) { } }
+        if (worker != null) { try { worker.Join(2000); } catch (Exception) { } worker = null; }
+        long bytes = Interlocked.Read(ref totalBytes);
+        double duration = (double)bytes / (SampleRate * Channels * (BitsPerSample / 8));
+        bool valid = keepFile && bytes >= SampleRate * Channels * (BitsPerSample / 8) * 0.15;
+        Cleanup(!valid);
+        return valid ? duration : 0;
+    }
+
+    void Cleanup(bool deleteFile) {
+        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        if (handle != IntPtr.Zero) {
+            for (int i = 0; i < BufferCount; i++) {
+                if (hdrPtrs[i] != IntPtr.Zero) {
+                    try { waveInUnprepareHeader(handle, hdrPtrs[i], (uint)hdrSize); } catch (Exception) { }
+                }
+            }
+            try { waveInClose(handle); } catch (Exception) { }
+            handle = IntPtr.Zero;
+        }
+        for (int i = 0; i < BufferCount; i++) {
+            if (hdrPtrs[i] != IntPtr.Zero) { Marshal.FreeHGlobal(hdrPtrs[i]); hdrPtrs[i] = IntPtr.Zero; }
+            if (dataPins[i].IsAllocated) dataPins[i].Free();
+        }
+        if (file != null) {
+            try {
+                if (!deleteFile) {
+                    file.Flush();
+                    file.Seek(0, SeekOrigin.Begin);
+                    WriteWavHeader(file, (uint)Math.Min(uint.MaxValue - 36, Math.Max(0, Interlocked.Read(ref totalBytes))));
+                    file.Flush();
+                }
+            } catch (Exception) { }
+            try { file.Dispose(); } catch (Exception) { }
+            file = null;
+        }
+        if (signal != null) { try { signal.Dispose(); } catch (Exception) { } signal = null; }
+        if (deleteFile && !string.IsNullOrEmpty(FilePath)) {
+            try { if (File.Exists(FilePath)) File.Delete(FilePath); } catch (Exception) { }
+        }
+    }
+
+    static void WriteWavHeader(Stream s, uint dataLen) {
+        using (var bw = new BinaryWriter(s, Encoding.ASCII, true)) {
+            bw.Write(Encoding.ASCII.GetBytes("RIFF"));
+            bw.Write(dataLen + 36u);
+            bw.Write(Encoding.ASCII.GetBytes("WAVE"));
+            bw.Write(Encoding.ASCII.GetBytes("fmt "));
+            bw.Write(16u);
+            bw.Write((ushort)1);
+            bw.Write((ushort)Channels);
+            bw.Write((uint)SampleRate);
+            bw.Write((uint)(SampleRate * Channels * (BitsPerSample / 8)));
+            bw.Write((ushort)(Channels * (BitsPerSample / 8)));
+            bw.Write((ushort)BitsPerSample);
+            bw.Write(Encoding.ASCII.GetBytes("data"));
+            bw.Write(dataLen);
+        }
+    }
+
+    public void Dispose() { Stop(false); }
+}
+#endif
+
 sealed class CollageWindow {
     readonly Window win;readonly List<CollagePlan.Item> photos=new List<CollagePlan.Item>();readonly CancellationTokenSource stop=new CancellationTokenSource();
     readonly Canvas preview=new Canvas{Background=new SolidColorBrush(Color.FromRgb(35,37,44)),ClipToBounds=true};readonly ListBox thumbs=new ListBox{Height=100};
@@ -3282,7 +3559,7 @@ sealed class CollageWindow {
     static bool IsImage(string p){return Regex.IsMatch(Path.GetExtension(p),@"^\.(png|jpe?g|bmp|tiff?|webp|avif|heic|tga|ico|ppm|pgm|pam|pbm|jp2|jxl|jfif|gif)$",RegexOptions.IgnoreCase);}
     internal CollageWindow(Window owner,IEnumerable<string> initial){
         win=new Window{Owner=owner,Title="图片拼接",Width=1000,Height=740,MinWidth=680,MinHeight=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=new SolidColorBrush(Color.FromRgb(245,246,249)),FontFamily=new FontFamily("Microsoft YaHei UI")};
-        var root=new DockPanel{Margin=new Thickness(12)};win.Content=root;
+        DarkWindowHelper.Attach(win,false);var root=new DockPanel{Margin=new Thickness(12)};win.Content=root;
         var top=new WrapPanel();DockPanel.SetDock(top,Dock.Top);root.Children.Add(top);ButtonAt(top,"＋ 添加图片",Pick);ButtonAt(top,"删除",()=>{if(Valid()){photos.RemoveAt(selected);selected=Math.Min(selected,photos.Count-1);Refresh(true);}});ButtonAt(top,"旋转",()=>{if(Valid()){photos[selected].Rotation=(photos[selected].Rotation+90)%360;Refresh(false);}});
         var bottom=new StackPanel();DockPanel.SetDock(bottom,Dock.Bottom);root.Children.Add(bottom);
         var row=new WrapPanel();bottom.Children.Add(row);string[] names={"纵向","横向","宫格","自由","漫画"};for(int k=0;k<5;k++){int at=k;var button=new Button{Content=ModeTile(k,names[k]),Width=68,Height=52,Margin=new Thickness(3),Padding=new Thickness(2)};modes[k]=button;row.Children.Add(button);actions.Add(button);button.Click+=(sender,args)=>{if(busy)return;mode=at;if(mode==4&&gap.Value==0)gap.Value=10;Refresh(false);};}Choice(row,"",columns,new[]{"1列","2列","3列","4列","5列","6列"},1);Choice(row,"",comic,new[]{"双格优先","大格优先","均分漫画"},1);Choice(row,"背景",background,new[]{"白色","黑色","透明","灰色"},0);Label(row,"间距");row.Children.Add(gap);Label(row,"外边框");row.Children.Add(edge);actions.Add(gap);actions.Add(edge);
@@ -3492,7 +3769,7 @@ sealed class CardWindow {
         win=new Window{Title="身份证复印件制作",Width=940,Height=770,MinWidth=764,MinHeight=570,
             Background=Ink(34,41,57),FontFamily=owner.FontFamily,FontSize=14,Content=root,
             WindowStartupLocation=WindowStartupLocation.CenterOwner};
-        win.Closed+=(s,e)=>{closed=true;stop.Cancel();};
+        DarkWindowHelper.Attach(win);win.Closed+=(s,e)=>{closed=true;stop.Cancel();};
         root.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(390)});
         root.ColumnDefinitions.Add(new ColumnDefinition());
         var left=new DockPanel{Margin=new Thickness(0,0,18,0)};root.Children.Add(left);
@@ -3632,6 +3909,7 @@ sealed class CardWindow {
         var side=sides[i];if(busy||side.Original==null)return;
         var src=side.Original;
         var editor=new Window{Owner=win,Title="裁剪/校正",Width=820,Height=650,MinWidth=520,MinHeight=420,Background=Ink(26,32,46),WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        DarkWindowHelper.Attach(editor);
         var body=new DockPanel{Margin=new Thickness(14)};editor.Content=body;
         var info=Label("拖动边角裁剪 · 滚轮缩放 · 支持自由旋转",15);info.HorizontalAlignment=HorizontalAlignment.Center;
         DockPanel.SetDock(info,Dock.Top);body.Children.Add(info);
@@ -4244,7 +4522,7 @@ sealed class DocScanWindow {
         win=new Window{Owner=owner,Title="文档扫描",Width=1040,Height=740,MinWidth=780,MinHeight=560,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Ink(28,35,50),Foreground=Brushes.White,
             FontFamily=new FontFamily("Microsoft YaHei UI")};
-        win.Resources[typeof(Button)]=owner.FindResource(typeof(Button));
+        DarkWindowHelper.Attach(win);win.Resources[typeof(Button)]=owner.FindResource(typeof(Button));
         win.Resources[typeof(ListBoxItem)]=owner.FindResource(typeof(ListBoxItem));
         root=new Grid{Margin=new Thickness(14),AllowDrop=true};
         root.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(250)});
@@ -4458,7 +4736,7 @@ sealed class DocScanWindow {
         if(busy||closed)return;
         var box=new Window{Title="水印",Owner=win,WindowStartupLocation=WindowStartupLocation.CenterOwner,
             Background=Ink(28,35,50),Width=492,Height=540,ResizeMode=ResizeMode.NoResize,FontFamily=win.FontFamily};
-        var wrap=new DockPanel{Margin=new Thickness(18)};box.Content=wrap;
+        DarkWindowHelper.Attach(box);var wrap=new DockPanel{Margin=new Thickness(18)};box.Content=wrap;
         var entry=new TextBox{Text=markText,MaxLength=36,Padding=new Thickness(8),FontSize=16};
         var help=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,8,0,6)};
         help.Children.Add(new TextBlock{Text="样式 · ",Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center});
@@ -4541,7 +4819,7 @@ sealed class DocScanWindow {
         var dlg=new Window{Owner=win,Title="从主界面选择",Width=520,Height=540,MinWidth=420,MinHeight=380,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Ink(28,35,50),Foreground=Brushes.White,
             FontFamily=new FontFamily("Microsoft YaHei UI")};
-        var body=new DockPanel{Margin=new Thickness(14)};dlg.Content=body;
+        DarkWindowHelper.Attach(dlg);var body=new DockPanel{Margin=new Thickness(14)};dlg.Content=body;
 
         var top=new DockPanel{Margin=new Thickness(0,0,0,10)};DockPanel.SetDock(top,Dock.Top);
         var summary=new TextBlock{Text="已选 0 / "+total+" 张",Foreground=Ink(195,205,222),VerticalAlignment=VerticalAlignment.Center,FontSize=13};
@@ -4739,6 +5017,7 @@ sealed class DocScanWindow {
         int i=list.SelectedIndex;if(busy||i<0||i>=pages.Count)return;
         var page=pages[i];var src=page.Raw;
         var editor=new Window{Owner=win,Title="裁剪/校正",Width=820,Height=650,MinWidth=520,MinHeight=420,Background=Ink(26,32,46),WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        DarkWindowHelper.Attach(editor);
         var body=new DockPanel{Margin=new Thickness(14)};editor.Content=body;
         var info=new TextBlock{Text="拖动四角贴合边缘位置",Foreground=Brushes.White,FontSize=14,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,6)};
         DockPanel.SetDock(info,Dock.Top);body.Children.Add(info);
@@ -5026,6 +5305,7 @@ sealed class Studio {
             dialog=new Window{Title="图像编辑",Background=ColorOf("#293348"),Foreground=Brushes.White,Content=root,
                 FontFamily=host.win.FontFamily,FontSize=14,MinWidth=620,MinHeight=480,Width=900,Height=620,
                 WindowStartupLocation=WindowStartupLocation.CenterOwner};
+            DarkWindowHelper.Attach(dialog);
             var top=new DockPanel{Margin=new Thickness(0,0,0,9)};
             var add=Btn("",Pick);add.Padding=new Thickness(0);add.Width=52;add.Height=44;add.Background=ColorOf("#38435B");
             add.Content=ToolContent(add,6,"",false);add.ToolTip="添加图片";DockPanel.SetDock(add,Dock.Right);top.Children.Add(add);
@@ -5317,7 +5597,7 @@ sealed class Studio {
             var pane=new Window{Title="图片涂鸦",Width=890,Height=650,MinWidth=560,MinHeight=400,
                 Background=ColorOf("#20293C"),Foreground=Brushes.White,Owner=dialog,FontFamily=dialog.FontFamily,
                 WindowStartupLocation=WindowStartupLocation.CenterOwner};
-            var shell=new DockPanel{Margin=new Thickness(12)};pane.Content=shell;
+            DarkWindowHelper.Attach(pane);var shell=new DockPanel{Margin=new Thickness(12)};pane.Content=shell;
             var toolbar=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,0,0,8)};
             DockPanel.SetDock(toolbar,Dock.Top);shell.Children.Add(toolbar);
             var footer=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,8,0,0)};
@@ -6007,6 +6287,14 @@ sealed class Studio {
       <Button x:Name='split' Foreground='#DDD9FF' Background='#45406B' FontWeight='Bold' ToolTip='在光标处切分  S'>分割</Button>
       <Button x:Name='undo' ToolTip='Ctrl + Z'>撤销</Button><Button x:Name='redo' ToolTip='Ctrl + Y'>重做</Button><Button x:Name='delete' ToolTip='Delete'>删除</Button>
       <Button x:Name='detach'>音视频分离</Button>
+      <Button x:Name='recordVoice' ToolTip='录音配音：点击开始/停止，长按录音松手停止'>
+       <StackPanel Orientation='Horizontal' VerticalAlignment='Center'>
+        <Canvas Width='14' Height='14' Margin='0,0,5,0' VerticalAlignment='Center'>
+         <Path x:Name='recordIconPath' Stroke='#ECECF6' StrokeThickness='1.5' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round' Data='M7,1.2 A2.3,2.3 0 0 1 9.3,3.5 L9.3,6.8 A2.3,2.3 0 0 1 4.7,6.8 L4.7,3.5 A2.3,2.3 0 0 1 7,1.2 Z M3.2,6.6 A3.8,3.8 0 0 0 10.8,6.6 M7,10.4 L7,12.8 M4.8,12.8 L9.2,12.8'/>
+        </Canvas>
+        <TextBlock x:Name='recordLabel' Text='录音' VerticalAlignment='Center'/>
+       </StackPanel>
+      </Button>
       <Button x:Name='copy' ToolTip='Ctrl + D'>复制</Button>
       <Button x:Name='frame' ToolTip='保存原分辨率 PNG'>存帧</Button>
      </StackPanel></ScrollViewer>
@@ -6156,6 +6444,7 @@ sealed class Studio {
                 if(i>=0&&current!=i)Refresh(i,0);
             }
         };
+        DarkWindowHelper.Attach(win);
         win.Loaded+=(s,e)=>Task.Run(()=>{try{archive.List();}catch(Exception){}});
         win.Closed+=(s,e)=>{estimating?.Cancel();showing?.Cancel();DropLeases();};
         Choices("quality","H.264  ·  高画质|H.264  ·  精细|H.264  ·  快速|H.265  ·  高压缩|H.264  ·  硬件优先|AV1  ·  高压缩，编码较慢");
@@ -6260,7 +6549,7 @@ sealed class Studio {
         B("undo").Content=ToolContent(B("undo"),0,"撤销",false);
         B("redo").Content=ToolContent(B("redo"),1,"重做",false);
         Bind("undo",()=>Restore(undo,redo));Bind("redo",()=>Restore(redo,undo));
-        Bind("split",Split);Bind("detach",Detach);
+        Bind("split",Split);Bind("detach",Detach);WireVoiceRecord();
         Bind("copy",Copy);Bind("delete",Delete);Bind("photoDuration",PhotoDuration);Bind("frame",Snapshot);Bind("export",Export);
         Bind("reverse",()=>Edit(c=>c.Reverse=!c.Reverse));
         Bind("rotate",RotateMenu);
@@ -6332,7 +6621,7 @@ sealed class Studio {
         win.Drop+=(s,e)=>{var paths=e.Data.GetData(DataFormats.FileDrop) as string[];if(paths!=null)Accept(paths);};
         win.Closing+=(s,e)=>{
             if(allowClose)return;
-            if(!Confirm()){e.Cancel=true;return;}closing=true;Pause();job?.Cancel();StopFrames();ClearPip();player.Close();bg.Close();
+            if(!Confirm()){e.Cancel=true;return;}closing=true;CancelVoiceRecord();Pause();job?.Cancel();StopFrames();ClearPip();player.Close();bg.Close();
             if(job!=null){e.Cancel=true;win.IsEnabled=false;}
         };
         player.MediaOpened+=(s,e)=>{if(!closing&&Native&&Same(Active.FileName,source)){SetNative(true);if(playing)player.Play();}};
@@ -6384,7 +6673,7 @@ sealed class Studio {
         var w=new Window{Title=title,Owner=win,Width=430,MaxHeight=Math.Max(340,SystemParameters.WorkArea.Height-60),
             SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.WhiteSmoke,
             Content=new ScrollViewer{Content=form,VerticalScrollBarVisibility=ScrollBarVisibility.Auto}};
-        var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,14,0,0)};
+        DarkWindowHelper.Attach(w,false);var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,14,0,0)};
         Action<string,Action> button=(name,action)=>{
             var b=new Button{Content=name,MinWidth=78,Padding=new Thickness(12,6,12,6),Margin=new Thickness(4,0,0,0)};
             b.Click+=(s,e)=>{try{if(action!=null)action();w.DialogResult=action!=null;}catch(Exception err){MessageBox.Show(w,err.GetBaseException().Message);}};
@@ -6480,6 +6769,133 @@ sealed class Studio {
                 v.Position=TimeSpan.FromSeconds(t.From+(Global-t.At)*t.Rate);
         }
     }
+
+    WaveInRecorder voiceRecorder;
+    DispatcherTimer voiceTimer;
+    DateTime voiceDownAt;
+    double voiceStartAt;
+    bool voiceTapMode;
+    bool voiceStopOnUp;
+    static readonly Geometry MicIconGeometry = Geometry.Parse("M7,1.2 A2.3,2.3 0 0 1 9.3,3.5 L9.3,6.8 A2.3,2.3 0 0 1 4.7,6.8 L4.7,3.5 A2.3,2.3 0 0 1 7,1.2 Z M3.2,6.6 A3.8,3.8 0 0 0 10.8,6.6 M7,10.4 L7,12.8 M4.8,12.8 L9.2,12.8");
+    static readonly Geometry StopRecIconGeometry = Geometry.Parse("M7,1.5 A5.5,5.5 0 1 1 6.99,1.5 Z M4.8,4.8 L9.2,4.8 L9.2,9.2 L4.8,9.2 Z");
+
+    void WireVoiceRecord(){
+        var btn=B("recordVoice");
+        voiceTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(90)};
+        voiceTimer.Tick+=(s,e)=>UpdateVoiceUi();
+        btn.PreviewMouseLeftButtonDown+=(s,e)=>{
+            if(Active==null||job!=null)return;
+            e.Handled=true;
+            if(voiceRecorder!=null){
+                voiceStopOnUp=true;
+                btn.CaptureMouse();
+                return;
+            }
+            voiceStopOnUp=false;
+            voiceTapMode=false;
+            voiceDownAt=DateTime.UtcNow;
+            btn.CaptureMouse();
+            StartVoiceRecord();
+        };
+        btn.PreviewMouseLeftButtonUp+=(s,e)=>{
+            e.Handled=true;
+            if(btn.IsMouseCaptured)btn.ReleaseMouseCapture();
+            if(voiceRecorder==null)return;
+            if(voiceStopOnUp){
+                voiceStopOnUp=false;
+                StopVoiceRecord(true);
+                return;
+            }
+            double heldMs=(DateTime.UtcNow-voiceDownAt).TotalMilliseconds;
+            if(heldMs<350){
+                voiceTapMode=true;
+                UpdateVoiceUi();
+            }else{
+                StopVoiceRecord(true);
+            }
+        };
+        btn.LostMouseCapture+=(s,e)=>{
+            if(voiceRecorder!=null&&!voiceTapMode&&!voiceStopOnUp&&Mouse.LeftButton!=MouseButtonState.Pressed){
+                double heldMs=(DateTime.UtcNow-voiceDownAt).TotalMilliseconds;
+                if(heldMs>=350)StopVoiceRecord(true);
+                else{voiceTapMode=true;UpdateVoiceUi();}
+            }
+        };
+    }
+
+    void StartVoiceRecord(){
+        try{
+            Pause();
+            voiceStartAt=Math.Max(0,Global);
+            string dir=Path.Combine(archive.Root,"voice");
+            string wav=Path.Combine(dir,"voice_"+DateTime.Now.ToString("yyyyMMdd_HHmmss_fff")+".wav");
+            var rec=new WaveInRecorder();
+            rec.Start(wav);
+            voiceRecorder=rec;
+            voiceTimer.Start();
+            UpdateVoiceUi();
+        }catch(Exception ex){
+            CancelVoiceRecord();
+            Error(ex);
+        }
+    }
+
+    void UpdateVoiceUi(){
+        var btn=B("recordVoice");
+        var icon=Get<System.Windows.Shapes.Path>("recordIconPath");
+        var label=Get<TextBlock>("recordLabel");
+        if(voiceRecorder==null){
+            btn.ClearValue(Button.BackgroundProperty);
+            icon.Data=MicIconGeometry;
+            icon.Stroke=ColorOf("#ECECF6");
+            label.Text="录音";
+            return;
+        }
+        double sec=voiceRecorder.ElapsedSeconds;
+        int total=(int)sec;
+        string mmss=(total/60).ToString("00")+":"+(total%60).ToString("00");
+        btn.Background=ColorOf("#C7394F");
+        icon.Data=StopRecIconGeometry;
+        icon.Stroke=Brushes.White;
+        label.Text=mmss;
+        bool held=!voiceTapMode&&(DateTime.UtcNow-voiceDownAt).TotalMilliseconds>=350;
+        T("status").Text="正在录音  "+mmss+(held?"（松手停止）":"（松手继续，再点停止）");
+    }
+
+    void StopVoiceRecord(bool commit){
+        voiceTimer.Stop();
+        var rec=voiceRecorder;
+        voiceRecorder=null;
+        voiceTapMode=false;
+        voiceStopOnUp=false;
+        UpdateVoiceUi();
+        if(rec==null)return;
+        double dur=0;
+        try{dur=rec.Stop(commit);}catch(Exception ex){Error(ex);return;}
+        if(!commit)return;
+        if(dur<.15){
+            T("status").Text="录音时间太短，已取消";
+            return;
+        }
+        Remember();
+        project.Tracks.Add(new Detached{
+            File=rec.FilePath,
+            At=voiceStartAt,
+            From=0,
+            Length=dur,
+            Rate=1,
+            Volume=1,
+            Original=dur,
+            Reverse=false
+        });
+        Refresh(current,position);
+        T("status").Text="已录入语音 "+Short(dur)+"s（已添加到独立音轨）";
+    }
+
+    void CancelVoiceRecord(){
+        if(voiceRecorder!=null)StopVoiceRecord(false);
+    }
+
     void Detach(){
         if(Active==null||!Active.Audio||Active.Detached||job!=null)return;
         Remember();
@@ -6650,15 +7066,17 @@ sealed class Studio {
         foreach(var band in bandHits.Where(v=>v.Hit.Tag is AudioTag))Canvas.SetTop(band.Hit,Canvas.GetTop(band.Hit)+y-78);
         track.Height+=y-78;FinishBandHits();
     }
+    static bool IsVoiceTrack(Detached t){if(t==null||string.IsNullOrEmpty(t.File))return false;string name=Path.GetFileName(t.File);string dir=Path.GetFileName(Path.GetDirectoryName(t.File)??"");return name.StartsWith("voice_",StringComparison.OrdinalIgnoreCase)&&dir.Equals("voice",StringComparison.OrdinalIgnoreCase);}
     sealed class AudioTag{}
     void DrawAudio(){
         var ends=new List<double>();track.Height=78;if(project.Clips.Count==0)return;
         foreach(var t in project.Tracks.OrderBy(x=>x.At)){
             double end=t.At+t.Length/t.Rate;int row=ends.FindIndex(x=>x<=t.At);
             if(row<0){row=ends.Count;ends.Add(end);}else ends[row]=end;
-            var band=new Border{Tag=new AudioTag(),CornerRadius=new CornerRadius(4),Background=ColorOf("#24695D"),Height=24,
+            bool isVoice=IsVoiceTrack(t);
+            var band=new Border{Tag=new AudioTag(),CornerRadius=new CornerRadius(4),Background=ColorOf(isVoice?"#9B4659":"#24695D"),Height=24,
                 Width=Math.Max(2,TimePixel(end)-TimePixel(t.At)-2),Cursor=Cursors.Hand,ToolTip="长按浮起，拖中间移位，拖两端裁剪，双击编辑",
-                Child=new TextBlock{Text="  原声  ·  "+Path.GetFileName(t.File)+"  "+Short(t.Length/t.Rate)+"s",Foreground=Brushes.White,FontSize=12,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis}};
+                Child=new TextBlock{Text=(isVoice?"  录音  ·  ":"  原声  ·  ")+Path.GetFileName(t.File)+"  "+Short(t.Length/t.Rate)+"s",Foreground=Brushes.White,FontSize=12,VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis}};
             BandCross(band,()=>{Remember();project.Tracks.Remove(t);Inspector();Draw();UpdateEstimate();});
             var surface=PlaceBand(band,TimePixel(t.At),79+row*26);var hit=surface.Hit;
             double down=0,pos=t.At,finish=end,px=0;int side=0;bool moving=false;Action<bool> lift=null;
@@ -6735,19 +7153,19 @@ sealed class Studio {
             var pane=Form();
             var lang=Choice(pane,"本机离线听写引擎",installed.Select(x=>x.Description+" · "+x.Culture.Name).ToArray(),
                 Math.Max(0,installed.ToList().FindIndex(x=>x.Culture.Name.StartsWith("zh"))));
-            var scope=Choice(pane,"识别范围",new[]{"全片原声","当前片段原声"},0);
-            pane.Children.Add(new TextBlock{Text="跳过倒放、图片、配乐和画中画。结果按成片时间定位，可逐条校对。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,12,0,4)});
+            var scope=Choice(pane,"识别范围",new[]{"全片原声","当前片段原声","独立音轨 / 录音"},0);
+            pane.Children.Add(new TextBlock{Text="跳过倒放、图片、配乐和画中画；选择“独立音轨 / 录音”可识别分离原声及录制的配音。结果按成片时间定位，可逐条校对。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,12,0,4)});
             if(Dialog("自动字幕",pane,()=>{}).ShowDialog()!=true)return;
-            var info=installed[lang.SelectedIndex];bool one=scope.SelectedIndex==1;int active=current;
-            var clips=project.Clone().Clips;var offsets=(double[])starts.Clone();var found=new List<Caption>();
-            await Work("正在识别原声",(ct,pr)=>{
+            var info=installed[lang.SelectedIndex];int mode=scope.SelectedIndex;int active=current;
+            var snap=project.Clone();var clips=snap.Clips;var tracks=snap.Tracks;var offsets=(double[])starts.Clone();var found=new List<Caption>();
+            if(mode==2&&tracks.Count==0)throw new IOException("当前没有独立音轨或录音");
+            await Work(mode==2?"正在识别独立音轨":"正在识别原声",(ct,pr)=>{
                 string temp=Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString("N")+".wav");
                 try{
-                    for(int i=0;i<clips.Count;i++){
-                        var c=clips[i];if((one&&i!=active)||c.Reverse||!c.Audio)continue;
-                        for(double t=0;t<c.Length;t+=90){
-                            ct.ThrowIfCancellationRequested();double span=Math.Min(90,c.Length-t);
-                            Engine.Run("-ss "+Engine.N(c.Start+t)+" "+Engine.Input(c.FileName)+"-t "+Engine.N(span)+" -map 0:a:0 -ac 1 -ar 16000 -c:a pcm_s16le "+Engine.Q(temp),ct);
+                    Action<string,double,double,double,double,int,int> scan=(filePath,srcStart,len,timelineAt,rate,idx,total)=>{
+                        for(double t=0;t<len;t+=90){
+                            ct.ThrowIfCancellationRequested();double span=Math.Min(90,len-t);
+                            Engine.Run("-ss "+Engine.N(srcStart+t)+" "+Engine.Input(filePath)+"-t "+Engine.N(span)+" -map 0:a:0 -ac 1 -ar 16000 -c:a pcm_s16le "+Engine.Q(temp),ct);
                             using(var r=new System.Speech.Recognition.SpeechRecognitionEngine(info))
                             using(var done=new ManualResetEventSlim()){
                                 Exception failure=null;
@@ -6755,8 +7173,8 @@ sealed class Studio {
                                 r.SetInputToWaveFile(temp);
                                 r.SpeechRecognized+=(s,e)=>{
                                     var audio=e.Result.Audio;if(audio==null||string.IsNullOrWhiteSpace(e.Result.Text))return;
-                                    double a=t+audio.AudioPosition.TotalSeconds,b=Math.Min(c.Length,a+audio.Duration.TotalSeconds);
-                                    if(a<b)found.Add(new Caption{Text=e.Result.Text,Start=offsets[i]+a/c.Rate,End=offsets[i]+b/c.Rate});
+                                    double a=t+audio.AudioPosition.TotalSeconds,b=Math.Min(len,a+audio.Duration.TotalSeconds);
+                                    if(a<b)found.Add(new Caption{Text=e.Result.Text,Start=timelineAt+a/rate,End=timelineAt+b/rate});
                                 };
                                 r.RecognizeCompleted+=(s,e)=>{failure=e.Error;try{done.Set();}catch(ObjectDisposedException){}};
                                 r.RecognizeAsync(System.Speech.Recognition.RecognizeMode.Multiple);
@@ -6764,10 +7182,22 @@ sealed class Studio {
                                 finally{if(!done.IsSet){r.RecognizeAsyncCancel();done.Wait(2000);}}
                                 if(failure!=null)throw failure;
                             }
-                            pr(one?(t+span)/c.Length:(i+(t+span)/c.Length)/clips.Count);
+                            pr((idx+(t+span)/Math.Max(.001,len))/Math.Max(1,total));
+                        }
+                    };
+                    if(mode==2){
+                        for(int i=0;i<tracks.Count;i++){
+                            var tr=tracks[i];if(tr.Reverse)continue;
+                            scan(tr.File,tr.From,tr.Length,tr.At,tr.Rate,i,tracks.Count);
+                        }
+                    }else{
+                        bool one=mode==1;
+                        for(int i=0;i<clips.Count;i++){
+                            var c=clips[i];if((one&&i!=active)||c.Reverse||!c.Audio)continue;
+                            scan(c.FileName,c.Start,c.Length,offsets[i],c.Rate,one?0:i,one?1:clips.Count);
                         }
                     }
-                }finally{File.Delete(temp);}
+                }finally{if(File.Exists(temp))File.Delete(temp);}
             },()=>OfferTitles(found));
         }catch(Exception err){Error(err);}
     }
@@ -7099,7 +7529,7 @@ sealed class Studio {
             pane.Children.Add(new ProgressBar{IsIndeterminate=true,Height=5});
             var stop=new Button{Content="取消",HorizontalAlignment=HorizontalAlignment.Right,Padding=new Thickness(18,5,18,5),Margin=new Thickness(0,14,0,0)};
             pane.Children.Add(stop);
-            var box=new Window{Owner=win,Width=370,ResizeMode=ResizeMode.NoResize,Title="保存剪辑",SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=pane};
+            var box=new Window{Owner=win,Width=370,ResizeMode=ResizeMode.NoResize,Title="保存剪辑",SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=pane};DarkWindowHelper.Attach(box,false);
             using(var cancel=new CancellationTokenSource()){
                 bool complete=false;Exception error=null;Project copy=null;
                 stop.Click+=(s,e)=>{stop.IsEnabled=false;cancel.Cancel();};
@@ -7156,10 +7586,13 @@ sealed class Studio {
     void Records(){
         if(job!=null)return;
         Pause();
-        var panel=new DockPanel{Margin=new Thickness(23,16,23,22)};
-        var dialog=new Window{Owner=win,Title="剪辑记录",Content=panel,Background=ColorOf("#252E41"),Foreground=Brushes.White,
+        var panel=new DockPanel{Margin=new Thickness(23,16,23,22),Opacity=0};
+        var slide=new TranslateTransform();panel.RenderTransform=slide;
+        var hostGrid=new Grid{Background=ColorOf("#252E41"),ClipToBounds=true};hostGrid.Children.Add(panel);
+        var dialog=new Window{Owner=win,Title="剪辑记录",Content=hostGrid,Background=ColorOf("#252E41"),Foreground=Brushes.White,
             FontFamily=win.FontFamily,FontSize=14,Width=Math.Max(430,win.ActualWidth*.8),Height=Math.Max(380,win.ActualHeight*.8),
             WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        DarkWindowHelper.Attach(dialog);
         var head=new TextBlock{Text="剪辑记录（近15条）",FontSize=21,FontWeight=FontWeights.Bold,Margin=new Thickness(0,4,0,16)};
         DockPanel.SetDock(head,Dock.Top);panel.Children.Add(head);
         var tools=new Grid{Margin=new Thickness(0,0,0,14)};DockPanel.SetDock(tools,Dock.Top);panel.Children.Add(tools);
@@ -7174,17 +7607,18 @@ sealed class Studio {
         var previews=new CancellationTokenSource();dialog.Closed+=(s,e)=>previews.Cancel();
         bool exiting=false,exited=false;
         dialog.Loaded+=(s,e)=>{
-            double x=dialog.Left;
-            if(double.IsNaN(x))return;
-            dialog.BeginAnimation(Window.LeftProperty,new System.Windows.Media.Animation.DoubleAnimation(x+dialog.ActualWidth*.72,x,TimeSpan.FromMilliseconds(190)){
-                DecelerationRatio=.9,FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop});
+            double dist=Math.Min(260,Math.Max(80,dialog.ActualWidth*.32));
+            slide.BeginAnimation(TranslateTransform.XProperty,new System.Windows.Media.Animation.DoubleAnimation(dist,0,TimeSpan.FromMilliseconds(180)){DecelerationRatio=.9});
+            panel.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(0,1,TimeSpan.FromMilliseconds(150)));
         };
         dialog.Closing+=(s,e)=>{
-            if(exited||double.IsNaN(dialog.Left)||Application.Current.Dispatcher.HasShutdownStarted)return;
+            if(exited||Application.Current.Dispatcher.HasShutdownStarted)return;
             e.Cancel=true;if(exiting)return;exiting=true;panel.IsEnabled=false;
-            var exit=new System.Windows.Media.Animation.DoubleAnimation(dialog.Left,dialog.Left+dialog.ActualWidth*.72,TimeSpan.FromMilliseconds(155)){AccelerationRatio=.85};
+            double dist=Math.Min(260,Math.Max(80,dialog.ActualWidth*.32));
+            var exit=new System.Windows.Media.Animation.DoubleAnimation(0,dist,TimeSpan.FromMilliseconds(135)){AccelerationRatio=.85};
             exit.Completed+=(sender,args)=>{exited=true;dialog.Close();};
-            dialog.BeginAnimation(Window.LeftProperty,exit);
+            slide.BeginAnimation(TranslateTransform.XProperty,exit);
+            panel.BeginAnimation(UIElement.OpacityProperty,new System.Windows.Media.Animation.DoubleAnimation(1,0,TimeSpan.FromMilliseconds(120)));
         };
         var data=archive.List();
         EditArchive.Record reopen=null;
@@ -7206,7 +7640,7 @@ sealed class Studio {
             content.Children.Add(autoEdit);
             content.Children.Add(new TextBlock{Text="从保存时算起，超期记录会自动清理。",Margin=new Thickness(18,0,18,12)});
             var ok=new Button{IsDefault=true,Content="确定",Width=80,Padding=new Thickness(8,5,8,5),Margin=new Thickness(0,0,18,16),HorizontalAlignment=HorizontalAlignment.Right};content.Children.Add(ok);
-            var settings=new Window{Owner=dialog,Title="功能设置",Width=365,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=content};
+            var settings=new Window{Owner=dialog,Title="功能设置",Width=365,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,Content=content};DarkWindowHelper.Attach(settings,false);
             ok.Click+=(sender,args)=>{
                 try{
                     int days;if(!int.TryParse(value.Text,out days))throw new IOException("请输入保存天数");
@@ -7355,7 +7789,7 @@ sealed class Studio {
         Visible("removeFile",!editing&&files);Visible("append",editing);Visible("save",editing);Visible("filePane",kind!="media");
         Visible("empty",!files);Visible("filesOptions",!editing);
         Visible("audioRow",video&&Active!=null&&Active.Audio&&!Active.Detached);
-        Visible("musicRows",video);Visible("poster",video);Visible("detach",video);
+        Visible("musicRows",video);Visible("poster",video);Visible("detach",video);Visible("recordVoice",video);
         Get<System.Windows.Controls.Primitives.UniformGrid>("layersRow").Columns=video?3:2;
         bool sameCategory=Output=="raw"||(video&&project.Clips.Count>0&&project.Clips.All(c=>!c.Photo&&!c.Gif))||(Output=="gif"&&project.Clips.Count>0&&project.Clips.All(c=>Routes.Format(c.FileName)=="gif"))||(Output=="pdf"&&kind=="pdf");
         Check("separate").Content=sameCategory?"批量导出":"批量转换";
@@ -8099,6 +8533,7 @@ sealed class Studio {
         B("export").IsEnabled=B("frame").IsEnabled=has&&job==null;
         B("reverse").IsEnabled=has&&!c.Photo;S("volume").IsEnabled=has&&c.Audio&&!c.Detached;
         B("detach").IsEnabled=has&&c.Audio&&!c.Detached&&job==null;
+        B("recordVoice").IsEnabled=(has&&job==null)||voiceRecorder!=null;
         B("captions").IsEnabled=B("pip").IsEnabled=B("poster").IsEnabled=has&&job==null;
         S("temp").Value=has?c.Temperature:0;S("temp").IsEnabled=has;T("tempText").Text="色温 "+S("temp").Value;
         B("reverse").Content=has&&c.Reverse?"正放":"倒放";
@@ -8136,7 +8571,7 @@ sealed class Studio {
         var buttons=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,14,0,0)};
         var ok=new Button{Content="确定",Width=80,IsDefault=true};var cancel=new Button{Content="取消",Width=80,IsCancel=true,Margin=new Thickness(8,0,0,0)};
         buttons.Children.Add(ok);buttons.Children.Add(cancel);pane.Children.Add(buttons);
-        var dialog=new Window{Title="片段转场",Owner=win,Width=360,SizeToContent=SizeToContent.Height,Content=pane,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var dialog=new Window{Title="片段转场",Owner=win,Width=360,SizeToContent=SizeToContent.Height,Content=pane,ResizeMode=ResizeMode.NoResize,WindowStartupLocation=WindowStartupLocation.CenterOwner};DarkWindowHelper.Attach(dialog,false);
         ok.Click+=(o,e)=>{double value;if(chosen==0)value=.5;else if(!double.TryParse(seconds.Text,NumberStyles.Float,Engine.Inv,out value)||!(value>=.1&&value<=3)){MessageBox.Show(dialog,"请输入 0.10–3.00 秒");return;}Remember();c.Transition=chosen;c.TransitionSeconds=value;dialog.DialogResult=true;};
         if(dialog.ShowDialog()==true){Draw();Display();}
     }
