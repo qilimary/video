@@ -34,6 +34,8 @@ import android.content.Context;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.audiofx.NoiseSuppressor;
+import android.os.Process;
 import android.os.SystemClock;
 
 import java.io.File;
@@ -42,7 +44,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/** Low-latency PCM WAV voiceover recorder for the timeline editor. */
+/** Low-latency, high-priority PCM WAV voiceover recorder with optional hardware noise suppression and anti-click fades. */
 final class VoiceRecorder {
     static final class Result {
         final File file;
@@ -54,6 +56,7 @@ final class VoiceRecorder {
     }
 
     private AudioRecord record;
+    private NoiseSuppressor noiseSuppressor;
     private RandomAccessFile out;
     private Thread worker;
     private File file;
@@ -70,12 +73,12 @@ final class VoiceRecorder {
         }
         int[] rates = {48000, 44100, 16000};
         AudioRecord chosen = null;
-        int chosenBuf = 0;
         int chosenRate = 48000;
         for (int rate : rates) {
             int minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             if (minBuf <= 0) continue;
-            int bufSize = Math.max(minBuf * 2, rate / 5 * 2);
+            int slice = (rate / 50) * 2; // 20ms slice
+            int bufSize = Math.max(minBuf * 2, slice * 6);
             AudioRecord ar = new AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     rate,
@@ -85,7 +88,6 @@ final class VoiceRecorder {
             );
             if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
                 chosen = ar;
-                chosenBuf = bufSize;
                 chosenRate = rate;
                 break;
             }
@@ -94,6 +96,18 @@ final class VoiceRecorder {
         if (chosen == null) {
             throw new IOException("无法初始化麦克风录音");
         }
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                NoiseSuppressor ns = NoiseSuppressor.create(chosen.getAudioSessionId());
+                if (ns != null) {
+                    ns.setEnabled(true);
+                    noiseSuppressor = ns;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            noiseSuppressor = null;
+        }
+
         file = new File(dir, "voice_" + System.currentTimeMillis() + ".wav");
         out = new RandomAccessFile(file, "rw");
         out.setLength(0);
@@ -104,20 +118,47 @@ final class VoiceRecorder {
         running = true;
         startedAtMs = SystemClock.uptimeMillis();
         record.startRecording();
-        final int readSize = Math.min(chosenBuf, 4096);
+
+        final int readSize = Math.max(1024, ((chosenRate / 50) * 2) & ~1); // ~20ms
+        final int fadeSamples = Math.max(1, chosenRate * 5 / 1000); // 5ms fade-in
         worker = new Thread(() -> {
-            byte[] buf = new byte[readSize];
+            try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (RuntimeException ignored) {}
+            byte[] readBuf = new byte[readSize];
+            byte[] ioBuf = new byte[65536];
+            int ioUsed = 0;
+            int fadeDone = 0;
             while (running) {
-                int n = record.read(buf, 0, buf.length);
+                int n = record.read(readBuf, 0, readBuf.length);
                 if (n > 0) {
+                    if (fadeDone < fadeSamples) {
+                        for (int k = 0; k + 1 < n && fadeDone < fadeSamples; k += 2) {
+                            int s = (short) ((readBuf[k] & 0xFF) | (readBuf[k + 1] << 8));
+                            s = s * fadeDone / fadeSamples;
+                            readBuf[k] = (byte) (s & 0xFF);
+                            readBuf[k + 1] = (byte) ((s >> 8) & 0xFF);
+                            fadeDone++;
+                        }
+                    }
                     try {
-                        out.write(buf, 0, n);
+                        if (ioUsed + n > ioBuf.length) {
+                            out.write(ioBuf, 0, ioUsed);
+                            ioUsed = 0;
+                        }
+                        if (n >= ioBuf.length) {
+                            out.write(readBuf, 0, n);
+                        } else {
+                            System.arraycopy(readBuf, 0, ioBuf, ioUsed, n);
+                            ioUsed += n;
+                        }
                         totalBytes += n;
                     } catch (IOException ignored) {
                         running = false;
                         break;
                     }
                 }
+            }
+            if (ioUsed > 0) {
+                try { out.write(ioBuf, 0, ioUsed); } catch (IOException ignored) {}
             }
         }, "VoiceRecorder");
         worker.start();
@@ -137,7 +178,12 @@ final class VoiceRecorder {
         Thread t = worker;
         worker = null;
         if (t != null) {
-            try { t.join(2000); } catch (InterruptedException ignored) {}
+            try { t.join(1500); } catch (InterruptedException ignored) {}
+        }
+        NoiseSuppressor ns = noiseSuppressor;
+        noiseSuppressor = null;
+        if (ns != null) {
+            try { ns.release(); } catch (RuntimeException ignored) {}
         }
         if (ar != null) {
             try { ar.release(); } catch (RuntimeException ignored) {}
@@ -150,6 +196,7 @@ final class VoiceRecorder {
         if (raf != null) {
             try {
                 if (valid) {
+                    applyTailFadeOut(raf, bytes, sampleRate);
                     raf.seek(0);
                     raf.write(wavHeader(bytes, sampleRate, 1));
                     raf.getFD().sync();
@@ -167,6 +214,25 @@ final class VoiceRecorder {
             return null;
         }
         return new Result(target, durationUs);
+    }
+
+    private static void applyTailFadeOut(RandomAccessFile raf, long dataBytes, int sampleRate) throws IOException {
+        int fadeBytes = (int) Math.min(dataBytes & ~1L, (long) (sampleRate * 5 / 1000) * 2L);
+        if (fadeBytes < 4) return;
+        long offset = 44L + dataBytes - fadeBytes;
+        byte[] tail = new byte[fadeBytes];
+        raf.seek(offset);
+        int read = raf.read(tail, 0, fadeBytes);
+        int samples = read / 2;
+        if (samples < 2) return;
+        for (int i = 0; i < samples; i++) {
+            int s = (short) ((tail[i * 2] & 0xFF) | (tail[i * 2 + 1] << 8));
+            s = s * (samples - 1 - i) / samples;
+            tail[i * 2] = (byte) (s & 0xFF);
+            tail[i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
+        }
+        raf.seek(offset);
+        raf.write(tail, 0, read);
     }
 
     static byte[] wavHeader(long dataSize, int sampleRate, int channels) {
@@ -10899,8 +10965,13 @@ public class MainActivity extends Activity {
         }
 
         void audio(){
-            player.setPreviewVolume(index>=0&&index<clips.size()?clips.get(index).volumeOr(originalVolume):originalVolume);
-            player.setBackgroundMusic(backgroundMusic,musicVolume,musicLoop,musicStartSeconds,audioFadeInSeconds,audioFadeOutSeconds,musicClips);
+            if(voiceRecorder!=null){
+                player.setPreviewVolume(0f);
+                player.setBackgroundMusic(null,0f,false,0,0,0,java.util.Collections.emptyList());
+            }else{
+                player.setPreviewVolume(index>=0&&index<clips.size()?clips.get(index).volumeOr(originalVolume):originalVolume);
+                player.setBackgroundMusic(backgroundMusic,musicVolume,musicLoop,musicStartSeconds,audioFadeInSeconds,audioFadeOutSeconds,musicClips);
+            }
             refreshMusicRail();if(musicTailCursor>projectEnd())musicTailCursor=projectEnd()>total()?projectEnd():-1;
         }
         void close(){
@@ -11038,6 +11109,14 @@ public class MainActivity extends Activity {
                 VoiceRecorder rec = new VoiceRecorder();
                 rec.start(MainActivity.this);
                 voiceRecorder = rec;
+                audio();
+                if (editCursor() < total() - 1000) {
+                    if (panel == 3) showPanel(-1);
+                    clearCue();
+                    musicTailCursor = -1;
+                    player.start();
+                    setPlay(true);
+                }
                 updateVoiceButtonUi();
                 handler.removeCallbacks(voiceTicker);
                 handler.postDelayed(voiceTicker, 100);
@@ -11068,25 +11147,29 @@ public class MainActivity extends Activity {
             voiceRecorder = null;
             voiceTapMode = false;
             voiceStopOnUp = false;
+            pause();
+            audio();
             updateVoiceButtonUi();
             if (rec == null) return;
             VoiceRecorder.Result res = rec.stop(commit);
             if (!commit) return;
             if (res == null) {
+                seek(Math.min(total(), voiceStartUs), false);
                 toast("录音时间太短，已取消");
                 return;
             }
-            pause();
             checkpoint("录音配音");
-            AudioPipeline.MusicClip audio = new AudioPipeline.MusicClip(
+            AudioPipeline.MusicClip audioClip = new AudioPipeline.MusicClip(
                     voiceStartUs, 0, res.durationUs, 1.0, 1.0, 1.0f,
                     Uri.fromFile(res.file), res.durationUs
             );
             ArrayList<AudioPipeline.MusicClip> next = new ArrayList<>(musicClips);
-            next.add(audio);
+            next.add(audioClip);
             next.sort(java.util.Comparator.comparingLong(c -> c.at));
             musicExpanded = true;
-            updateMusic(next, next.indexOf(audio));
+            updateMusic(next, next.indexOf(audioClip));
+            long endPos = Math.min(projectEnd(), voiceStartUs + res.durationUs);
+            if (endPos <= total()) seek(endPos, false);
             historyNotice(String.format(java.util.Locale.US, "已录入语音 %.1fs", res.durationUs / 1e6));
         }
         void cancelVoiceRecording() {
@@ -12334,7 +12417,7 @@ public class MainActivity extends Activity {
                 }
             }
             timeline.setPosition(editTime,musicSelected()?-1:index);
-            player.setPreviewVolume(clips.get(index).volumeOr(originalVolume));
+            player.setPreviewVolume(voiceRecorder!=null?0f:clips.get(index).volumeOr(originalVolume));
             boolean audioOnly=musicTailCursor>=0&&projectEnd()>total();
             if(!editingInset){
                 if(!audioOnly)insetLayer.sync((panel==3||lastVisual.cropMode==AnimationEdits.CROP_CUSTOM&&panel==1&&!rotationMode)&&!expanded?null:inset,

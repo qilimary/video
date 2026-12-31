@@ -3344,8 +3344,10 @@ sealed class WaveInRecorder : IDisposable {
     const int SampleRate = 48000;
     const short Channels = 1;
     const short BitsPerSample = 16;
-    const int BufferCount = 4;
-    const int BufferBytes = SampleRate * Channels * (BitsPerSample / 8) / 10; // 100ms
+    const int BytesPerSample = Channels * (BitsPerSample / 8);
+    const int BufferCount = 6;
+    const int BufferBytes = SampleRate * BytesPerSample * 30 / 1000; // 30ms low-latency slices
+    const int FadeSamples = SampleRate * 5 / 1000; // 5ms anti-click fade
 
     [StructLayout(LayoutKind.Sequential)]
     struct WAVEFORMATEX {
@@ -3370,6 +3372,10 @@ sealed class WaveInRecorder : IDisposable {
         public IntPtr reserved;
     }
 
+    static readonly int HdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+    static readonly int OffBytesRecorded = Marshal.OffsetOf(typeof(WAVEHDR), "dwBytesRecorded").ToInt32();
+    static readonly int OffFlags = Marshal.OffsetOf(typeof(WAVEHDR), "dwFlags").ToInt32();
+
     [DllImport("winmm.dll")] static extern uint waveInGetNumDevs();
     [DllImport("winmm.dll")] static extern uint waveInOpen(out IntPtr phwi, uint uDeviceID, ref WAVEFORMATEX pwfx, IntPtr dwCallback, IntPtr dwInstance, uint fdwOpen);
     [DllImport("winmm.dll")] static extern uint waveInPrepareHeader(IntPtr hwi, IntPtr pwh, uint cbwh);
@@ -3383,12 +3389,14 @@ sealed class WaveInRecorder : IDisposable {
     IntPtr handle = IntPtr.Zero;
     ManualResetEvent signal;
     FileStream file;
+    BufferedStream buffered;
     Thread worker;
     readonly byte[][] buffers = new byte[BufferCount][];
     readonly GCHandle[] dataPins = new GCHandle[BufferCount];
     readonly IntPtr[] hdrPtrs = new IntPtr[BufferCount];
     volatile bool stopping;
     long totalBytes;
+    int fadeInDone;
     volatile float peak;
     readonly Stopwatch clock = new Stopwatch();
     public string FilePath { get; private set; }
@@ -3399,8 +3407,9 @@ sealed class WaveInRecorder : IDisposable {
         if (waveInGetNumDevs() == 0) throw new IOException("未检测到可用的麦克风输入设备");
         Directory.CreateDirectory(Path.GetDirectoryName(path));
         FilePath = path;
-        file = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read);
+        file = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 65536, FileOptions.SequentialScan);
         WriteWavHeader(file, 0);
+        buffered = new BufferedStream(file, 65536);
         signal = new ManualResetEvent(false);
 
         var fmt = new WAVEFORMATEX {
@@ -3408,8 +3417,8 @@ sealed class WaveInRecorder : IDisposable {
             nChannels = (ushort)Channels,
             nSamplesPerSec = (uint)SampleRate,
             wBitsPerSample = (ushort)BitsPerSample,
-            nBlockAlign = (ushort)(Channels * (BitsPerSample / 8)),
-            nAvgBytesPerSec = (uint)(SampleRate * Channels * (BitsPerSample / 8)),
+            nBlockAlign = (ushort)BytesPerSample,
+            nAvgBytesPerSec = (uint)(SampleRate * BytesPerSample),
             cbSize = 0
         };
 
@@ -3419,16 +3428,15 @@ sealed class WaveInRecorder : IDisposable {
             throw new IOException("无法打开麦克风（错误码 " + rc + "）");
         }
 
-        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         try {
             for (int i = 0; i < BufferCount; i++) {
                 buffers[i] = new byte[BufferBytes];
                 dataPins[i] = GCHandle.Alloc(buffers[i], GCHandleType.Pinned);
-                hdrPtrs[i] = Marshal.AllocHGlobal(hdrSize);
+                hdrPtrs[i] = Marshal.AllocHGlobal(HdrSize);
                 var hdr = new WAVEHDR { lpData = dataPins[i].AddrOfPinnedObject(), dwBufferLength = (uint)BufferBytes };
                 Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
-                if (waveInPrepareHeader(handle, hdrPtrs[i], (uint)hdrSize) != 0) throw new IOException("麦克风缓冲区准备失败");
-                if (waveInAddBuffer(handle, hdrPtrs[i], (uint)hdrSize) != 0) throw new IOException("麦克风缓冲区入队失败");
+                if (waveInPrepareHeader(handle, hdrPtrs[i], (uint)HdrSize) != 0) throw new IOException("麦克风缓冲区准备失败");
+                if (waveInAddBuffer(handle, hdrPtrs[i], (uint)HdrSize) != 0) throw new IOException("麦克风缓冲区入队失败");
             }
             if (waveInStart(handle) != 0) throw new IOException("无法启动麦克风录音");
         } catch {
@@ -3437,42 +3445,48 @@ sealed class WaveInRecorder : IDisposable {
         }
 
         clock.Restart();
-        worker = new Thread(Pump) { IsBackground = true, Name = "VoiceRecorder" };
+        worker = new Thread(Pump) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "VoiceRecorder" };
         worker.Start();
     }
 
     void Pump() {
-        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         while (!stopping) {
-            signal.WaitOne(60);
+            signal.WaitOne(25);
             signal.Reset();
-            FlushDoneBuffers(hdrSize, true);
+            FlushDoneBuffers(true);
         }
-        FlushDoneBuffers(hdrSize, false);
+        FlushDoneBuffers(false);
     }
 
-    void FlushDoneBuffers(int hdrSize, bool requeue) {
+    void FlushDoneBuffers(bool requeue) {
         for (int i = 0; i < BufferCount; i++) {
-            if (hdrPtrs[i] == IntPtr.Zero) continue;
-            var hdr = (WAVEHDR)Marshal.PtrToStructure(hdrPtrs[i], typeof(WAVEHDR));
-            if ((hdr.dwFlags & WHDR_DONE) == 0) continue;
-            int n = (int)hdr.dwBytesRecorded;
-            if (n > 0 && file != null) {
-                file.Write(buffers[i], 0, n);
-                Interlocked.Add(ref totalBytes, n);
+            IntPtr hp = hdrPtrs[i];
+            if (hp == IntPtr.Zero) continue;
+            uint flags = unchecked((uint)Marshal.ReadInt32(hp, OffFlags));
+            if ((flags & WHDR_DONE) == 0) continue;
+            int n = Marshal.ReadInt32(hp, OffBytesRecorded);
+            if (n > 0 && buffered != null) {
+                byte[] buf = buffers[i];
                 int maxAbs = 0;
                 for (int k = 0; k + 1 < n; k += 2) {
-                    int sample = (short)(buffers[i][k] | (buffers[i][k + 1] << 8));
+                    int sample = (short)(buf[k] | (buf[k + 1] << 8));
+                    if (fadeInDone < FadeSamples) {
+                        sample = sample * fadeInDone / FadeSamples;
+                        buf[k] = (byte)(sample & 0xFF);
+                        buf[k + 1] = (byte)((sample >> 8) & 0xFF);
+                        fadeInDone++;
+                    }
                     int abs = sample < 0 ? -sample : sample;
                     if (abs > maxAbs) maxAbs = abs;
                 }
                 peak = Math.Min(1f, maxAbs / 32768f);
+                buffered.Write(buf, 0, n);
+                Interlocked.Add(ref totalBytes, n);
             }
             if (requeue && !stopping && handle != IntPtr.Zero) {
-                hdr.dwBytesRecorded = 0;
-                hdr.dwFlags &= ~WHDR_DONE;
-                Marshal.StructureToPtr(hdr, hdrPtrs[i], false);
-                waveInAddBuffer(handle, hdrPtrs[i], (uint)hdrSize);
+                Marshal.WriteInt32(hp, OffBytesRecorded, 0);
+                Marshal.WriteInt32(hp, OffFlags, unchecked((int)(flags & ~WHDR_DONE)));
+                waveInAddBuffer(handle, hp, (uint)HdrSize);
             }
         }
     }
@@ -3485,20 +3499,19 @@ sealed class WaveInRecorder : IDisposable {
             try { waveInReset(handle); } catch (Exception) { }
         }
         if (signal != null) { try { signal.Set(); } catch (Exception) { } }
-        if (worker != null) { try { worker.Join(2000); } catch (Exception) { } worker = null; }
+        if (worker != null) { try { worker.Join(1500); } catch (Exception) { } worker = null; }
         long bytes = Interlocked.Read(ref totalBytes);
-        double duration = (double)bytes / (SampleRate * Channels * (BitsPerSample / 8));
-        bool valid = keepFile && bytes >= SampleRate * Channels * (BitsPerSample / 8) * 0.15;
+        double duration = (double)bytes / (SampleRate * BytesPerSample);
+        bool valid = keepFile && bytes >= SampleRate * BytesPerSample * 0.15;
         Cleanup(!valid);
         return valid ? duration : 0;
     }
 
     void Cleanup(bool deleteFile) {
-        int hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         if (handle != IntPtr.Zero) {
             for (int i = 0; i < BufferCount; i++) {
                 if (hdrPtrs[i] != IntPtr.Zero) {
-                    try { waveInUnprepareHeader(handle, hdrPtrs[i], (uint)hdrSize); } catch (Exception) { }
+                    try { waveInUnprepareHeader(handle, hdrPtrs[i], (uint)HdrSize); } catch (Exception) { }
                 }
             }
             try { waveInClose(handle); } catch (Exception) { }
@@ -3508,12 +3521,18 @@ sealed class WaveInRecorder : IDisposable {
             if (hdrPtrs[i] != IntPtr.Zero) { Marshal.FreeHGlobal(hdrPtrs[i]); hdrPtrs[i] = IntPtr.Zero; }
             if (dataPins[i].IsAllocated) dataPins[i].Free();
         }
+        if (buffered != null) {
+            try { buffered.Flush(); } catch (Exception) { }
+            try { buffered.Dispose(); } catch (Exception) { }
+            buffered = null;
+        }
         if (file != null) {
             try {
                 if (!deleteFile) {
-                    file.Flush();
+                    long dataLen = Math.Max(0, Interlocked.Read(ref totalBytes));
+                    ApplyTailFadeOut(file, dataLen);
                     file.Seek(0, SeekOrigin.Begin);
-                    WriteWavHeader(file, (uint)Math.Min(uint.MaxValue - 36, Math.Max(0, Interlocked.Read(ref totalBytes))));
+                    WriteWavHeader(file, (uint)Math.Min(uint.MaxValue - 36, dataLen));
                     file.Flush();
                 }
             } catch (Exception) { }
@@ -3526,6 +3545,24 @@ sealed class WaveInRecorder : IDisposable {
         }
     }
 
+    static void ApplyTailFadeOut(FileStream fs, long dataLen) {
+        int fadeBytes = (int)Math.Min(dataLen & ~1L, FadeSamples * BytesPerSample);
+        if (fadeBytes < 4) return;
+        long offset = 44L + dataLen - fadeBytes;
+        byte[] tail = new byte[fadeBytes];
+        fs.Seek(offset, SeekOrigin.Begin);
+        int read = fs.Read(tail, 0, fadeBytes);
+        int samples = read / 2;
+        for (int i = 0; i < samples; i++) {
+            int s = (short)(tail[i * 2] | (tail[i * 2 + 1] << 8));
+            s = s * (samples - 1 - i) / samples;
+            tail[i * 2] = (byte)(s & 0xFF);
+            tail[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        fs.Seek(offset, SeekOrigin.Begin);
+        fs.Write(tail, 0, read);
+    }
+
     static void WriteWavHeader(Stream s, uint dataLen) {
         using (var bw = new BinaryWriter(s, Encoding.ASCII, true)) {
             bw.Write(Encoding.ASCII.GetBytes("RIFF"));
@@ -3536,8 +3573,8 @@ sealed class WaveInRecorder : IDisposable {
             bw.Write((ushort)1);
             bw.Write((ushort)Channels);
             bw.Write((uint)SampleRate);
-            bw.Write((uint)(SampleRate * Channels * (BitsPerSample / 8)));
-            bw.Write((ushort)(Channels * (BitsPerSample / 8)));
+            bw.Write((uint)(SampleRate * BytesPerSample));
+            bw.Write((ushort)BytesPerSample);
             bw.Write((ushort)BitsPerSample);
             bw.Write(Encoding.ASCII.GetBytes("data"));
             bw.Write(dataLen);
@@ -6749,6 +6786,7 @@ sealed class Studio {
     void CloseTracks(){foreach(var player in voices.Values)player.Close();voices.Clear();}
     readonly List<Detached> expiredVoices=new List<Detached>();
     void TrackSound(){
+        if(voiceRecorder!=null){CloseTracks();return;}
         expiredVoices.Clear();
         foreach(var t in voices.Keys)
             if(!playing||Global<t.At||Global>=t.At+t.Length/t.Rate||!project.Tracks.Contains(t))expiredVoices.Add(t);
@@ -6832,6 +6870,14 @@ sealed class Studio {
             var rec=new WaveInRecorder();
             rec.Start(wav);
             voiceRecorder=rec;
+            player.IsMuted=true;
+            bg.IsMuted=true;
+            CloseTracks();
+            if(Active!=null&&Global<Total-.001){
+                selectedTitleCue=null;EndSpot();Draw();seekTimer.Stop();cropping=false;
+                playing=true;playStart=position;watch.Restart();
+                Preview(true);ticker.Start();B("play").Content="暂停";
+            }
             voiceTimer.Start();
             UpdateVoiceUi();
         }catch(Exception ex){
@@ -6859,7 +6905,7 @@ sealed class Studio {
         icon.Stroke=Brushes.White;
         label.Text=mmss;
         bool held=!voiceTapMode&&(DateTime.UtcNow-voiceDownAt).TotalMilliseconds>=350;
-        T("status").Text="正在录音  "+mmss+(held?"（松手停止）":"（松手继续，再点停止）");
+        T("status").Text="正在录音  "+mmss+(held?"（松手停止 · 画面同步静音播放中）":"（松手继续，再点停止 · 画面同步静音播放中）");
     }
 
     void StopVoiceRecord(bool commit){
@@ -6868,12 +6914,16 @@ sealed class Studio {
         voiceRecorder=null;
         voiceTapMode=false;
         voiceStopOnUp=false;
+        Pause();
+        player.IsMuted=false;
+        bg.IsMuted=false;
         UpdateVoiceUi();
         if(rec==null)return;
         double dur=0;
         try{dur=rec.Stop(commit);}catch(Exception ex){Error(ex);return;}
         if(!commit)return;
         if(dur<.15){
+            Seek(voiceStartAt);
             T("status").Text="录音时间太短，已取消";
             return;
         }
@@ -6889,6 +6939,7 @@ sealed class Studio {
             Reverse=false
         });
         Refresh(current,position);
+        Seek(Math.Min(Total,voiceStartAt+dur));
         T("status").Text="已录入语音 "+Short(dur)+"s（已添加到独立音轨）";
     }
 
@@ -9206,7 +9257,7 @@ sealed class Studio {
         }
     }
     void SyncMusic(){
-        if(!playing||string.IsNullOrEmpty(project.Music)){if(bgm!=null)bg.Pause();return;}
+        if(voiceRecorder!=null||!playing||string.IsNullOrEmpty(project.Music)){if(bgm!=null)bg.Pause();return;}
         if(!Same(bgm,project.Music)){bgm=project.Music;bg.Open(new Uri(bgm));}
         bg.Volume=project.Gain;
         if(bg.NaturalDuration.HasTimeSpan&&bg.NaturalDuration.TimeSpan.TotalSeconds>0)
