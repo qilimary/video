@@ -8973,9 +8973,9 @@ public class MainActivity extends Activity {
         final Button textTool=option("文字",Kind.LETTER,()->{if(tool==8)select(-1);else{if(!words.empty())chosenWord=words.cues.get(words.cues.size()-1);select(8);if(words.empty())editWord(null);}});
         final Button doodleTool=option("涂鸦",Kind.DOODLE,()->toggle(9));
         final Button liquifyTool=option("P图",Kind.LIQUIFY,()->toggle(10));
-        final Button overlayTool=option("重叠",Kind.OVERLAY,()->{boolean open=tool!=11;toggle(11);if(open&&overlayLayers.size()<=1)openOverlayMenu();});
         final PhotoOverlayLayer overlayLayer=new PhotoOverlayLayer(MainActivity.this);
         final ArrayList<PhotoOverlayLayer.Item> overlayLayers=new ArrayList<>();
+        final Button overlayTool=option("重叠",Kind.OVERLAY,()->{boolean open=tool!=11;toggle(11);if(open&&overlayLayers.size()<=1)openOverlayMenu();});
         int selectedOverlay=-1;
         final LinearLayout overlayPanel=column();
         final LinearLayout overlayChips=horizontalRow();
