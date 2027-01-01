@@ -28,6 +28,219 @@ final class ExposureRecord {
     }
 }
 ''',
+    'app/src/main/java/com/qi/formatconverter/PhotoOverlayLayer.java': r'''package com.qi.formatconverter;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.net.Uri;
+import android.view.View;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** High-performance hardware-accelerated multi-image overlay compositor & view (zero per-frame allocations). */
+final class PhotoOverlayLayer extends View {
+    static final class Item {
+        final boolean isBase;
+        final Uri source;
+        final String name;
+        final Bitmap preview;
+        final float aspect;
+        float cx, cy;
+        float widthFrac, heightFrac;
+        float scale;
+
+        Item(boolean isBase, Uri source, String name, Bitmap preview, float aspect,
+             float cx, float cy, float widthFrac, float heightFrac, float scale) {
+            this.isBase = isBase;
+            this.source = source;
+            this.name = name;
+            this.preview = preview;
+            this.aspect = Math.max(0.05f, aspect);
+            this.cx = cx;
+            this.cy = cy;
+            this.widthFrac = widthFrac;
+            this.heightFrac = heightFrac;
+            this.scale = scale;
+        }
+
+        Item copy() {
+            return new Item(isBase, source, name, preview, aspect, cx, cy, widthFrac, heightFrac, scale);
+        }
+
+        static Item createBase(float canvasAspect) {
+            return new Item(true, null, "底图", null, Math.max(0.05f, canvasAspect), 0.5f, 0.5f, 1f, 1f, 1f);
+        }
+
+        static Item createOverlay(Uri uri, String name, Bitmap preview, float canvasAspect) {
+            float ca = Math.max(0.05f, canvasAspect);
+            float ia = (preview != null && preview.getHeight() > 0)
+                    ? preview.getWidth() / (float) preview.getHeight() : 1f;
+            float wf, hf;
+            if (ia < 0.78f) {
+                // Tall / long image: fit full canvas height (顶格完整显示)
+                hf = 1f;
+                wf = ia / ca;
+                if (wf > 1f) {
+                    wf = 1f;
+                    hf = ca / Math.max(0.05f, ia);
+                }
+            } else {
+                wf = 0.62f;
+                hf = wf * ca / Math.max(0.05f, ia);
+                if (hf > 0.62f) {
+                    hf = 0.62f;
+                    wf = hf * ia / ca;
+                }
+            }
+            return new Item(false, uri, name != null && !name.isEmpty() ? name : "叠图",
+                    preview, ia, 0.5f, 0.5f, wf, hf, 1f);
+        }
+
+        void boundsIn(RectF canvas, RectF out) {
+            float w = Math.max(2f, canvas.width() * widthFrac * scale);
+            float h = Math.max(2f, canvas.height() * heightFrac * scale);
+            float l = canvas.left + cx * canvas.width() - w * 0.5f;
+            float t = canvas.top + cy * canvas.height() - h * 0.5f;
+            out.set(l, t, l + w, t + h);
+        }
+    }
+
+    private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeInkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Matrix drawMatrix = new Matrix();
+    private final RectF canvasBounds = new RectF();
+    private final RectF layerRect = new RectF();
+    private final RectF closeRect = new RectF();
+    private final float density;
+
+    private Bitmap baseBitmap;
+    private List<Item> items = new ArrayList<>();
+    private int selectedIndex = -1;
+    private boolean editing;
+
+    PhotoOverlayLayer(Context context) {
+        super(context);
+        density = context.getResources().getDisplayMetrics().density;
+        borderPaint.setStyle(Paint.Style.STROKE);
+        borderPaint.setColor(0xFFC0B8FF);
+        borderPaint.setStrokeWidth(2f * density);
+        badgeBgPaint.setStyle(Paint.Style.FILL);
+        badgeBgPaint.setColor(0xEE282638);
+        badgeInkPaint.setStyle(Paint.Style.STROKE);
+        badgeInkPaint.setColor(Color.WHITE);
+        badgeInkPaint.setStrokeWidth(1.8f * density);
+        badgeInkPaint.setStrokeCap(Paint.Cap.ROUND);
+    }
+
+    void display(Bitmap base, List<Item> list, int selected, boolean editMode, RectF bounds) {
+        this.baseBitmap = base;
+        this.items = list;
+        this.selectedIndex = selected;
+        this.editing = editMode;
+        if (bounds != null) canvasBounds.set(bounds);
+        else canvasBounds.setEmpty();
+        invalidate();
+    }
+
+    int hitTest(float x, float y) {
+        if (canvasBounds.isEmpty() || items == null) return -1;
+        for (int i = items.size() - 1; i >= 0; i--) {
+            items.get(i).boundsIn(canvasBounds, layerRect);
+            if (layerRect.contains(x, y)) return i;
+        }
+        return -1;
+    }
+
+    boolean hitCloseBadge(float x, float y) {
+        return editing && selectedIndex >= 0 && selectedIndex < items.size()
+                && !items.get(selectedIndex).isBase && !closeRect.isEmpty()
+                && closeRect.contains(x, y);
+    }
+
+    @Override
+    protected void onDraw(Canvas c) {
+        closeRect.setEmpty();
+        if (canvasBounds.isEmpty() || items == null || items.size() <= 1) return;
+        c.save();
+        c.clipRect(canvasBounds);
+        for (int i = 0; i < items.size(); i++) {
+            Item item = items.get(i);
+            Bitmap bmp = item.isBase ? baseBitmap : item.preview;
+            if (bmp == null || bmp.isRecycled()) continue;
+            item.boundsIn(canvasBounds, layerRect);
+            drawMatrix.reset();
+            drawMatrix.postScale(layerRect.width() / bmp.getWidth(), layerRect.height() / bmp.getHeight());
+            drawMatrix.postTranslate(layerRect.left, layerRect.top);
+            c.drawBitmap(bmp, drawMatrix, bmpPaint);
+        }
+        c.restore();
+
+        if (editing && selectedIndex >= 0 && selectedIndex < items.size()) {
+            Item sel = items.get(selectedIndex);
+            sel.boundsIn(canvasBounds, layerRect);
+            c.drawRect(layerRect, borderPaint);
+            if (!sel.isBase) {
+                float r = 12f * density;
+                float bx = Math.max(r + 2f, Math.min(getWidth() - r - 2f, layerRect.right));
+                float by = Math.max(r + 2f, Math.min(getHeight() - r - 2f, layerRect.top));
+                closeRect.set(bx - r * 1.4f, by - r * 1.4f, bx + r * 1.4f, by + r * 1.4f);
+                c.drawCircle(bx, by, r, badgeBgPaint);
+                c.drawCircle(bx, by, r, borderPaint);
+                float d = 4.5f * density;
+                c.drawLine(bx - d, by - d, bx + d, by + d, badgeInkPaint);
+                c.drawLine(bx - d, by + d, bx + d, by - d, badgeInkPaint);
+            }
+        }
+    }
+
+    static Bitmap bake(Context context, Bitmap baseBmp, List<Item> layers) {
+        if (baseBmp == null || layers == null || layers.size() <= 1) return baseBmp;
+        int w = baseBmp.getWidth(), h = baseBmp.getHeight();
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        canvas.drawColor(Color.BLACK);
+        Paint p = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+        Matrix m = new Matrix();
+        RectF full = new RectF(0, 0, w, h);
+        RectF rect = new RectF();
+        int maxEdge = Math.max(2048, Math.max(w, h));
+        for (int i = 0; i < layers.size(); i++) {
+            Item item = layers.get(i);
+            Bitmap src = null;
+            boolean recycleAfter = false;
+            if (item.isBase) {
+                src = baseBmp;
+            } else if (item.source != null) {
+                try {
+                    src = TimedMedia.photo(context, item.source, maxEdge, maxEdge, null);
+                    recycleAfter = (src != null);
+                } catch (Exception | OutOfMemoryError ignored) {
+                    src = item.preview;
+                }
+            } else {
+                src = item.preview;
+            }
+            if (src != null && !src.isRecycled()) {
+                item.boundsIn(full, rect);
+                m.reset();
+                m.postScale(rect.width() / src.getWidth(), rect.height() / src.getHeight());
+                m.postTranslate(rect.left, rect.top);
+                canvas.drawBitmap(src, m, p);
+                if (recycleAfter) src.recycle();
+            }
+        }
+        return out;
+    }
+}
+''',
     'app/src/main/java/com/qi/formatconverter/VoiceRecorder.java': r'''package com.qi.formatconverter;
 
 import android.content.Context;
@@ -8321,6 +8534,7 @@ public class MainActivity extends Activity {
         if(requestCode==REQUEST_DOC_SCAN_CAMERA){if(docScanDialog!=null)docScanDialog.onCameraCaptured(resultCode==RESULT_OK);return;}
         if(requestCode==REQUEST_PHOTO_SAVE){if(photos!=null)photos.destination(resultCode==RESULT_OK&&data!=null?data.getData():null);return;}
         if(requestCode==REQUEST_PHOTOS){if(photos!=null)photos.receive(resultCode==RESULT_OK?data:null);return;}
+        if(requestCode==REQUEST_PHOTO_OVERLAY){if(photos!=null)photos.receiveOverlay(resultCode==RESULT_OK?data:null);return;}
         if(requestCode==REQUEST_COLLAGE){if(collageEditor!=null&&resultCode==RESULT_OK&&data!=null){List<Uri> uris=new ArrayList<>();ClipData clips=data.getClipData();if(clips!=null){for(int i=0;i<clips.getItemCount();i++)uris.add(clips.getItemAt(i).getUri());}else if(data.getData()!=null)uris.add(data.getData());collageEditor.load(uris);}return;}
         if(requestCode==REQUEST_INSET){
             if(movieEditor!=null&&resultCode==RESULT_OK&&data!=null&&data.getData()!=null)movieEditor.loadInset(data.getData());
@@ -8475,7 +8689,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022;
+    private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022,REQUEST_PHOTO_OVERLAY=1023;
     private Button photoButton;
     private PhotoEditor photos;
     private void openPhotos(){
@@ -8703,7 +8917,7 @@ public class MainActivity extends Activity {
             base.addView(workspace,new LinearLayout.LayoutParams(-1,0,1));
             workspace.addView(imageArea,new LinearLayout.LayoutParams(-1,0,1));
             workspace.addView(bottomPanel,matchWrap());bottomPanel.setGravity(Gravity.CENTER_VERTICAL);
-            deck.setMotionEventSplittingEnabled(false);deck.setBackgroundColor(0xFF101114);deck.addView(next,-1,-1);deck.addView(current,-1,-1);deck.addView(liquifyLayer,-1,-1);deck.addView(doodleLayer,-1,-1);deck.addView(crop,-1,-1);deck.addView(guide,-1,-1);
+            deck.setMotionEventSplittingEnabled(false);deck.setBackgroundColor(0xFF101114);deck.addView(next,-1,-1);deck.addView(current,-1,-1);deck.addView(liquifyLayer,-1,-1);deck.addView(overlayLayer,-1,-1);deck.addView(doodleLayer,-1,-1);deck.addView(crop,-1,-1);deck.addView(guide,-1,-1);
             guide.photoMode=true;
             guide.closeMark.remove=()->{if(!moving&&!saving&&spotSelected&&(tool==6||tool==7))removePhotoSpot();};
             lettering.photoMode=true;
@@ -8759,6 +8973,18 @@ public class MainActivity extends Activity {
         final Button textTool=option("文字",Kind.LETTER,()->{if(tool==8)select(-1);else{if(!words.empty())chosenWord=words.cues.get(words.cues.size()-1);select(8);if(words.empty())editWord(null);}});
         final Button doodleTool=option("涂鸦",Kind.DOODLE,()->toggle(9));
         final Button liquifyTool=option("P图",Kind.LIQUIFY,()->toggle(10));
+        final Button overlayTool=option("重叠",Kind.OVERLAY,()->{boolean open=tool!=11;toggle(11);if(open&&overlayLayers.size()<=1)openOverlayMenu();});
+        final PhotoOverlayLayer overlayLayer=new PhotoOverlayLayer(MainActivity.this);
+        final ArrayList<PhotoOverlayLayer.Item> overlayLayers=new ArrayList<>();
+        int selectedOverlay=-1;
+        final LinearLayout overlayPanel=column();
+        final LinearLayout overlayChips=horizontalRow();
+        final Button overlayAddBtn=tool("＋ 添加叠图",this::openOverlayMenu);
+        final Button overlaySwapBtn=tool("切换层级",this::swapOverlayLayer);
+        final Button overlayDelBtn=tool("删除当前",this::deleteSelectedOverlay);
+        boolean overlayDragging,overlayPinching,overlayGestureMarked;
+        float overlayLastX,overlayLastY,overlayLastSpan;
+        int overlayActivePtr=-1;
         final LiquifyWarp.Layer liquifyLayer=new LiquifyWarp.Layer(MainActivity.this);
         final ArrayList<LiquifyWarp> liquifies=new ArrayList<>();
         final java.util.ArrayDeque<ArrayList<LiquifyWarp>> liquifyPast=new java.util.ArrayDeque<>(),liquifyFuture=new java.util.ArrayDeque<>();
@@ -8823,6 +9049,193 @@ public class MainActivity extends Activity {
                     available(clearLiquify,!liquifies.isEmpty());
                     syncLiquify();
                 }
+            }
+            return true;
+        }
+        ArrayList<PhotoOverlayLayer.Item> copyOverlays(){
+            ArrayList<PhotoOverlayLayer.Item> out=new ArrayList<>(overlayLayers.size());
+            for(PhotoOverlayLayer.Item it:overlayLayers)out.add(it.copy());
+            return out;
+        }
+        void ensureBaseOverlay(){
+            if(overlayLayers.isEmpty()&&shown!=null){
+                float ca=shown.getHeight()>0?shown.getWidth()/(float)shown.getHeight():1f;
+                overlayLayers.add(PhotoOverlayLayer.Item.createBase(ca));
+                selectedOverlay=0;
+            }
+        }
+        void openOverlayMenu(){
+            if(saving||moving||shown==null)return;
+            String[] choices={"从相册导入","从已添加图片选择"};
+            new AlertDialog.Builder(MainActivity.this).setTitle("添加重叠图片")
+                    .setItems(choices,(d,which)->{
+                        if(which==0)pickOverlayFromGallery();
+                        else pickOverlayFromExisting();
+                    }).show();
+        }
+        void pickOverlayFromGallery(){
+            if(Build.VERSION.SDK_INT>=33){
+                Intent pick=new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES);
+                pick.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,android.provider.MediaStore.getPickImagesMaxLimit());
+                try{startActivityForResult(pick,REQUEST_PHOTO_OVERLAY);return;}
+                catch(android.content.ActivityNotFoundException ignored){}
+            }
+            Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            try{startActivityForResult(pick,REQUEST_PHOTO_OVERLAY);}
+            catch(android.content.ActivityNotFoundException e){toast("找不到相册或文件选择器");}
+        }
+        void pickOverlayFromExisting(){
+            ArrayList<SelectedItem> pool=new ArrayList<>();
+            for(SelectedItem it:items)if(it!=null&&it.uri!=null)pool.add(it);
+            for(SelectedItem it:selectedItems)if(it!=null&&it.uri!=null&&!it.isVideo()&&!pool.contains(it))pool.add(it);
+            if(pool.isEmpty()){toast("当前没有可选图片");return;}
+            String[] names=new String[pool.size()];
+            for(int i=0;i<pool.size();i++)names[i]=(i+1)+". "+(pool.get(i).name!=null?pool.get(i).name:"图片");
+            new AlertDialog.Builder(MainActivity.this).setTitle("选择已添加的图片")
+                    .setItems(names,(d,which)->addOverlayUris(Collections.singletonList(pool.get(which).uri))).show();
+        }
+        void receiveOverlay(Intent data){
+            if(data==null||closed)return;
+            ArrayList<Uri> uris=new ArrayList<>();
+            ClipData clip=data.getClipData();
+            if(clip!=null)for(int i=0;i<clip.getItemCount();i++){Uri u=clip.getItemAt(i).getUri();if(u!=null)uris.add(u);}
+            else if(data.getData()!=null)uris.add(data.getData());
+            addOverlayUris(uris);
+        }
+        void addOverlayUris(List<Uri> uris){
+            if(uris==null||uris.isEmpty()||shown==null)return;
+            final float ca=shown.getHeight()>0?shown.getWidth()/(float)shown.getHeight():1f;
+            worker.execute(()->{
+                ArrayList<PhotoOverlayLayer.Item> added=new ArrayList<>();
+                for(Uri u:uris){
+                    try{
+                        Bitmap bmp=TimedMedia.photo(MainActivity.this,u,1600,1600,null);
+                        if(bmp==null)continue;
+                        String name=queryDisplayName(u);
+                        if(name!=null&&name.contains("."))name=name.substring(0,name.lastIndexOf('.'));
+                        added.add(PhotoOverlayLayer.Item.createOverlay(u,name,bmp,ca));
+                    }catch(Exception|OutOfMemoryError ignored){}
+                }
+                runOnUiThread(()->{
+                    if(closed||added.isEmpty())return;
+                    remember();
+                    ensureBaseOverlay();
+                    for(PhotoOverlayLayer.Item it:added){
+                        overlayLayers.add(it);
+                        selectedOverlay=overlayLayers.size()-1;
+                    }
+                    select(11);
+                });
+            });
+        }
+        void swapOverlayLayer(){
+            if(overlayLayers.size()<=1)return;
+            if(selectedOverlay<0||selectedOverlay>=overlayLayers.size())selectedOverlay=overlayLayers.size()-1;
+            int target=selectedOverlay==overlayLayers.size()-1?selectedOverlay-1:selectedOverlay+1;
+            if(target<0||target>=overlayLayers.size())return;
+            remember();
+            PhotoOverlayLayer.Item tmp=overlayLayers.get(selectedOverlay);
+            overlayLayers.set(selectedOverlay,overlayLayers.get(target));
+            overlayLayers.set(target,tmp);
+            selectedOverlay=target;
+            syncOverlays();
+        }
+        void deleteSelectedOverlay(){
+            if(selectedOverlay<0||selectedOverlay>=overlayLayers.size()||overlayLayers.get(selectedOverlay).isBase)return;
+            remember();
+            overlayLayers.remove(selectedOverlay);
+            if(overlayLayers.size()<=1){overlayLayers.clear();selectedOverlay=-1;}
+            else selectedOverlay=Math.min(selectedOverlay,overlayLayers.size()-1);
+            syncOverlays();
+        }
+        void syncOverlays(){
+            boolean active=!inFrame()&&shown!=null&&overlayLayers.size()>1;
+            overlayLayer.setVisibility(active?View.VISIBLE:View.GONE);
+            if(active){
+                current.setVisibility(View.INVISIBLE);
+                overlayLayer.display(shown,overlayLayers,selectedOverlay,tool==11,bounds());
+            }else if(liquifyLayer.getVisibility()!=View.VISIBLE){
+                current.setVisibility(View.VISIBLE);
+            }
+            available(overlaySwapBtn,overlayLayers.size()>1);
+            available(overlayDelBtn,selectedOverlay>=0&&selectedOverlay<overlayLayers.size()&&!overlayLayers.get(selectedOverlay).isBase);
+            overlayChips.removeAllViews();
+            for(int i=0;i<overlayLayers.size();i++){
+                final int idx=i;
+                PhotoOverlayLayer.Item it=overlayLayers.get(i);
+                String lbl=(i+1)+"."+(it.isBase?"底图":(it.name.length()>7?it.name.substring(0,7)+"…":it.name));
+                Button chip=tool(lbl,()->{selectedOverlay=idx;syncOverlays();});
+                chip.setPadding(dp(8),0,dp(8),0);
+                if(i==selectedOverlay){chip.setBackground(touch(accent,10));chip.setTextColor(0xFF201C44);}
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(28));
+                if(i>0)lp.setMarginStart(dp(6));
+                overlayChips.addView(chip,lp);
+            }
+        }
+        boolean touchPhotoOverlay(MotionEvent e){
+            if(overlayLayers.size()<=1||shown==null)return true;
+            RectF b=bounds();if(b.width()<1||b.height()<1)return true;
+            int a=e.getActionMasked();
+            if(a==MotionEvent.ACTION_DOWN){
+                if(overlayLayer.hitCloseBadge(e.getX(),e.getY())){deleteSelectedOverlay();return true;}
+                int hit=overlayLayer.hitTest(e.getX(),e.getY());
+                if(hit>=0&&hit!=selectedOverlay){selectedOverlay=hit;syncOverlays();}
+                overlayDragging=selectedOverlay>=0&&selectedOverlay<overlayLayers.size();
+                overlayPinching=false;overlayGestureMarked=false;
+                overlayActivePtr=e.getPointerId(0);
+                overlayLastX=e.getX();overlayLastY=e.getY();
+                return true;
+            }
+            if(a==MotionEvent.ACTION_POINTER_DOWN&&e.getPointerCount()>=2&&selectedOverlay>=0&&selectedOverlay<overlayLayers.size()){
+                overlayPinching=true;overlayDragging=false;
+                float dx=e.getX(0)-e.getX(1),dy=e.getY(0)-e.getY(1);
+                overlayLastSpan=Math.max(10f,(float)Math.hypot(dx,dy));
+                overlayLastX=(e.getX(0)+e.getX(1))*0.5f;
+                overlayLastY=(e.getY(0)+e.getY(1))*0.5f;
+                return true;
+            }
+            if(a==MotionEvent.ACTION_MOVE){
+                if(selectedOverlay<0||selectedOverlay>=overlayLayers.size())return true;
+                PhotoOverlayLayer.Item cur=overlayLayers.get(selectedOverlay);
+                if(overlayPinching&&e.getPointerCount()>=2){
+                    float dx=e.getX(0)-e.getX(1),dy=e.getY(0)-e.getY(1);
+                    float span=Math.max(10f,(float)Math.hypot(dx,dy));
+                    float mx=(e.getX(0)+e.getX(1))*0.5f,my=(e.getY(0)+e.getY(1))*0.5f;
+                    if(!overlayGestureMarked){remember();overlayGestureMarked=true;}
+                    cur.scale=Math.max(0.1f,Math.min(8.0f,cur.scale*(span/overlayLastSpan)));
+                    cur.cx=Math.max(-0.5f,Math.min(1.5f,cur.cx+(mx-overlayLastX)/b.width()));
+                    cur.cy=Math.max(-0.5f,Math.min(1.5f,cur.cy+(my-overlayLastY)/b.height()));
+                    overlayLastSpan=span;overlayLastX=mx;overlayLastY=my;
+                    overlayLayer.display(shown,overlayLayers,selectedOverlay,true,b);
+                }else if(overlayDragging&&e.getPointerCount()==1){
+                    int pi=e.findPointerIndex(overlayActivePtr);if(pi<0)pi=0;
+                    float x=e.getX(pi),y=e.getY(pi);
+                    if(!overlayGestureMarked&&Math.hypot(x-overlayLastX,y-overlayLastY)<touchSlop*0.5f)return true;
+                    if(!overlayGestureMarked){remember();overlayGestureMarked=true;}
+                    cur.cx=Math.max(-0.5f,Math.min(1.5f,cur.cx+(x-overlayLastX)/b.width()));
+                    cur.cy=Math.max(-0.5f,Math.min(1.5f,cur.cy+(y-overlayLastY)/b.height()));
+                    overlayLastX=x;overlayLastY=y;
+                    overlayLayer.display(shown,overlayLayers,selectedOverlay,true,b);
+                }
+                return true;
+            }
+            if(a==MotionEvent.ACTION_POINTER_UP){
+                if(e.getPointerCount()<=2){
+                    overlayPinching=false;
+                    int remain=e.getActionIndex()==0?1:0;
+                    if(remain<e.getPointerCount()){
+                        overlayActivePtr=e.getPointerId(remain);
+                        overlayLastX=e.getX(remain);overlayLastY=e.getY(remain);
+                        overlayDragging=true;
+                    }
+                }
+                return true;
+            }
+            if(a==MotionEvent.ACTION_UP||a==MotionEvent.ACTION_CANCEL){
+                overlayDragging=false;overlayPinching=false;overlayGestureMarked=false;overlayActivePtr=-1;
+                return true;
             }
             return true;
         }
@@ -8973,6 +9386,8 @@ public class MainActivity extends Activity {
             final CaptionTrack letteringState=words;
             final ArrayList<DoodleStroke> doodleState=new ArrayList<>(doodles);
             final ArrayList<LiquifyWarp> liquifyState=new ArrayList<>(liquifies);
+            final ArrayList<PhotoOverlayLayer.Item> overlayState=copyOverlays();
+            final int overlaySlot=selectedOverlay;
             final CaptionTrack.Cue selectedWord=chosenWord;
             final int cropMode=cropId,rotateMode=rotateId,blurKind=blurShape,pixelKind=pixelShape;
             void apply(){
@@ -8984,6 +9399,8 @@ public class MainActivity extends Activity {
                 sx=look.blur.x;sy=look.blur.y;mx=mosaic.x;my=mosaic.y;
                 blurRadius=(int)Math.round(look.blur.radius*100);pixelRadius=(int)Math.round(mosaic.radius*100);photoFreeRadius=mosaic.radius;
                 blurShape=blurKind;pixelShape=pixelKind;photoPath=mosaic.path;storedPixels.clear();storedPixels.addAll(regions);pixelSlot=slot;words=letteringState;chosenWord=words.cues.contains(selectedWord)?selectedWord:null;doodles.clear();doodles.addAll(doodleState);activeDoodle=null;liquifies.clear();liquifies.addAll(liquifyState);activeLiquify=null;
+                overlayLayers.clear();for(PhotoOverlayLayer.Item it:overlayState)overlayLayers.add(it.copy());
+                selectedOverlay=overlaySlot>=0&&overlaySlot<overlayLayers.size()?overlaySlot:overlayLayers.size()-1;
             }
         }
         void remember(){
@@ -9030,6 +9447,7 @@ public class MainActivity extends Activity {
             else if(tool==8){words=CaptionTrack.EMPTY;chosenWord=null;}
             else if(tool==9){doodles.clear();activeDoodle=null;}
             else if(tool==10){liquifies.clear();activeLiquify=null;}
+            else if(tool==11){overlayLayers.clear();selectedOverlay=-1;}
             else defaults();
             select(inFrame()?frameTool():tool);
         }
@@ -9153,7 +9571,16 @@ public class MainActivity extends Activity {
             updateDoodlePaletteUi();
             liquifyPanel.addView(brushControl(liquifySizeBar,3,30,liquifyBrushRadius,n->{liquifyBrushRadius=n;},n->{if(shown==null)return;RectF b=bounds();guide.sizeHint(n==0?null:b,(float)(Math.max(0.008,n/100.0/zoom.zoomScale())*Math.min(b.width(),b.height())),Math.max(b.left,Math.min(b.right,zoom.centerX())),Math.max(b.top,Math.min(b.bottom,zoom.centerY())));if(n==0)syncGuide();}),matchWrap());
             editorSlider(liquifyPanel,liquifyPowerBar,"力度",90,liquifyPower-10,10,()->{},(n,user)->{if(user&&!syncing&&!saving&&!moving)liquifyPower=n;},()->{});
-            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel,liquifyPanel})inner.addView(v,matchWrap());
+            LinearLayout overlayActions=horizontalRow();overlayActions.setGravity(Gravity.CENTER_VERTICAL);overlayActions.setPadding(0,dp(2),0,dp(2));
+            overlaySwapBtn.setCompoundDrawables(new EditorIcon(Kind.SWAP_LAYER,ink,dp(18)),null,null,null);overlaySwapBtn.setCompoundDrawablePadding(dp(4));overlaySwapBtn.setPadding(dp(8),0,dp(8),0);
+            overlayActions.addView(overlayAddBtn,new LinearLayout.LayoutParams(0,dp(34),1.1f));
+            LinearLayout.LayoutParams swLp=new LinearLayout.LayoutParams(0,dp(34),1.1f);swLp.setMarginStart(dp(6));overlayActions.addView(overlaySwapBtn,swLp);
+            LinearLayout.LayoutParams dlLp=new LinearLayout.LayoutParams(0,dp(34),0.9f);dlLp.setMarginStart(dp(6));overlayActions.addView(overlayDelBtn,dlLp);
+            overlayPanel.addView(overlayActions,matchWrap());
+            android.widget.HorizontalScrollView chipScroll=new android.widget.HorizontalScrollView(dark);
+            chipScroll.setHorizontalScrollBarEnabled(false);overlayChips.setPadding(0,dp(4),0,dp(2));chipScroll.addView(overlayChips,new FrameLayout.LayoutParams(-2,-2));
+            overlayPanel.addView(chipScroll,matchWrap());
+            LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel,liquifyPanel,overlayPanel})inner.addView(v,matchWrap());
             drawer.addView(inner);inspector.setPadding(dp(9),dp(3),dp(9),dp(6));inspector.setBackgroundColor(0xFF24252E);
             inspector.addView(drawer,new LinearLayout.LayoutParams(-1,0,1));
             controls.setPadding(0,0,0,0);controls.setGravity(Gravity.CENTER_VERTICAL);
@@ -9183,7 +9610,7 @@ public class MainActivity extends Activity {
             controls.addView(photoDone,new LinearLayout.LayoutParams(dp(44),dp(34)));
             inspector.addView(controls,new LinearLayout.LayoutParams(-1,dp(34)));
             bottomPanel.addView(inspector,new LinearLayout.LayoutParams(-1,dp(135)));
-            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,doodleTool,liquifyTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
+            bottomPanel.addView(editorRail(tools,undo,redo,frame,adjust,textTool,doodleTool,liquifyTool,overlayTool,pixelate,focus),new LinearLayout.LayoutParams(-1,dp(68)));
             addRule(bottomPanel);
             Button save=actionButton("保存编辑",true,()->{if(dirty())save(()->{if(returnAfterPhotoSave())close();else load(index);});else toast("尚无更改");});
             Button reset=actionButton("重置",false,this::resetGroup);
@@ -9202,7 +9629,7 @@ public class MainActivity extends Activity {
                 bottomPanel.setLayoutParams(landscape?new LinearLayout.LayoutParams(side,-1):matchWrap());
             }
             int bar=resizeRail(tools,landscape?side:w,h);
-            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?136:tool==10?122:tool==7?142:126;
+            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?136:tool==10?122:tool==11?126:tool==7?142:126;
             int height=h>0?Math.min(dp(desired),Math.max(dp(80),h-bar-dp(landscape?58:items.size()>1?242:182))):dp(desired);
             if(inspector.getLayoutParams().height!=height){inspector.getLayoutParams().height=height;inspector.requestLayout();}
         }
@@ -9230,21 +9657,21 @@ public class MainActivity extends Activity {
             clearLiquify.setVisibility(id==10?View.VISIBLE:View.GONE);available(clearLiquify,!liquifies.isEmpty());
             resetColor.setVisibility(id==0?View.VISIBLE:View.GONE);
             addWord.setVisibility(id==8?View.VISIBLE:View.GONE);changeWord.setVisibility(id==8?View.VISIBLE:View.GONE);
-            actionSpace.setVisibility(id==0||id==8||id==7||id==9||id==10?View.VISIBLE:View.GONE);
+            actionSpace.setVisibility(id==0||id==8||id==7||id==9||id==10||id==11?View.VISIBLE:View.GONE);
             drawer.setVisibility(id==8?View.GONE:View.VISIBLE);
             radius.setProgress(id==6?blurRadius:pixelRadius);
             ((View)bars[6].getParent()).setVisibility(id==6?View.VISIBLE:View.GONE);
             ((View)bars[7].getParent()).setVisibility(id==7?View.VISIBLE:View.GONE);
             geometry.setVisibility(inFrame()?View.VISIBLE:View.GONE);
-            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);doodlePanel.setVisibility(id==9?View.VISIBLE:View.GONE);liquifyPanel.setVisibility(id==10?View.VISIBLE:View.GONE);
+            colors.setVisibility(id==0?View.VISIBLE:View.GONE);effects.setVisibility(id==6||id==7?View.VISIBLE:View.GONE);doodlePanel.setVisibility(id==9?View.VISIBLE:View.GONE);liquifyPanel.setVisibility(id==10?View.VISIBLE:View.GONE);overlayPanel.setVisibility(id==11?View.VISIBLE:View.GONE);
             controls.setVisibility(inFrame()?View.GONE:View.VISIBLE);
             controls.getLayoutParams().height=dp(id==7?30:34);
             photoDone.getLayoutParams().height=dp(id==7?30:34);
             inspector.setVisibility(id==-1?View.GONE:View.VISIBLE);
             icon(frame,Kind.FRAME,inFrame());icon(adjust,Kind.COLOR,id==0);
-            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);icon(doodleTool,Kind.DOODLE,id==9);icon(liquifyTool,Kind.LIQUIFY,id==10);liquifySizeBar.setProgress(liquifyBrushRadius);liquifyPowerBar.setProgress(liquifyPower-10);
+            icon(focus,Kind.FOCUS,id==6);icon(pixelate,Kind.PIXELS,id==7);icon(textTool,Kind.LETTER,id==8);icon(doodleTool,Kind.DOODLE,id==9);icon(liquifyTool,Kind.LIQUIFY,id==10);icon(overlayTool,Kind.OVERLAY,id==11);liquifySizeBar.setProgress(liquifyBrushRadius);liquifyPowerBar.setProgress(liquifyPower-10);
             doodleShadeBar.setProgress(doodleShade);doodleSizeBar.setProgress(doodleBrushRadius);updateDoodlePaletteUi();
-            syncWords();syncDoodles();syncLiquify();
+            syncWords();syncDoodles();syncLiquify();syncOverlays();
             syncing=false;drawer.scrollTo(0,0);workspace.requestLayout();render();
         }
         void syncWords(){
@@ -9310,7 +9737,7 @@ public class MainActivity extends Activity {
         }
         boolean dirty(){
             return angle!=0||flipX||flipY||cropId>0&&cropId<6||!box.full()||
-                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty()||!liquifies.isEmpty();
+                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty()||!liquifies.isEmpty()||overlayLayers.size()>1;
         }
         void refresh(){
             counter.setText(saving?"正在保存…":"图像编辑   "+(index+1)+" / "+items.size());
@@ -9318,7 +9745,7 @@ public class MainActivity extends Activity {
         }
         void load(int i){
             past.clear();future.clear();pixelPast.clear();pixelFuture.clear();doodlePast.clear();doodleFuture.clear();liquifyPast.clear();liquifyFuture.clear();historyButtons();
-            index=i;defaults();zoom.clearZoom();raw=shown=null;move(0);next.setImageDrawable(null);current.setImageDrawable(null);
+            index=i;defaults();overlayLayers.clear();selectedOverlay=-1;zoom.clearZoom();raw=shown=null;move(0);next.setImageDrawable(null);current.setImageDrawable(null);
             select(-1);refresh();
             Bitmap hit=cache.get(items.get(i).uri);
             if(hit!=null){raw=shown=hit;current.setScaleType(ImageView.ScaleType.FIT_CENTER);current.setImageBitmap(hit);}
@@ -9393,7 +9820,7 @@ public class MainActivity extends Activity {
         void layoutImage(){
             syncGuide();
             if(shown==null||deck.getWidth()<1||deck.getHeight()<1)return;
-            syncWords();syncDoodles();syncLiquify();
+            syncWords();syncDoodles();syncLiquify();syncOverlays();
             if(tool!=-2){current.setScaleType(ImageView.ScaleType.FIT_CENTER);return;}
             crop.setVisibility(View.VISIBLE);current.setScaleType(ImageView.ScaleType.MATRIX);
             android.graphics.Matrix matrix=new android.graphics.Matrix();
@@ -9425,6 +9852,7 @@ public class MainActivity extends Activity {
             if(tool==7&&photoBrush&&shown!=null)return drawPhotoBrush(e);
             if(tool==9&&shown!=null)return drawPhotoDoodle(e);
             if(tool==10&&shown!=null)return drawPhotoLiquify(e);
+            if(tool==11&&shown!=null)return touchPhotoOverlay(e);
             if(a==MotionEvent.ACTION_DOWN){
                 down=e.getX();spotDownX=down;spotDownY=e.getY();validPick=false;
                 photoTap.begin(e.getPointerId(0),down,spotDownY,e.getEventTime());
@@ -9505,7 +9933,7 @@ public class MainActivity extends Activity {
             return true;
         }
         void move(float dx){
-            current.setTranslationX(dx);liquifyLayer.setTranslationX(dx);doodleLayer.setTranslationX(dx);lettering.setTranslationX(dx);int k=index+(dx<0?1:-1);
+            current.setTranslationX(dx);liquifyLayer.setTranslationX(dx);overlayLayer.setTranslationX(dx);doodleLayer.setTranslationX(dx);lettering.setTranslationX(dx);int k=index+(dx<0?1:-1);
             if(dx==0||k<0||k>=items.size()){next.setVisibility(View.GONE);return;}
             Uri u=items.get(k).uri;Bitmap b=cache.get(u);next.setImageBitmap(b==null?strip.thumbs.get(u):b);
             next.setVisibility(View.VISIBLE);next.setTranslationX(dx+(dx<0?deck.getWidth():-deck.getWidth()));
@@ -9555,9 +9983,14 @@ public class MainActivity extends Activity {
             SelectedItem source=items.get(index);String name=savedName();
             saving=true;refresh();lockPhotoControls(base,false);
             AnimationEdits e=edit(false);ArrayList<CaptionTrack.Cue> pixels=allPixels();int blurKind=blurShape;CaptionTrack text=words;ArrayList<DoodleStroke> strokes=new ArrayList<>(doodles);ArrayList<LiquifyWarp> warps=new ArrayList<>(liquifies);
+            ArrayList<PhotoOverlayLayer.Item> overlaysSnap=copyOverlays();
             worker.execute(()->{File output=null;Bitmap full=null,result=null;
                 try{
                     full=original(source.uri);result=paint(full,e,pixels,blurKind,text,strokes,warps);
+                    if(overlaysSnap.size()>1){
+                        Bitmap merged=PhotoOverlayLayer.bake(MainActivity.this,result,overlaysSnap);
+                        if(merged!=result){result.recycle();result=merged;}
+                    }
                     File dir=new File(getCacheDir(),"photo-edits");if(!dir.isDirectory()&&!dir.mkdirs())throw new IOException("无法创建编辑缓存");
                     output=File.createTempFile("photo-",".png",dir);
                     try(OutputStream out=new BufferedOutputStream(new FileOutputStream(output),65536)){if(!result.compress(Bitmap.CompressFormat.PNG,100,out))throw new IOException("PNG 编码失败");}
@@ -28783,7 +29216,7 @@ import android.graphics.drawable.Drawable;
 /** Original 24-unit line icons. Paths are built once per control, never per frame. */
 final class EditorIcon extends Drawable {
     enum Kind { DETACH, SPLIT, UNDO, REDO, DELETE, COPY, SPEED, SOUND, CAPTIONS, LETTER, OVERLAY,
-                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, LIQUIFY, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, MIC, REC_STOP, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
+                DURATION, REVERSE, FRAME, COLOR, FOCUS, PIXELS, DOODLE, LIQUIFY, RESET, PLAY, PAUSE, ADD, DONE, PREV, NEXT, EXPAND, EXIT, MIC, REC_STOP, SWAP_LAYER, COLLAGE_VERTICAL, COLLAGE_HORIZONTAL, COLLAGE_GRID, COLLAGE_FREE, COLLAGE_COMIC }
     private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path p=new Path();
     private final int extent;
@@ -28906,6 +29339,9 @@ final class EditorIcon extends Drawable {
             case REC_STOP:
                 p.addCircle(12,12,9f,Path.Direction.CW);
                 box(8.5f,8.5f,15.5f,15.5f,1.5f);break;
+            case SWAP_LAYER:
+                line(7,4,7,19);p.moveTo(4,7);p.lineTo(7,4);p.lineTo(10,7);
+                line(17,20,17,5);p.moveTo(14,17);p.lineTo(17,20);p.lineTo(20,17);break;
         }
     }
     private void line(float x1,float y1,float x2,float y2){p.moveTo(x1,y1);p.lineTo(x2,y2);}

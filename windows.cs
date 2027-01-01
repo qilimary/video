@@ -5200,7 +5200,9 @@ sealed class Studio {
             "M4,12 H20 M12,4 V20",
             "M5,4 H19 M12,4 V20",
             "M4,17 L16,5 Q18,3 20,5 Q22,7 20,9 L8,21 L3,22 Z M14,7 L18,11 M11,21 H21",
-            "M10,13.5 L10,6.5 Q10,4.8 11.6,4.8 Q13.2,4.8 13.2,6.5 L13.2,11.5 Q15.2,10.8 15.8,12.2 Q17.6,11.8 18,13.4 L18,16.5 C18,19.8 15.5,21.5 12.2,21.5 C9.2,21.5 7.5,19.4 6.5,16.8 L5.6,14.5 Q5.2,13.2 6.5,12.8 Q7.6,12.5 8.4,13.6 L10,15.4 M4.2,5.6 A3.6,3.6 0 0 1 7.6,1.9 M16.4,1.9 A3.6,3.6 0 0 1 19.8,5.6"
+            "M10,13.5 L10,6.5 Q10,4.8 11.6,4.8 Q13.2,4.8 13.2,6.5 L13.2,11.5 Q15.2,10.8 15.8,12.2 Q17.6,11.8 18,13.4 L18,16.5 C18,19.8 15.5,21.5 12.2,21.5 C9.2,21.5 7.5,19.4 6.5,16.8 L5.6,14.5 Q5.2,13.2 6.5,12.8 Q7.6,12.5 8.4,13.6 L10,15.4 M4.2,5.6 A3.6,3.6 0 0 1 7.6,1.9 M16.4,1.9 A3.6,3.6 0 0 1 19.8,5.6",
+            "M4,5 H15 V16 H4 Z M9,9 H20 V20 H9 Z",
+            "M7,4 V19 M4,7 L7,4 L10,7 M17,20 V5 M14,17 L17,20 L20,17"
         };
         var group=new StackPanel{Orientation=stacked?Orientation.Vertical:Orientation.Horizontal};
         var glyph=new System.Windows.Shapes.Path{Data=Geometry.Parse(paths[index]),StrokeThickness=index==6?2.1:1.7,
@@ -5239,6 +5241,101 @@ sealed class Studio {
         return Limit(value,-edge,edge);
     }
     static double ViewScale(double n){return double.IsNaN(n)||Math.Abs(n-1)<.025?1:Limit(n,.5,8);}
+    internal sealed class PhotoOverlayItem {
+        public bool IsBase;
+        public string FilePath;
+        public string Name;
+        public BitmapSource Preview;
+        public double Aspect = 1.0;
+        public double Cx = 0.5, Cy = 0.5;
+        public double WidthFrac = 1.0, HeightFrac = 1.0;
+        public double Scale = 1.0;
+
+        public PhotoOverlayItem Clone() {
+            return (PhotoOverlayItem)MemberwiseClone();
+        }
+
+        public static PhotoOverlayItem CreateBase(double canvasAspect) {
+            return new PhotoOverlayItem {
+                IsBase = true, Name = "底图", Aspect = Math.Max(0.05, canvasAspect),
+                Cx = 0.5, Cy = 0.5, WidthFrac = 1.0, HeightFrac = 1.0, Scale = 1.0
+            };
+        }
+
+        public static PhotoOverlayItem CreateOverlay(string path, string name, BitmapSource preview, double canvasAspect) {
+            double imgAspect = preview != null && preview.PixelHeight > 0
+                ? (double)preview.PixelWidth / preview.PixelHeight : 1.0;
+            double wf, hf;
+            if (imgAspect < 0.78) {
+                // Tall / long image: fit full canvas height (顶格完整显示)
+                hf = 1.0;
+                wf = imgAspect / Math.Max(0.05, canvasAspect);
+                if (wf > 1.0) { wf = 1.0; hf = Math.Max(0.05, canvasAspect) / Math.Max(0.05, imgAspect); }
+            } else {
+                // Normal / landscape / square image: balanced centered fit
+                wf = 0.62;
+                hf = wf * Math.Max(0.05, canvasAspect) / Math.Max(0.05, imgAspect);
+                if (hf > 0.62) { hf = 0.62; wf = hf * imgAspect / Math.Max(0.05, canvasAspect); }
+            }
+            return new PhotoOverlayItem {
+                IsBase = false, FilePath = path, Name = name, Preview = preview,
+                Aspect = imgAspect, Cx = 0.5, Cy = 0.5, WidthFrac = wf, HeightFrac = hf, Scale = 1.0
+            };
+        }
+
+        public Rect BoundsIn(Rect canvasBounds) {
+            double w = canvasBounds.Width * WidthFrac * Scale;
+            double h = canvasBounds.Height * HeightFrac * Scale;
+            double x = canvasBounds.Left + Cx * canvasBounds.Width - w / 2.0;
+            double y = canvasBounds.Top + Cy * canvasBounds.Height - h / 2.0;
+            return new Rect(x, y, Math.Max(2, w), Math.Max(2, h));
+        }
+
+        public static BitmapSource LoadPreview(string path, int maxEdge) {
+            var bi = new BitmapImage();
+            bi.BeginInit();
+            bi.CacheOption = BitmapCacheOption.OnLoad;
+            bi.UriSource = new Uri(path);
+            if (maxEdge > 0) bi.DecodePixelWidth = maxEdge;
+            bi.EndInit();
+            bi.Freeze();
+            return bi;
+        }
+
+        public static BitmapSource LoadFull(string path) {
+            var bi = new BitmapImage();
+            bi.BeginInit();
+            bi.CacheOption = BitmapCacheOption.OnLoad;
+            bi.UriSource = new Uri(path);
+            bi.EndInit();
+            bi.Freeze();
+            return bi;
+        }
+
+        public static void Bake(string basePngPath, List<PhotoOverlayItem> layers) {
+            if (layers == null || layers.Count <= 1) return;
+            BitmapSource baseBmp = LoadFull(basePngPath);
+            int w = baseBmp.PixelWidth, h = baseBmp.PixelHeight;
+            if (w <= 0 || h <= 0) return;
+            var canvasRect = new Rect(0, 0, w, h);
+            var visual = new DrawingVisual();
+            RenderOptions.SetBitmapScalingMode(visual, BitmapScalingMode.HighQuality);
+            using (var dc = visual.RenderOpen()) {
+                dc.DrawRectangle(Brushes.Black, null, canvasRect);
+                foreach (var layer in layers) {
+                    BitmapSource src = layer.IsBase ? baseBmp : (!string.IsNullOrEmpty(layer.FilePath) && File.Exists(layer.FilePath) ? LoadFull(layer.FilePath) : layer.Preview);
+                    if (src == null) continue;
+                    dc.DrawImage(src, layer.BoundsIn(canvasRect));
+                }
+            }
+            var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(visual);
+            rtb.Freeze();
+            var enc = new PngBitmapEncoder();
+            enc.Frames.Add(BitmapFrame.Create(rtb));
+            using (var fs = File.Create(basePngPath)) enc.Save(fs);
+        }
+    }
     internal sealed class Gallery {
         readonly Window dialog;
         readonly Studio host;
@@ -5323,6 +5420,12 @@ sealed class Studio {
             Canvas.SetLeft(photoSizeCircle,sp.X-d/2);Canvas.SetTop(photoSizeCircle,sp.Y-d/2);overlay.Children.Add(photoSizeCircle);
         }
         List<Caption> titles=new List<Caption>();Caption selectedTitle;
+        readonly Canvas photoOverlays=new Canvas{ClipToBounds=true,IsHitTestVisible=false};
+        Button overlayTool;
+        List<PhotoOverlayItem> overlayLayers=new List<PhotoOverlayItem>();
+        int selectedOverlay=-1;
+        PhotoOverlayItem dragOverlayBase;
+        bool overlayDragging;
         Caption titleBase;
         Rect titleBounds;bool gestureRecorded,spotSelected,spotDragAllowed,tapMoved;
         Caption tapTitle;int tapSpot=-1;
@@ -5367,14 +5470,15 @@ sealed class Studio {
             BuildControls(bottom);root.Children.Add(deck);
             var group=new TransformGroup();group.Children.Add(scale);group.Children.Add(shift);
             front.RenderTransformOrigin=new Point(.5,.5);front.RenderTransform=group;behind.RenderTransform=other;
+            photoOverlays.RenderTransformOrigin=new Point(.5,.5);photoOverlays.RenderTransform=group;
             photoWords.RenderTransformOrigin=new Point(.5,.5);photoWords.RenderTransform=group;
-            deck.Children.Add(behind);deck.Children.Add(front);deck.Children.Add(photoWords);deck.Children.Add(overlay);overlay.Children.Add(rectangle);rectangle.Visibility=Visibility.Collapsed;
+            deck.Children.Add(behind);deck.Children.Add(front);deck.Children.Add(photoOverlays);deck.Children.Add(photoWords);deck.Children.Add(overlay);overlay.Children.Add(rectangle);rectangle.Visibility=Visibility.Collapsed;
             removeSpot=new Button{Style=null,Content="×",Width=24,Height=24,MinWidth=0,MinHeight=0,Padding=new Thickness(0),Margin=new Thickness(0),FontSize=16,
                 Foreground=Brushes.White,Background=ColorOf("#282638"),BorderBrush=Brushes.White,BorderThickness=new Thickness(1),Cursor=Cursors.Hand,Focusable=false,
                 ToolTip="删除（可撤销）",Visibility=Visibility.Collapsed};
-            removeSpot.Click+=(s,e)=>{e.Handled=true;if(locked||edit==null)return;if(tool==8)DeleteTitle();else if(spotSelected&&(tool==6||tool==7))RemovePhotoSpot();};
+            removeSpot.Click+=(s,e)=>{e.Handled=true;if(locked||edit==null)return;if(tool==8)DeleteTitle();else if(tool==11)DeleteSelectedOverlay();else if(spotSelected&&(tool==6||tool==7))RemovePhotoSpot();};
             actions.Children.Add(removeSpot);deck.Children.Add(actions);
-            overlay.Children.Add(guide);deck.SizeChanged+=(s,e)=>Guide();
+            overlay.Children.Add(guide);deck.SizeChanged+=(s,e)=>{Guide();RenderOverlays();};
             deck.PreviewMouseWheel+=(s,e)=>{
                 if(locked||edit==null||brushGesture)return;
                 double factor=e.Delta>0?1.2:1/1.2;
@@ -5383,6 +5487,7 @@ sealed class Studio {
                 else if(tool==-2){var p=Unrotate(Normal(e.GetPosition(deck)));Remember();CropAt(edit.Clone(),p,p,factor);Select(-2);}
                 else if(tool==6||tool==7){if(photoBrush)return;if(!spotSelected||(tool==6?edit.Blur:mosaic).Power==0)return;Remember();SizeSpot((tool==6?edit.Blur:mosaic).R*factor);Select(tool);}
                 else if(tool==8&&selectedTitle!=null){Remember();selectedTitle.Scale=Limit(selectedTitle.Scale*factor,.0231,.264);Guide();RefreshPhoto(true);}
+                else if(tool==11&&selectedOverlay>=0&&selectedOverlay<overlayLayers.Count){Remember();overlayLayers[selectedOverlay].Scale=Limit(overlayLayers[selectedOverlay].Scale*factor,.1,8.0);RenderOverlays();}
                 else return;
                 e.Handled=true;
             };
@@ -5398,6 +5503,7 @@ sealed class Studio {
                 if(locked||edit==null)return;
                 if(e.Key==Key.Delete&&!(Keyboard.FocusedElement is TextBox)){
                     if(tool==8&&selectedTitle!=null){DeleteTitle();e.Handled=true;return;}
+                    if(tool==11&&selectedOverlay>=0&&selectedOverlay<overlayLayers.Count&&!overlayLayers[selectedOverlay].IsBase){DeleteSelectedOverlay();e.Handled=true;return;}
                     if((tool==6||tool==7)&&spotSelected){RemovePhotoSpot();e.Handled=true;return;}
                 }
                 if(Keyboard.Modifiers==ModifierKeys.Control&&(e.Key==Key.Z||e.Key==Key.Y)){Step(e.Key==Key.Y);e.Handled=true;return;}
@@ -5709,12 +5815,13 @@ sealed class Studio {
         sealed class Snapshot {
             public InkLayer ink;
             public List<LiquifyWarp> warps;
+            public List<PhotoOverlayItem> overlays;public int selectedOverlay;
             public Clip clip;
             public Spot mask;public List<RegionCue> masks;public int pixelSlot;public List<Caption> titles;public int selected;
             public int blurKind,pixelKind,cropChoice;public bool customAngle;
         }
         readonly List<Snapshot> past=new List<Snapshot>(),future=new List<Snapshot>(),pixelPast=new List<Snapshot>(),pixelFuture=new List<Snapshot>();
-        Snapshot Current(){return new Snapshot{ink=ink,warps=new List<LiquifyWarp>(liquifies),clip=edit.Clone(),mask=mosaic,masks=storedPixels.Select(z=>z.Clone()).ToList(),pixelSlot=pixelSlot,titles=titles.Select(t=>t.Clone()).ToList(),selected=titles.IndexOf(selectedTitle),blurKind=blurKind,pixelKind=pixelKind,cropChoice=cropChoice,customAngle=customAngle};}
+        Snapshot Current(){return new Snapshot{ink=ink,warps=new List<LiquifyWarp>(liquifies),overlays=overlayLayers.Select(o=>o.Clone()).ToList(),selectedOverlay=selectedOverlay,clip=edit.Clone(),mask=mosaic,masks=storedPixels.Select(z=>z.Clone()).ToList(),pixelSlot=pixelSlot,titles=titles.Select(t=>t.Clone()).ToList(),selected=titles.IndexOf(selectedTitle),blurKind=blurKind,pixelKind=pixelKind,cropChoice=cropChoice,customAngle=customAngle};}
         void History(){
             tools[0].IsEnabled=past.Count!=0;tools[1].IsEnabled=future.Count!=0;
         }
@@ -5730,7 +5837,7 @@ sealed class Studio {
             if(src.Count==0)return;
             dst.Add(Current());var snap=src.Last();src.RemoveAt(src.Count-1);
             edit=snap.clip;mosaic=snap.mask;storedPixels.Clear();storedPixels.AddRange(snap.masks);pixelSlot=snap.pixelSlot;photoBrush=false;blurKind=snap.blurKind;pixelKind=snap.pixelKind;cropChoice=snap.cropChoice;customAngle=snap.customAngle;
-            ink=snap.ink;liquifies.Clear();if(snap.warps!=null)liquifies.AddRange(snap.warps);activeLiquify=null;titles=snap.titles;selectedTitle=snap.selected>=0&&snap.selected<titles.Count?titles[snap.selected]:null;
+            ink=snap.ink;liquifies.Clear();if(snap.warps!=null)liquifies.AddRange(snap.warps);activeLiquify=null;overlayLayers=snap.overlays!=null?snap.overlays.Select(o=>o.Clone()).ToList():new List<PhotoOverlayItem>();selectedOverlay=snap.selectedOverlay>=0&&snap.selectedOverlay<overlayLayers.Count?snap.selectedOverlay:overlayLayers.Count-1;titles=snap.titles;selectedTitle=snap.selected>=0&&snap.selected<titles.Count?titles[snap.selected]:null;
             History();Select(tool);RefreshPhoto();
         }
         void ResetTool(){
@@ -5743,6 +5850,7 @@ sealed class Studio {
             if(tool==-1)ink=null;
             if(tool==10||tool==-1){liquifies.Clear();activeLiquify=null;}
             if(tool==8||tool==-1){titles.Clear();selectedTitle=null;}
+            if(tool==11||tool==-1){overlayLayers.Clear();selectedOverlay=-1;}
             Select(tool);RefreshPhoto();
         }
         void RestoreOriginal(){
@@ -5750,6 +5858,140 @@ sealed class Studio {
             var original=originals[at];
             if(!File.Exists(original.FileName)){MessageBox.Show(dialog,"原图已移除，已保留当前编辑。");return;}
             files[at]=original;Load(at);
+        }
+        void EnsureBaseOverlayLayer(){
+            if(overlayLayers.Count==0&&edit!=null){
+                double ca=edit.OutH>0?(double)edit.OutW/edit.OutH:1.0;
+                overlayLayers.Add(PhotoOverlayItem.CreateBase(ca));
+                selectedOverlay=0;
+            }
+        }
+        void OpenOverlayPicker(){
+            if(locked||edit==null)return;
+            var menu=new ContextMenu{PlacementTarget=overlayTool??(UIElement)dialog,Placement=System.Windows.Controls.Primitives.PlacementMode.Top};
+            var fromDisk=new MenuItem{Header="从电脑选择图片…"};
+            fromDisk.Click+=(s,e)=>{
+                var d=new OpenFileDialog{Title="选择重叠图片",Multiselect=true,Filter="图片|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.avif;*.tif;*.tiff"};
+                if(d.ShowDialog(dialog)==true)AddOverlayFiles(d.FileNames);
+            };
+            menu.Items.Add(fromDisk);
+            var candidates=new List<Clip>();
+            foreach(var c in files)if(c!=null&&!string.IsNullOrEmpty(c.FileName)&&!candidates.Any(x=>Same(x.FileName,c.FileName)))candidates.Add(c);
+            foreach(var c in host.library)if(c!=null&&c.Photo&&!string.IsNullOrEmpty(c.FileName)&&!candidates.Any(x=>Same(x.FileName,c.FileName)))candidates.Add(c);
+            var fromApp=new MenuItem{Header="从已导入图片选择",IsEnabled=candidates.Count>0};
+            foreach(var c in candidates){
+                var clip=c;
+                var item=new MenuItem{Header=clip.OriginalName??Path.GetFileName(clip.FileName),ToolTip=clip.FileName};
+                item.Click+=(s,e)=>AddOverlayFiles(new[]{clip.FileName});
+                fromApp.Items.Add(item);
+            }
+            menu.Items.Add(fromApp);
+            menu.IsOpen=true;
+        }
+        async void AddOverlayFiles(string[] paths){
+            if(paths==null||paths.Length==0||edit==null)return;
+            double ca=edit.OutH>0?(double)edit.OutW/edit.OutH:1.0;
+            var loaded=new List<PhotoOverlayItem>();
+            try{
+                await Task.Run(()=>{
+                    foreach(string p in paths){
+                        if(!File.Exists(p))continue;
+                        var bmp=PhotoOverlayItem.LoadPreview(p,1600);
+                        loaded.Add(PhotoOverlayItem.CreateOverlay(p,Path.GetFileNameWithoutExtension(p),bmp,ca));
+                    }
+                });
+            }catch(Exception ex){MessageBox.Show(dialog,ex.Message,"重叠图片加载失败");return;}
+            if(loaded.Count==0)return;
+            Remember();
+            EnsureBaseOverlayLayer();
+            foreach(var item in loaded){overlayLayers.Add(item);selectedOverlay=overlayLayers.Count-1;}
+            Select(11);
+        }
+        void SwapOverlayLayer(){
+            if(overlayLayers.Count<=1)return;
+            if(selectedOverlay<0||selectedOverlay>=overlayLayers.Count)selectedOverlay=overlayLayers.Count-1;
+            int target=selectedOverlay==overlayLayers.Count-1?selectedOverlay-1:selectedOverlay+1;
+            if(target<0||target>=overlayLayers.Count)return;
+            Remember();
+            var tmp=overlayLayers[selectedOverlay];
+            overlayLayers[selectedOverlay]=overlayLayers[target];
+            overlayLayers[target]=tmp;
+            selectedOverlay=target;
+            Select(11);
+        }
+        void DeleteSelectedOverlay(){
+            if(selectedOverlay<0||selectedOverlay>=overlayLayers.Count||overlayLayers[selectedOverlay].IsBase)return;
+            Remember();
+            overlayLayers.RemoveAt(selectedOverlay);
+            if(overlayLayers.Count<=1){overlayLayers.Clear();selectedOverlay=-1;}
+            else selectedOverlay=Math.Min(selectedOverlay,overlayLayers.Count-1);
+            Select(11);
+        }
+        int HitOverlay(Point p){
+            var b=PhotoBounds();if(b.IsEmpty)return -1;
+            for(int i=overlayLayers.Count-1;i>=0;i--){
+                if(overlayLayers[i].BoundsIn(b).Contains(p))return i;
+            }
+            return -1;
+        }
+        void OverlayDown(Point p){
+            overlayDragging=false;dragOverlayBase=null;
+            if(overlayLayers.Count<=1)return;
+            int hit=HitOverlay(p);
+            if(hit>=0){
+                if(hit!=selectedOverlay){selectedOverlay=hit;Select(11);}
+                dragOverlayBase=overlayLayers[selectedOverlay].Clone();
+                overlayDragging=true;
+            }
+        }
+        void OverlayMove(Point p){
+            if(!overlayDragging||dragOverlayBase==null||selectedOverlay<0||selectedOverlay>=overlayLayers.Count)return;
+            var b=PhotoBounds();if(b.IsEmpty||b.Width<1||b.Height<1)return;
+            if((p-origin).Length>=SystemParameters.MinimumHorizontalDragDistance)tapMoved=true;
+            if(!tapMoved&&!gestureRecorded)return;
+            MarkGesture();
+            var cur=overlayLayers[selectedOverlay];
+            cur.Cx=Limit(dragOverlayBase.Cx+(p.X-origin.X)/b.Width,-0.5,1.5);
+            cur.Cy=Limit(dragOverlayBase.Cy+(p.Y-origin.Y)/b.Height,-0.5,1.5);
+            RenderOverlays();
+        }
+        void OverlayUp(){
+            overlayDragging=false;dragOverlayBase=null;
+        }
+        void RenderOverlays(){
+            photoOverlays.Children.Clear();
+            bool active=overlayLayers.Count>1&&front.Source!=null&&tool!=-2;
+            front.Visibility=active?Visibility.Hidden:Visibility.Visible;
+            if(!active){
+                if(tool==11)removeSpot.Visibility=Visibility.Collapsed;
+                return;
+            }
+            var b=PhotoBounds();if(b.IsEmpty)return;
+            photoOverlays.Width=deck.ActualWidth;photoOverlays.Height=deck.ActualHeight;
+            var clip=new RectangleGeometry(b);photoOverlays.Clip=clip;
+            for(int i=0;i<overlayLayers.Count;i++){
+                var layer=overlayLayers[i];
+                BitmapSource src=layer.IsBase?front.Source as BitmapSource:layer.Preview;
+                if(src==null)continue;
+                var r=layer.BoundsIn(b);
+                var img=new Image{Source=src,Width=r.Width,Height=r.Height,Stretch=Stretch.Fill,IsHitTestVisible=false};
+                RenderOptions.SetBitmapScalingMode(img,BitmapScalingMode.HighQuality);
+                Canvas.SetLeft(img,r.Left);Canvas.SetTop(img,r.Top);
+                photoOverlays.Children.Add(img);
+                if(tool==11&&i==selectedOverlay){
+                    var frame=new Border{Width=r.Width,Height=r.Height,BorderBrush=ColorOf("#C0B8FF"),BorderThickness=new Thickness(2),IsHitTestVisible=false};
+                    Canvas.SetLeft(frame,r.Left);Canvas.SetTop(frame,r.Top);
+                    photoOverlays.Children.Add(frame);
+                }
+            }
+            if(tool==11&&selectedOverlay>=0&&selectedOverlay<overlayLayers.Count&&!overlayLayers[selectedOverlay].IsBase){
+                var sr=PreviewRect(overlayLayers[selectedOverlay].BoundsIn(b));
+                Canvas.SetLeft(removeSpot,Limit(sr.Right-12,4,Math.Max(4,deck.ActualWidth-28)));
+                Canvas.SetTop(removeSpot,Limit(sr.Top-12,4,Math.Max(4,deck.ActualHeight-28)));
+                removeSpot.Visibility=Visibility.Visible;
+            }else if(tool==11){
+                removeSpot.Visibility=Visibility.Collapsed;
+            }
         }
         void BuildControls(StackPanel bottom){
             var confirm=photoDone=Btn("✓",()=>{if(tool==7){ParkPixel();Select(7);RefreshPhoto();}else Select(-1);});confirm.ToolTip="完成调整";confirm.FontSize=19;
@@ -5771,6 +6013,9 @@ sealed class Studio {
             liquifyTool=Btn("P图",()=>Select(tool==10?-1:10));
             liquifyTool.Padding=new Thickness(13,5,13,5);liquifyTool.Content=ToolContent(liquifyTool,9,"P图",true);
             liquifyTool.Background=Brushes.Transparent;liquifyTool.MinWidth=78;bar.Children.Add(liquifyTool);
+            overlayTool=Btn("重叠",()=>{bool open=tool!=11;Select(open?11:-1);if(open&&overlayLayers.Count<=1)OpenOverlayPicker();});
+            overlayTool.Padding=new Thickness(13,5,13,5);overlayTool.Content=ToolContent(overlayTool,10,"重叠",true);
+            overlayTool.Background=Brushes.Transparent;overlayTool.MinWidth=78;bar.Children.Add(overlayTool);
             var railView=new ScrollViewer{Content=bar,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
                 VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalContentAlignment=HorizontalAlignment.Center,
                 PanningMode=PanningMode.HorizontalOnly};
@@ -5819,6 +6064,11 @@ sealed class Studio {
                 liquifyTool.Foreground=id==10?ColorOf("#D3CEFF"):Brushes.White;
                 liquifyTool.Background=id==10?ColorOf("#464F70"):Brushes.Transparent;
             }
+            if(overlayTool!=null){
+                overlayTool.Foreground=id==11?ColorOf("#D3CEFF"):Brushes.White;
+                overlayTool.Background=id==11?ColorOf("#464F70"):Brushes.Transparent;
+            }
+            RenderOverlays();
             if(edit==null||id==-1)return;
             if(id==-2){
                 var row=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center};
@@ -5845,6 +6095,33 @@ sealed class Studio {
                 var change=Btn("编辑文字",()=>{if(selectedTitle!=null)EditTitle(selectedTitle);});change.IsEnabled=selectedTitle!=null;row.Children.Add(change);
                 foreach(var t in titles){var item=t;var b=Btn(t.Text.Length>12?t.Text.Substring(0,12)+"…":t.Text,()=>{selectedTitle=item;Select(8);});if(t==selectedTitle)b.Background=ColorOf("#6259AE");row.Children.Add(b);}
                 pages.Children.Add(row);Guide();
+            }else if(id==11){
+                var row=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center};
+                row.Children.Add(Btn("＋ 添加叠图",OpenOverlayPicker));
+                var swapBtn=Btn("",SwapOverlayLayer);
+                swapBtn.Content=ToolContent(swapBtn,11,"切换层级",false);
+                swapBtn.ToolTip="将当前选中的图片与上一层/下一层互换上下覆盖顺序";
+                swapBtn.IsEnabled=overlayLayers.Count>1;
+                row.Children.Add(swapBtn);
+                var delBtn=Btn("删除当前",DeleteSelectedOverlay);
+                delBtn.IsEnabled=selectedOverlay>=0&&selectedOverlay<overlayLayers.Count&&!overlayLayers[selectedOverlay].IsBase;
+                row.Children.Add(delBtn);
+                pages.Children.Add(row);
+                if(overlayLayers.Count>1){
+                    var chips=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,4,0,0)};
+                    for(int k=0;k<overlayLayers.Count;k++){
+                        int idx=k;var item=overlayLayers[k];
+                        string label=item.IsBase?"底图":(item.Name.Length>10?item.Name.Substring(0,10)+"…":item.Name);
+                        var chip=Btn((k+1)+". "+label,()=>{selectedOverlay=idx;Select(11);});
+                        chip.Padding=new Thickness(9,4,9,4);
+                        if(k==selectedOverlay)chip.Background=ColorOf("#6259AE");
+                        chips.Children.Add(chip);
+                    }
+                    pages.Children.Add(chips);
+                    pages.Children.Add(new TextBlock{Text="点选任意图片：拖动移位，滚轮/双指缩放；点「切换层级」上下互换覆盖",Foreground=ColorOf("#D1D8E9"),HorizontalAlignment=HorizontalAlignment.Center,FontSize=12,Margin=new Thickness(0,4,0,0)});
+                }else{
+                    pages.Children.Add(new TextBlock{Text="支持叠加多张图片，长图默认顶格完整显示",Foreground=ColorOf("#D1D8E9"),HorizontalAlignment=HorizontalAlignment.Center,FontSize=12,Margin=new Thickness(0,6,0,0)});
+                }
             }else if(id==10){
                 SizeSlider(pages,3,30,liquifyRadius,n=>liquifyRadius=n,true);
                 var pRow=new DockPanel{Margin=new Thickness(4,3,8,3),MinHeight=26};
@@ -5877,7 +6154,7 @@ sealed class Studio {
         async void Load(int i){
             if(pending!=null)pending.Cancel();
             ink=null;at=i;Zoom(1);Slide(0);mosaic=new Spot(.14);storedPixels.Clear();pixelSlot=-1;photoBrush=false;photoModeKind=2;photoPower=50;titles.Clear();selectedTitle=null;Select(-1);Tiles();front.Source=null;edit=null;
-            liquifyBase=null;liquifies.Clear();activeLiquify=null;liquifyPast.Clear();liquifyFuture.Clear();past.Clear();future.Clear();pixelPast.Clear();pixelFuture.Clear();History();blurKind=0;pixelKind=2;cropChoice=0;customAngle=false;
+            liquifyBase=null;liquifies.Clear();activeLiquify=null;liquifyPast.Clear();liquifyFuture.Clear();overlayLayers.Clear();selectedOverlay=-1;photoOverlays.Children.Clear();front.Visibility=Visibility.Visible;past.Clear();future.Clear();pixelPast.Clear();pixelFuture.Clear();History();blurKind=0;pixelKind=2;cropChoice=0;customAngle=false;
             var c=files[i];
             if(c.W==0){
                 locked=true;
@@ -5887,7 +6164,7 @@ sealed class Studio {
             }
             if(!originals.ContainsKey(i))originals[i]=c;
             edit=new Clip{FileName=c.FileName,W=c.W,H=c.H,Photo=true,Original=3,Length=3,Blur=new Spot(.17)};
-            BitmapSource cached;if(cache.TryGetValue(c.FileName,out cached)){liquifyBase=cached;front.Source=cached;}else RefreshPhoto();
+            BitmapSource cached;if(cache.TryGetValue(c.FileName,out cached)){liquifyBase=cached;front.Source=cached;RenderOverlays();}else RefreshPhoto();
             foreach(int k in new[]{i-1,i+1})if(k>=0&&k<files.Count)Preload(files[k]);
         }
         async void Preload(Clip c){
@@ -5917,7 +6194,7 @@ sealed class Studio {
             }catch(Exception ex){if(!ct.IsCancellationRequested)count.Text="预览失败  "+ex.Message;}
             finally{if(pending==ticket)pending=null;ticket.Dispose();}
         }
-        bool Changed{get{return edit!=null&&(!edit.VideoIntact||mosaic.Power>0||storedPixels.Count>0||titles.Count>0||ink!=null||liquifies.Count>0);}}
+        bool Changed{get{return edit!=null&&(!edit.VideoIntact||mosaic.Power>0||storedPixels.Count>0||titles.Count>0||ink!=null||liquifies.Count>0||overlayLayers.Count>1);}}
         MessageBoxResult Ask(){return MessageBox.Show(dialog,"要保存更改吗？","图像编辑",MessageBoxButton.YesNoCancel,MessageBoxImage.Question);}
         async void Save(Action done){
             string output;
@@ -5926,10 +6203,11 @@ sealed class Studio {
             locked=true;((FrameworkElement)dialog.Content).IsEnabled=false;
             try{
                 Clip c=edit.Clone();Spot mask=mosaic;int bk=blurKind,pk=pixelKind;var masks=AllPixels();var text=titles.Select(t=>t.Clone()).ToList();
-                InkLayer drawing=ink;var warps=new List<LiquifyWarp>(liquifies);
+                InkLayer drawing=ink;var warps=new List<LiquifyWarp>(liquifies);var overlaysSnap=overlayLayers.Select(o=>o.Clone()).ToList();
                 await CollageWindow.Sta(()=>Engine.Atomic(output,tmp=>{
                     Engine.RenderPhoto(c,mask,tmp,0,lifetime.Token,bk,pk,text,masks);
                     if(warps.Count>0)LiquifyWarp.Bake(tmp,warps);
+                    if(overlaysSnap.Count>1)PhotoOverlayItem.Bake(tmp,overlaysSnap);
                     if(drawing!=null)drawing.Bake(tmp);
                 }),lifetime.Token);
                 var saved=await Task.Run(()=>Engine.Probe(output,lifetime.Token));
@@ -6056,6 +6334,7 @@ sealed class Studio {
             origin=p;drag=true;brushGesture=brushStarted=false;
             if(tool==7&&photoBrush){brushGesture=PhotoBounds().Contains(p);return;}
             if(tool==10){liquifyGesture=PhotoBounds().Contains(p);liquifyStarted=false;activeLiquify=null;if(liquifyGesture)ShowLiquifyCursor(p);return;}
+            if(tool==11){OverlayDown(p);return;}
             if(tool!=-2){if((tool==6||tool==7)&&HitSpot(tool,p))tapSpot=tool;else{tapTitle=HitTitle(p);if(tapTitle==null)tapSpot=HitSpot(7,p)?7:HitSpot(6,p)?6:-1;}}
             if(tool==8){
                 if(tapTitle!=null){selectedTitle=tapTitle;titleBase=selectedTitle.Clone();Guide();}
@@ -6075,6 +6354,7 @@ sealed class Studio {
             if(!drag||locked)return;
             if(tool==7&&photoBrush){if(brushStarted||(p-origin).Length*scale.ScaleX>=SystemParameters.MinimumHorizontalDragDistance)PaintBrush(p);return;}
             if(tool==10){if(liquifyStarted||(p-origin).Length*scale.ScaleX>=SystemParameters.MinimumHorizontalDragDistance)PaintLiquify(p,false);else if(liquifyGesture)ShowLiquifyCursor(p);return;}
+            if(tool==11){OverlayMove(p);return;}
             if((p-origin).Length>=SystemParameters.MinimumHorizontalDragDistance)tapMoved=true;
             if(tool==-2){
                 var box=new Rect(origin,p);rectangle.Visibility=Visibility.Visible;
@@ -6102,6 +6382,7 @@ sealed class Studio {
             if(!drag||locked)return;drag=false;
             if(tool==7&&photoBrush){PaintBrush(p);brushGesture=false;RefreshPhoto();return;}
             if(tool==10){if(liquifyStarted)PaintLiquify(p,true);else{PhotoSizeHint(0,false);liquifyGesture=false;}return;}
+            if(tool==11){OverlayUp();return;}
             if((p-origin).Length>=SystemParameters.MinimumHorizontalDragDistance)tapMoved=true;
             if(tool!=-2&&!tapMoved&&!gestureRecorded&&(tapTitle!=null||tapSpot!=-1)){
                 if(scale.ScaleX==1)Slide(0);PickPhoto(tapTitle,tapSpot);return;
