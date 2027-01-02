@@ -159,16 +159,20 @@ final class PhotoOverlayLayer extends View {
         return -1;
     }
 
+    static boolean hasActive(List<Item> list) {
+        return list != null && (list.size() > 1 || (list.size() == 1 && !list.get(0).isBase));
+    }
+
     boolean hitCloseBadge(float x, float y) {
-        return editing && selectedIndex >= 0 && selectedIndex < items.size()
-                && !items.get(selectedIndex).isBase && !closeRect.isEmpty()
-                && closeRect.contains(x, y);
+        return editing && items != null && items.size() > 1
+                && selectedIndex >= 0 && selectedIndex < items.size()
+                && !closeRect.isEmpty() && closeRect.contains(x, y);
     }
 
     @Override
     protected void onDraw(Canvas c) {
         closeRect.setEmpty();
-        if (canvasBounds.isEmpty() || items == null || items.size() <= 1) return;
+        if (canvasBounds.isEmpty() || !hasActive(items)) return;
         c.save();
         c.clipRect(canvasBounds);
         for (int i = 0; i < items.size(); i++) {
@@ -187,7 +191,7 @@ final class PhotoOverlayLayer extends View {
             Item sel = items.get(selectedIndex);
             sel.boundsIn(canvasBounds, layerRect);
             c.drawRect(layerRect, borderPaint);
-            if (!sel.isBase) {
+            if (items.size() > 1) {
                 float r = 12f * density;
                 float bx = Math.max(r + 2f, Math.min(getWidth() - r - 2f, layerRect.right));
                 float by = Math.max(r + 2f, Math.min(getHeight() - r - 2f, layerRect.top));
@@ -202,7 +206,7 @@ final class PhotoOverlayLayer extends View {
     }
 
     static Bitmap bake(Context context, Bitmap baseBmp, List<Item> layers) {
-        if (baseBmp == null || layers == null || layers.size() <= 1) return baseBmp;
+        if (baseBmp == null || !hasActive(layers)) return baseBmp;
         int w = baseBmp.getWidth(), h = baseBmp.getHeight();
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(out);
@@ -8975,7 +8979,7 @@ public class MainActivity extends Activity {
         final Button liquifyTool=option("P图",Kind.LIQUIFY,()->toggle(10));
         final PhotoOverlayLayer overlayLayer=new PhotoOverlayLayer(MainActivity.this);
         final ArrayList<PhotoOverlayLayer.Item> overlayLayers=new ArrayList<>();
-        final Button overlayTool=option("重叠",Kind.OVERLAY,()->{boolean open=tool!=11;toggle(11);if(open&&overlayLayers.size()<=1)openOverlayMenu();});
+        final Button overlayTool=option("重叠",Kind.OVERLAY,()->{boolean open=tool!=11;toggle(11);if(open&&!PhotoOverlayLayer.hasActive(overlayLayers))openOverlayMenu();});
         int selectedOverlay=-1;
         final LinearLayout overlayPanel=column();
         final LinearLayout overlayChips=horizontalRow();
@@ -9104,7 +9108,7 @@ public class MainActivity extends Activity {
             scroll.addView(grid,matchWrap());
             AlertDialog picker=new AlertDialog.Builder(dark).setTitle("选择已添加的图片").setView(scroll).setNegativeButton("取消",null).create();
             int cols=3;
-            int thumbPx=dp(88);
+            int thumbPx=dp(70);
             SelectedItem activeItem=(index>=0&&index<items.size())?items.get(index):null;
             for(int r=0;r<pool.size();r+=cols){
                 LinearLayout row=horizontalRow();
@@ -9118,25 +9122,26 @@ public class MainActivity extends Activity {
                     final SelectedItem item=pool.get(idx);
                     LinearLayout card=column();
                     card.setGravity(Gravity.CENTER_HORIZONTAL);
-                    card.setPadding(dp(4),dp(4),dp(4),dp(4));
+                    card.setPadding(dp(4),dp(5),dp(4),dp(4));
                     card.setBackground(touch(0xFF2B2C37,10));
                     ImageView iv=new ImageView(dark);
-                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                     iv.setBackgroundColor(0xFF1A1B22);
-                    Bitmap cached=strip.thumbs.get(item.uri);
-                    if(cached==null)cached=cache.get(item.uri);
-                    if(cached!=null&&!cached.isRecycled()){
-                        iv.setImageBitmap(cached);
+                    Bitmap hi=cache.get(item.uri);
+                    if(hi!=null&&!hi.isRecycled()){
+                        iv.setImageBitmap(hi);
                     }else{
+                        Bitmap low=strip.thumbs.get(item.uri);
+                        if(low!=null&&!low.isRecycled())iv.setImageBitmap(low);
                         final Uri u=item.uri;
                         worker.execute(()->{
                             Bitmap b=null;
-                            try{b=TimedMedia.photo(MainActivity.this,u,240,240,null);}catch(Exception|OutOfMemoryError ignored){}
+                            try{b=TimedMedia.photo(MainActivity.this,u,640,640,null);}catch(Exception|OutOfMemoryError ignored){}
                             Bitmap loaded=b;
-                            if(loaded!=null)runOnUiThread(()->{if(!closed){strip.thumbs.put(u,loaded);iv.setImageBitmap(loaded);}});
+                            if(loaded!=null)runOnUiThread(()->{if(!closed)iv.setImageBitmap(loaded);});
                         });
                     }
-                    card.addView(iv,new LinearLayout.LayoutParams(-1,thumbPx));
+                    card.addView(iv,new LinearLayout.LayoutParams(thumbPx,thumbPx));
                     String shortName=item.name!=null&&!item.name.isEmpty()?item.name:"图片";
                     if(activeItem!=null&&activeItem.uri.equals(item.uri))shortName="当前·"+shortName;
                     TextView tv=text(shortName,11,ink,false);
@@ -9202,15 +9207,15 @@ public class MainActivity extends Activity {
             syncOverlays();
         }
         void deleteSelectedOverlay(){
-            if(selectedOverlay<0||selectedOverlay>=overlayLayers.size()||overlayLayers.get(selectedOverlay).isBase)return;
+            if(overlayLayers.size()<=1||selectedOverlay<0||selectedOverlay>=overlayLayers.size())return;
             remember();
             overlayLayers.remove(selectedOverlay);
-            if(overlayLayers.size()<=1){overlayLayers.clear();selectedOverlay=-1;}
+            if(overlayLayers.size()==1&&overlayLayers.get(0).isBase){overlayLayers.clear();selectedOverlay=-1;}
             else selectedOverlay=Math.min(selectedOverlay,overlayLayers.size()-1);
             syncOverlays();
         }
         void syncOverlays(){
-            boolean active=!inFrame()&&shown!=null&&overlayLayers.size()>1;
+            boolean active=!inFrame()&&shown!=null&&PhotoOverlayLayer.hasActive(overlayLayers);
             overlayLayer.setVisibility(active?View.VISIBLE:View.GONE);
             if(active){
                 current.setVisibility(View.INVISIBLE);
@@ -9219,7 +9224,7 @@ public class MainActivity extends Activity {
                 current.setVisibility(View.VISIBLE);
             }
             available(overlaySwapBtn,overlayLayers.size()>1);
-            available(overlayDelBtn,selectedOverlay>=0&&selectedOverlay<overlayLayers.size()&&!overlayLayers.get(selectedOverlay).isBase);
+            available(overlayDelBtn,overlayLayers.size()>1&&selectedOverlay>=0&&selectedOverlay<overlayLayers.size());
             overlayChips.removeAllViews();
             for(int i=0;i<overlayLayers.size();i++){
                 final int idx=i;
@@ -9234,7 +9239,7 @@ public class MainActivity extends Activity {
             }
         }
         boolean touchPhotoOverlay(MotionEvent e){
-            if(overlayLayers.size()<=1||shown==null)return true;
+            if(!PhotoOverlayLayer.hasActive(overlayLayers)||shown==null)return true;
             RectF b=bounds();if(b.width()<1||b.height()<1)return true;
             int a=e.getActionMasked();
             if(a==MotionEvent.ACTION_DOWN){
@@ -9798,7 +9803,7 @@ public class MainActivity extends Activity {
         }
         boolean dirty(){
             return angle!=0||flipX||flipY||cropId>0&&cropId<6||!box.full()||
-                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty()||!liquifies.isEmpty()||overlayLayers.size()>1;
+                !java.util.Arrays.equals(settings,new int[]{0,0,100,100,0,0,0,0})||!words.empty()||!storedPixels.isEmpty()||!doodles.isEmpty()||!liquifies.isEmpty()||PhotoOverlayLayer.hasActive(overlayLayers);
         }
         void refresh(){
             counter.setText(saving?"正在保存…":"图像编辑   "+(index+1)+" / "+items.size());
@@ -10048,7 +10053,7 @@ public class MainActivity extends Activity {
             worker.execute(()->{File output=null;Bitmap full=null,result=null;
                 try{
                     full=original(source.uri);result=paint(full,e,pixels,blurKind,text,strokes,warps);
-                    if(overlaysSnap.size()>1){
+                    if(PhotoOverlayLayer.hasActive(overlaysSnap)){
                         Bitmap merged=PhotoOverlayLayer.bake(MainActivity.this,result,overlaysSnap);
                         if(merged!=result){result.recycle();result=merged;}
                     }
