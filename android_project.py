@@ -9191,6 +9191,7 @@ public class MainActivity extends Activity {
                         selectedOverlay=overlayLayers.size()-1;
                     }
                     select(11);
+                    overlayChipScroll.post(()->overlayChipScroll.fullScroll(View.FOCUS_RIGHT));
                 });
             });
         }
@@ -9231,12 +9232,15 @@ public class MainActivity extends Activity {
                 PhotoOverlayLayer.Item it=overlayLayers.get(i);
                 String lbl=(i+1)+"."+(it.isBase?"底图":(it.name.length()>7?it.name.substring(0,7)+"…":it.name));
                 Button chip=tool(lbl,()->{selectedOverlay=idx;syncOverlays();});
-                chip.setPadding(dp(8),0,dp(8),0);
+                chip.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE);
+                chip.setTextSize(12);
+                chip.setPadding(dp(10),0,dp(10),0);
                 if(i==selectedOverlay){chip.setBackground(touch(accent,10));chip.setTextColor(0xFF201C44);}
                 LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(28));
                 if(i>0)lp.setMarginStart(dp(6));
                 overlayChips.addView(chip,lp);
             }
+            overlayChips.requestLayout();overlayChipScroll.requestLayout();
         }
         boolean touchPhotoOverlay(MotionEvent e){
             if(!PhotoOverlayLayer.hasActive(overlayLayers)||shown==null)return true;
@@ -9642,7 +9646,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams dlLp=new LinearLayout.LayoutParams(0,dp(34),0.9f);dlLp.setMarginStart(dp(6));overlayActions.addView(overlayDelBtn,dlLp);
             overlayPanel.addView(overlayActions,matchWrap());
             overlayChipScroll.setHorizontalScrollBarEnabled(false);overlayChips.setGravity(Gravity.CENTER_VERTICAL);overlayChips.setPadding(0,0,dp(4),0);
-            overlayChipScroll.addView(overlayChips,new FrameLayout.LayoutParams(-2,-1));
+            overlayChipScroll.addView(overlayChips,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_VERTICAL));
             LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel,liquifyPanel,overlayPanel})inner.addView(v,matchWrap());
             drawer.addView(inner);inspector.setPadding(dp(9),dp(3),dp(9),dp(6));inspector.setBackgroundColor(0xFF24252E);
             inspector.addView(drawer,new LinearLayout.LayoutParams(-1,0,1));
