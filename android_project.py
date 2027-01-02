@@ -8689,7 +8689,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022,REQUEST_PHOTO_OVERLAY=1023;
+    private static final int REQUEST_PHOTOS=1021,REQUEST_PHOTO_SAVE=1022,REQUEST_PHOTO_OVERLAY=1028;
     private Button photoButton;
     private PhotoEditor photos;
     private void openPhotos(){
@@ -8979,6 +8979,7 @@ public class MainActivity extends Activity {
         int selectedOverlay=-1;
         final LinearLayout overlayPanel=column();
         final LinearLayout overlayChips=horizontalRow();
+        final android.widget.HorizontalScrollView overlayChipScroll=new android.widget.HorizontalScrollView(dark);
         final Button overlayAddBtn=tool("＋ 添加叠图",this::openOverlayMenu);
         final Button overlaySwapBtn=tool("切换层级",this::swapOverlayLayer);
         final Button overlayDelBtn=tool("删除当前",this::deleteSelectedOverlay);
@@ -9064,18 +9065,27 @@ public class MainActivity extends Activity {
                 selectedOverlay=0;
             }
         }
+        ArrayList<SelectedItem> existingOverlayPool(){
+            ArrayList<SelectedItem> pool=new ArrayList<>();
+            for(SelectedItem it:items)if(it!=null&&it.uri!=null&&it.still())pool.add(it);
+            for(SelectedItem it:selectedItems)if(it!=null&&it.uri!=null&&it.still()&&!pool.contains(it))pool.add(it);
+            return pool;
+        }
         void openOverlayMenu(){
             if(saving||moving||shown==null)return;
+            ArrayList<SelectedItem> pool=existingOverlayPool();
+            if(pool.size()<=1){pickOverlayFromGallery();return;}
             String[] choices={"从相册导入","从已添加图片选择"};
             new AlertDialog.Builder(MainActivity.this).setTitle("添加重叠图片")
                     .setItems(choices,(d,which)->{
                         if(which==0)pickOverlayFromGallery();
-                        else pickOverlayFromExisting();
+                        else pickOverlayFromExisting(pool);
                     }).show();
         }
         void pickOverlayFromGallery(){
             if(Build.VERSION.SDK_INT>=33){
                 Intent pick=new Intent(android.provider.MediaStore.ACTION_PICK_IMAGES);
+                pick.setType("image/*");
                 pick.putExtra(android.provider.MediaStore.EXTRA_PICK_IMAGES_MAX,android.provider.MediaStore.getPickImagesMaxLimit());
                 try{startActivityForResult(pick,REQUEST_PHOTO_OVERLAY);return;}
                 catch(android.content.ActivityNotFoundException ignored){}
@@ -9086,15 +9096,63 @@ public class MainActivity extends Activity {
             try{startActivityForResult(pick,REQUEST_PHOTO_OVERLAY);}
             catch(android.content.ActivityNotFoundException e){toast("找不到相册或文件选择器");}
         }
-        void pickOverlayFromExisting(){
-            ArrayList<SelectedItem> pool=new ArrayList<>();
-            for(SelectedItem it:items)if(it!=null&&it.uri!=null)pool.add(it);
-            for(SelectedItem it:selectedItems)if(it!=null&&it.uri!=null&&!it.isVideo()&&!pool.contains(it))pool.add(it);
+        void pickOverlayFromExisting(ArrayList<SelectedItem> pool){
             if(pool.isEmpty()){toast("当前没有可选图片");return;}
-            String[] names=new String[pool.size()];
-            for(int i=0;i<pool.size();i++)names[i]=(i+1)+". "+(pool.get(i).name!=null?pool.get(i).name:"图片");
-            new AlertDialog.Builder(MainActivity.this).setTitle("选择已添加的图片")
-                    .setItems(names,(d,which)->addOverlayUris(Collections.singletonList(pool.get(which).uri))).show();
+            ScrollView scroll=new ScrollView(dark);
+            LinearLayout grid=column();
+            grid.setPadding(dp(12),dp(10),dp(12),dp(12));
+            scroll.addView(grid,matchWrap());
+            AlertDialog picker=new AlertDialog.Builder(dark).setTitle("选择已添加的图片").setView(scroll).setNegativeButton("取消",null).create();
+            int cols=3;
+            int thumbPx=dp(88);
+            SelectedItem activeItem=(index>=0&&index<items.size())?items.get(index):null;
+            for(int r=0;r<pool.size();r+=cols){
+                LinearLayout row=horizontalRow();
+                if(r>0)row.setPadding(0,dp(8),0,0);
+                for(int c=0;c<cols;c++){
+                    int idx=r+c;
+                    if(idx>=pool.size()){
+                        row.addView(new View(dark),new LinearLayout.LayoutParams(0,1,1));
+                        continue;
+                    }
+                    final SelectedItem item=pool.get(idx);
+                    LinearLayout card=column();
+                    card.setGravity(Gravity.CENTER_HORIZONTAL);
+                    card.setPadding(dp(4),dp(4),dp(4),dp(4));
+                    card.setBackground(touch(0xFF2B2C37,10));
+                    ImageView iv=new ImageView(dark);
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setBackgroundColor(0xFF1A1B22);
+                    Bitmap cached=strip.thumbs.get(item.uri);
+                    if(cached==null)cached=cache.get(item.uri);
+                    if(cached!=null&&!cached.isRecycled()){
+                        iv.setImageBitmap(cached);
+                    }else{
+                        final Uri u=item.uri;
+                        worker.execute(()->{
+                            Bitmap b=null;
+                            try{b=TimedMedia.photo(MainActivity.this,u,240,240,null);}catch(Exception|OutOfMemoryError ignored){}
+                            Bitmap loaded=b;
+                            if(loaded!=null)runOnUiThread(()->{if(!closed){strip.thumbs.put(u,loaded);iv.setImageBitmap(loaded);}});
+                        });
+                    }
+                    card.addView(iv,new LinearLayout.LayoutParams(-1,thumbPx));
+                    String shortName=item.name!=null&&!item.name.isEmpty()?item.name:"图片";
+                    if(activeItem!=null&&activeItem.uri.equals(item.uri))shortName="当前·"+shortName;
+                    TextView tv=text(shortName,11,ink,false);
+                    tv.setSingleLine(true);
+                    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    tv.setGravity(Gravity.CENTER);
+                    tv.setPadding(dp(2),dp(4),dp(2),0);
+                    card.addView(tv,matchWrap());
+                    card.setOnClickListener(v->{picker.dismiss();addOverlayUris(Collections.singletonList(item.uri));});
+                    LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(0,-2,1);
+                    if(c>0)clp.setMarginStart(dp(8));
+                    row.addView(card,clp);
+                }
+                grid.addView(row,matchWrap());
+            }
+            picker.show();
         }
         void receiveOverlay(Intent data){
             if(data==null||closed)return;
@@ -9119,7 +9177,8 @@ public class MainActivity extends Activity {
                     }catch(Exception|OutOfMemoryError ignored){}
                 }
                 runOnUiThread(()->{
-                    if(closed||added.isEmpty())return;
+                    if(closed)return;
+                    if(added.isEmpty()){toast("未能读取所选图片");return;}
                     remember();
                     ensureBaseOverlay();
                     for(PhotoOverlayLayer.Item it:added){
@@ -9577,9 +9636,8 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams swLp=new LinearLayout.LayoutParams(0,dp(34),1.1f);swLp.setMarginStart(dp(6));overlayActions.addView(overlaySwapBtn,swLp);
             LinearLayout.LayoutParams dlLp=new LinearLayout.LayoutParams(0,dp(34),0.9f);dlLp.setMarginStart(dp(6));overlayActions.addView(overlayDelBtn,dlLp);
             overlayPanel.addView(overlayActions,matchWrap());
-            android.widget.HorizontalScrollView chipScroll=new android.widget.HorizontalScrollView(dark);
-            chipScroll.setHorizontalScrollBarEnabled(false);overlayChips.setPadding(0,dp(4),0,dp(2));chipScroll.addView(overlayChips,new FrameLayout.LayoutParams(-2,-2));
-            overlayPanel.addView(chipScroll,matchWrap());
+            overlayChipScroll.setHorizontalScrollBarEnabled(false);overlayChips.setGravity(Gravity.CENTER_VERTICAL);overlayChips.setPadding(0,0,dp(4),0);
+            overlayChipScroll.addView(overlayChips,new FrameLayout.LayoutParams(-2,-1));
             LinearLayout inner=column();for(View v:new View[]{geometry,colors,effects,doodlePanel,liquifyPanel,overlayPanel})inner.addView(v,matchWrap());
             drawer.addView(inner);inspector.setPadding(dp(9),dp(3),dp(9),dp(6));inspector.setBackgroundColor(0xFF24252E);
             inspector.addView(drawer,new LinearLayout.LayoutParams(-1,0,1));
@@ -9604,6 +9662,8 @@ public class MainActivity extends Activity {
             controls.addView(liquifyUndo,new LinearLayout.LayoutParams(dp(34),dp(30)));
             LinearLayout.LayoutParams lRedoParams=new LinearLayout.LayoutParams(dp(34),dp(30));lRedoParams.setMarginStart(dp(5));controls.addView(liquifyRedo,lRedoParams);
             LinearLayout.LayoutParams lClearParams=new LinearLayout.LayoutParams(dp(56),dp(30));lClearParams.setMarginStart(dp(8));controls.addView(clearLiquify,lClearParams);
+            LinearLayout.LayoutParams chipScrollLp=new LinearLayout.LayoutParams(0,dp(32),1);chipScrollLp.setMarginEnd(dp(6));
+            controls.addView(overlayChipScroll,chipScrollLp);
             controls.addView(actionSpace,new LinearLayout.LayoutParams(0,1,1));
 
             photoDone.setImageDrawable(new EditorIcon(Kind.DONE,ink,dp(21)));
@@ -9629,7 +9689,7 @@ public class MainActivity extends Activity {
                 bottomPanel.setLayoutParams(landscape?new LinearLayout.LayoutParams(side,-1):matchWrap());
             }
             int bar=resizeRail(tools,landscape?side:w,h);
-            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?136:tool==10?122:tool==11?126:tool==7?142:126;
+            int desired=inFrame()?(rotateId==4?118:86):tool==0?246:tool==8?46:tool==9?136:tool==10?122:tool==11?84:tool==7?142:126;
             int height=h>0?Math.min(dp(desired),Math.max(dp(80),h-bar-dp(landscape?58:items.size()>1?242:182))):dp(desired);
             if(inspector.getLayoutParams().height!=height){inspector.getLayoutParams().height=height;inspector.requestLayout();}
         }
@@ -9657,7 +9717,8 @@ public class MainActivity extends Activity {
             clearLiquify.setVisibility(id==10?View.VISIBLE:View.GONE);available(clearLiquify,!liquifies.isEmpty());
             resetColor.setVisibility(id==0?View.VISIBLE:View.GONE);
             addWord.setVisibility(id==8?View.VISIBLE:View.GONE);changeWord.setVisibility(id==8?View.VISIBLE:View.GONE);
-            actionSpace.setVisibility(id==0||id==8||id==7||id==9||id==10||id==11?View.VISIBLE:View.GONE);
+            overlayChipScroll.setVisibility(id==11?View.VISIBLE:View.GONE);
+            actionSpace.setVisibility(id==0||id==8||id==7||id==9||id==10?View.VISIBLE:View.GONE);
             drawer.setVisibility(id==8?View.GONE:View.VISIBLE);
             radius.setProgress(id==6?blurRadius:pixelRadius);
             ((View)bars[6].getParent()).setVisibility(id==6?View.VISIBLE:View.GONE);

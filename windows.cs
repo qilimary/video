@@ -5866,25 +5866,42 @@ sealed class Studio {
                 selectedOverlay=0;
             }
         }
+        void PickOverlayFromDisk(){
+            var d=new OpenFileDialog{Title="选择重叠图片",Multiselect=true,Filter="图片|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.avif;*.tif;*.tiff"};
+            if(d.ShowDialog(dialog)==true)AddOverlayFiles(d.FileNames);
+        }
+        void PickOverlayFromExisting(List<Clip> candidates){
+            if(candidates.Count==0)return;
+            var picker=new Window{Title="选择已添加的图片",Owner=dialog,WindowStartupLocation=WindowStartupLocation.CenterOwner,Width=460,Height=380,ResizeMode=ResizeMode.CanResize,Background=ColorOf("#1E1F27"),Foreground=Brushes.White};
+            DarkWindowHelper.Apply(picker);
+            var wrap=new WrapPanel{Margin=new Thickness(10)};
+            foreach(var c in candidates){
+                var clip=c;
+                var tile=new StackPanel{Width=100,Margin=new Thickness(5)};
+                var thumb=new System.Windows.Controls.Image{Width=96,Height=96,Stretch=Stretch.UniformToFill};
+                try{thumb.Source=PhotoOverlayItem.LoadPreview(clip.FileName,200);}catch{}
+                var frameBox=new Border{Width=96,Height=96,CornerRadius=new CornerRadius(8),ClipToBounds=true,Background=ColorOf("#2A2B36"),Child=thumb};
+                var lbl=new TextBlock{Text=clip.OriginalName??Path.GetFileName(clip.FileName),Foreground=Brushes.White,FontSize=11,TextTrimming=TextTrimming.CharacterEllipsis,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(0,4,0,0),MaxWidth=96};
+                tile.Children.Add(frameBox);tile.Children.Add(lbl);
+                var btn=new Button{Content=tile,Background=ColorOf("#2A2B36"),BorderThickness=new Thickness(0),Padding=new Thickness(4),Margin=new Thickness(4),Cursor=Cursors.Hand,ToolTip=clip.FileName};
+                btn.Click+=(s,e)=>{picker.Close();AddOverlayFiles(new[]{clip.FileName});};
+                wrap.Children.Add(btn);
+            }
+            picker.Content=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Content=wrap};
+            picker.ShowDialog();
+        }
         void OpenOverlayPicker(){
             if(locked||edit==null)return;
-            var menu=new ContextMenu{PlacementTarget=overlayTool??(UIElement)dialog,Placement=System.Windows.Controls.Primitives.PlacementMode.Top};
-            var fromDisk=new MenuItem{Header="从电脑选择图片…"};
-            fromDisk.Click+=(s,e)=>{
-                var d=new OpenFileDialog{Title="选择重叠图片",Multiselect=true,Filter="图片|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.avif;*.tif;*.tiff"};
-                if(d.ShowDialog(dialog)==true)AddOverlayFiles(d.FileNames);
-            };
-            menu.Items.Add(fromDisk);
             var candidates=new List<Clip>();
             foreach(var c in files)if(c!=null&&!string.IsNullOrEmpty(c.FileName)&&!candidates.Any(x=>Same(x.FileName,c.FileName)))candidates.Add(c);
             foreach(var c in host.library)if(c!=null&&c.Photo&&!string.IsNullOrEmpty(c.FileName)&&!candidates.Any(x=>Same(x.FileName,c.FileName)))candidates.Add(c);
-            var fromApp=new MenuItem{Header="从已导入图片选择",IsEnabled=candidates.Count>0};
-            foreach(var c in candidates){
-                var clip=c;
-                var item=new MenuItem{Header=clip.OriginalName??Path.GetFileName(clip.FileName),ToolTip=clip.FileName};
-                item.Click+=(s,e)=>AddOverlayFiles(new[]{clip.FileName});
-                fromApp.Items.Add(item);
-            }
+            if(candidates.Count<=1){PickOverlayFromDisk();return;}
+            var menu=new ContextMenu{PlacementTarget=overlayTool??(UIElement)dialog,Placement=System.Windows.Controls.Primitives.PlacementMode.Top};
+            var fromDisk=new MenuItem{Header="从电脑选择图片…"};
+            fromDisk.Click+=(s,e)=>PickOverlayFromDisk();
+            menu.Items.Add(fromDisk);
+            var fromApp=new MenuItem{Header="从已导入图片选择…"};
+            fromApp.Click+=(s,e)=>PickOverlayFromExisting(candidates);
             menu.Items.Add(fromApp);
             menu.IsOpen=true;
         }
